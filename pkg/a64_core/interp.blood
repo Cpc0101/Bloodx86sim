@@ -938,6 +938,76 @@ pub fn step_insn(mut st: GuestState, mut mem: [u8], insn: DecodedInsn) -> bool {
             st.pc = next_pc
             return true
         }
+        .LdrQ => {
+            let addr = (st.get_x_or_sp(insn.rn).to_i64() + insn.imm).to_u64()
+            let .Some(lo) = mem_read_u64(mem, addr) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            let .Some(hi) = mem_read_u64(mem, addr + 8u64) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr + 8u64
+                return false
+            }
+            st.v_lo[insn.rd.to_u64()] = lo
+            st.v_hi[insn.rd.to_u64()] = hi
+            st.pc = next_pc
+            return true
+        }
+        .StrQ => {
+            let addr = (st.get_x_or_sp(insn.rn).to_i64() + insn.imm).to_u64()
+            if !mem_write_u64(mut mem, addr, st.v_lo[insn.rd.to_u64()]) || !mem_write_u64(mut mem, addr + 8u64, st.v_hi[insn.rd.to_u64()]) {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            st.pc = next_pc
+            return true
+        }
+        .NeonOrr16B => {
+            st.v_lo[insn.rd.to_u64()] = st.v_lo[insn.rn.to_u64()] | st.v_lo[insn.rm.to_u64()]
+            st.v_hi[insn.rd.to_u64()] = st.v_hi[insn.rn.to_u64()] | st.v_hi[insn.rm.to_u64()]
+            st.pc = next_pc
+            return true
+        }
+        .NeonEor16B => {
+            st.v_lo[insn.rd.to_u64()] = st.v_lo[insn.rn.to_u64()] ^ st.v_lo[insn.rm.to_u64()]
+            st.v_hi[insn.rd.to_u64()] = st.v_hi[insn.rn.to_u64()] ^ st.v_hi[insn.rm.to_u64()]
+            st.pc = next_pc
+            return true
+        }
+        .NeonAnd16B => {
+            st.v_lo[insn.rd.to_u64()] = st.v_lo[insn.rn.to_u64()] & st.v_lo[insn.rm.to_u64()]
+            st.v_hi[insn.rd.to_u64()] = st.v_hi[insn.rn.to_u64()] & st.v_hi[insn.rm.to_u64()]
+            st.pc = next_pc
+            return true
+        }
+        .NeonAdd4S => {
+            let a0 = (st.v_lo[insn.rn.to_u64()] & 0xffffffffu64) + (st.v_lo[insn.rm.to_u64()] & 0xffffffffu64)
+            let a1 = ((st.v_lo[insn.rn.to_u64()] >> 32u64) & 0xffffffffu64) + ((st.v_lo[insn.rm.to_u64()] >> 32u64) & 0xffffffffu64)
+            let a2 = (st.v_hi[insn.rn.to_u64()] & 0xffffffffu64) + (st.v_hi[insn.rm.to_u64()] & 0xffffffffu64)
+            let a3 = ((st.v_hi[insn.rn.to_u64()] >> 32u64) & 0xffffffffu64) + ((st.v_hi[insn.rm.to_u64()] >> 32u64) & 0xffffffffu64)
+            st.v_lo[insn.rd.to_u64()] = (a0 & 0xffffffffu64) | ((a1 & 0xffffffffu64) << 32u64)
+            st.v_hi[insn.rd.to_u64()] = (a2 & 0xffffffffu64) | ((a3 & 0xffffffffu64) << 32u64)
+            st.pc = next_pc
+            return true
+        }
+        .NeonAdd16B => {
+            let lo: u64 = 0u64
+            let hi: u64 = 0u64
+            for lane in 0..8u64 {
+                let sh = lane * 8u64
+                let b_lo = (((st.v_lo[insn.rn.to_u64()] >> sh) & 0xffu64) + ((st.v_lo[insn.rm.to_u64()] >> sh) & 0xffu64)) & 0xffu64
+                let b_hi = (((st.v_hi[insn.rn.to_u64()] >> sh) & 0xffu64) + ((st.v_hi[insn.rm.to_u64()] >> sh) & 0xffu64)) & 0xffu64
+                lo = lo | (b_lo << sh)
+                hi = hi | (b_hi << sh)
+            }
+            st.v_lo[insn.rd.to_u64()] = lo
+            st.v_hi[insn.rd.to_u64()] = hi
+            st.pc = next_pc
+            return true
+        }
         .Unknown => {
             st.exit_reason = EXIT_UNIMPL
             st.exit_imm = insn.raw.to_u64()

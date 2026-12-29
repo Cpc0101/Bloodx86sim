@@ -292,9 +292,15 @@ fn cmd_rss(pid_str: str) needs { std.sys.Stdio, std.sys.Fs } {
     }
 }
 
-fn cmd_boot(udid: str) needs { std.sys.Stdio, std.sys.Fs } {
+fn cmd_boot(udid: str, do_exec: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let cfg = sim_ctl.SimConfig.default()
     let dev = sim_ctl.make_device_instance(cfg, udid, "iPhone17,1", "24B8117", 1u32)
+    if do_exec {
+        let out = sim_ctl.exec_boot_device(cfg, dev)
+        write_line("Exec Boot ${dev.udid}: launched=${out.launched}, state_dir=${out.state_dir_created}")
+        write_line("  Detail      : ${out.detail}")
+        return
+    }
     let st = sim_ctl.check_boot_readiness(cfg, dev)
     write_line("Boot Check for ${dev.udid} (${dev.model_id}):")
     write_line("  Darling     : ${if st.has_darling { "installed" } else { "missing" }}")
@@ -307,7 +313,19 @@ fn cmd_boot(udid: str) needs { std.sys.Stdio, std.sys.Fs } {
     }
 }
 
-pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+fn cmd_daemon() needs { std.sys.Stdio, std.sys.Fs } {
+    let d = sim_ctl.GuardianDaemon.new(32u64 * 1024u64 * 1024u64 * 1024u64, 512u64 * 1024u64 * 1024u64, 600u64)
+    let _ = d.register_pid(1u32, 0u32, 600u64, 1000u64)
+    let evs = d.tick(1000u64)
+    let sum = d.pool.summary()
+    write_line("Bloodx86sim Guardian Daemon (single-pass Linux /proc check):")
+    write_line("  Active devices : ${sum.active_devices} / max ${sum.max_recommended_devices} (32 GiB RAM)")
+    for ev in evs {
+        write_line("  Event          : ${ev}")
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let sub = std.sys.Env.arg(0u64) ?? "info"
     if sub == "info" {
         cmd_info()
@@ -323,9 +341,16 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     } else if sub == "rss" {
         let pid = std.sys.Env.arg(1u64) ?? "self"
         cmd_rss(pid)
+    } else if sub == "daemon" {
+        cmd_daemon()
     } else if sub == "boot" {
-        let udid = std.sys.Env.arg(1u64) ?? "IPHONE-01"
-        cmd_boot(udid)
+        let a1 = std.sys.Env.arg(1u64) ?? "IPHONE-01"
+        if a1 == "--exec" {
+            let udid = std.sys.Env.arg(2u64) ?? "IPHONE-01"
+            cmd_boot(udid, true)
+        } else {
+            cmd_boot(a1, false)
+        }
     } else if sub == "run-macho" {
         let path = std.sys.Env.arg(1u64) ?? "--demo"
         provide { std.Unsafe } {
@@ -348,6 +373,6 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             }
         }
     } else {
-        write_line("Usage: bloodx86sim <info | check | bench | run-macho [--demo|FILE] | aot <build|inspect> FILE | rss [self|PID] | pool [RAM_GB] | plan [UDID] | boot [UDID]>")
+        write_line("Usage: bloodx86sim <info | check | bench | run-macho [--demo|FILE] | aot <build|inspect> FILE | rss [self|PID] | daemon | pool [RAM_GB] | plan [UDID] | boot [--exec] [UDID]>")
     }
 }

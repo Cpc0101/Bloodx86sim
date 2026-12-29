@@ -61,6 +61,8 @@ pub enum Op {
     Cas
     LdrFpUoff
     StrFpUoff
+    LdrQ
+    StrQ
     Fadd
     Fsub
     Fmul
@@ -71,6 +73,11 @@ pub enum Op {
     FmovFpToGp
     Scvtf
     Fcvtzs
+    NeonAdd4S
+    NeonAdd16B
+    NeonOrr16B
+    NeonEor16B
+    NeonAnd16B
     B
     Bl
     BCond
@@ -515,6 +522,15 @@ pub fn decode(raw: u32) -> DecodedInsn {
                 insn.imm = imm12 << size.to_i64()
                 insn.op = if opc == 1u32 { .LdrFpUoff } else { .StrFpUoff }
                 return insn
+            } else if (opc == 2u32 || opc == 3u32) && size == 0u8 {
+                // 128-bit NEON LDR/STR Qt, [Xn, #imm*16]
+                insn.is_64 = true
+                insn.rd = rd
+                insn.rn = rn
+                insn.shift = 4u8
+                insn.imm = imm12 << 4i64
+                insn.op = if opc == 3u32 { .LdrQ } else { .StrQ }
+                return insn
             }
         }
         // Load/Store Register (unscaled / pre-index / post-index)
@@ -720,6 +736,37 @@ pub fn decode(raw: u32) -> DecodedInsn {
                 return insn
             } else if rmode == 0u32 && opcode == 7u32 {
                 insn.op = .FmovGpToFp
+                return insn
+            }
+        }
+        // Advanced SIMD 128-bit (Q=1) three-same: ADD.4S, ADD.16B, ORR.16B, EOR.16B, AND.16B
+        if (raw & 0xdf20fc00u32) == 0x4e208400u32 {
+            let size = (raw >> 22u32) & 0x3u32
+            let u_bit = (raw >> 29u32) & 1u32
+            if u_bit == 0u32 && (size == 0u32 || size == 2u32) {
+                insn.is_64 = true
+                insn.rd = rd
+                insn.rn = rn
+                insn.rm = rm
+                insn.op = if size == 2u32 { .NeonAdd4S } else { .NeonAdd16B }
+                return insn
+            }
+        }
+        if (raw & 0xdf20fc00u32) == 0x4e201c00u32 {
+            let u_bit = (raw >> 29u32) & 1u32
+            let size = (raw >> 22u32) & 0x3u32
+            insn.is_64 = true
+            insn.rd = rd
+            insn.rn = rn
+            insn.rm = rm
+            if u_bit == 0u32 && size == 0u32 {
+                insn.op = .NeonAnd16B
+                return insn
+            } else if u_bit == 0u32 && size == 2u32 {
+                insn.op = .NeonOrr16B
+                return insn
+            } else if u_bit == 1u32 && size == 0u32 {
+                insn.op = .NeonEor16B
                 return insn
             }
         }

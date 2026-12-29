@@ -1,0 +1,145 @@
+namespace sim_ctl
+
+// `dyld_sim` Native Shortcuts & Compact Image Atlas (inspired by upstream x86sim dyldsim.cpp & atlas.cpp).
+//
+// Accelerates iOS app/daemon startup by running Mach-O export-trie symbol lookup natively in Blood
+// (instead of emulating Apple's byte-by-byte ARM64 ULEB128 loop) and maintaining a tiny SoA
+// image atlas for CoreSymbolication / LLDB / task_info(TASK_DYLD_INFO).
+
+@derive(Copy, Eq, Show)
+pub struct ExportedSymbol {
+    pub flags: u64
+    pub address: u64
+}
+
+// Decodes an unsigned LEB128 integer from `trie[pos..]`, returning (value, next_pos).
+pub fn read_uleb128(trie: [u8], start: u64) -> Option<(u64, u64)> {
+    let val: u64 = 0u64
+    let shift: u64 = 0u64
+    let pos = start
+    while pos < trie.len && shift < 64u64 {
+        let b = trie[pos]
+        val = val | (((b & 0x7fu8).to_u64()) << shift)
+        pos = pos + 1u64
+        if (b & 0x80u8) == 0u8 {
+            return .Some((val, pos))
+        }
+        shift = shift + 7u64
+    }
+    .None
+}
+
+// Native zero-alloc Mach-O export-trie lookup (replaces emulated dyld_sim TrieWalk!).
+// Returns the symbol's flags & relative address if found in `trie`.
+pub fn walk_export_trie(trie: [u8], symbol: str) -> Option<ExportedSymbol> {
+    if trie.len == 0u64 {
+        return .None
+    }
+    let sym_bs: [u8] = symbol
+    let sym_pos: u64 = 0u64
+    let node: u64 = 0u64
+    let depth: u64 = 0u64
+
+    while node < trie.len && depth < 128u64 {
+        depth = depth + 1u64
+        let .Some((term_size, after_term_sz)) = read_uleb128(trie, node) else { return .None }
+        if sym_pos == sym_bs.len {
+            if term_size == 0u64 {
+                return .None
+            }
+            let .Some((flags, p1)) = read_uleb128(trie, after_term_sz) else { return .None }
+            let .Some((addr, _p2)) = read_uleb128(trie, p1) else { return .None }
+            return .Some(ExportedSymbol { flags, address: addr })
+        }
+
+        let children_off = after_term_sz + term_size
+        if children_off >= trie.len {
+            return .None
+        }
+        let child_count = trie[children_off].to_u64()
+        let cur = children_off + 1u64
+        let matched = false
+        for _c in 0..child_count {
+            // Match NUL-terminated edge label against sym_bs[sym_pos..]
+            let edge_start = cur
+            while cur < trie.len && trie[cur] != 0u8 {
+                cur = cur + 1u64
+            }
+            if cur >= trie.len {
+                return .None
+            }
+            let edge_len = cur - edge_start
+            cur = cur + 1u64 // skip NUL
+            let .Some((child_node, next_cur)) = read_uleb128(trie, cur) else { return .None }
+            cur = next_cur
+
+            if sym_pos + edge_len <= sym_bs.len {
+                let eq = true
+                for k in 0..edge_len {
+                    if trie[edge_start + k] != sym_bs[sym_pos + k] {
+                        eq = false
+                        break
+                    }
+                }
+                if eq {
+                    sym_pos = sym_pos + edge_len
+                    node = child_node
+                    matched = true
+                    break
+                }
+            }
+        }
+        if !matched {
+            return .None
+        }
+    }
+    .None
+}
+
+// Compact SoA Process Image Atlas (minimal RAM per loaded Mach-O dylib/executable).
+@derive(Copy, Eq, Show, std.SoA)
+pub struct AtlasEntry {
+    pub load_addr: u64
+    pub vm_size: u64
+    pub uuid_lo: u64
+    pub uuid_hi: u64
+    pub text_off: u32
+    pub is_dyld_cache: bool
+}
+
+pub struct ImageAtlas {
+    pub entries: AtlasEntry.SoA
+    pub names: Vec<str>
+}
+
+pub fn ImageAtlas.new() -> ImageAtlas {
+    ImageAtlas {
+        entries: AtlasEntry.SoA.new()
+        names: Vec.with_capacity<str>(32u64)
+    }
+}
+
+pub fn ImageAtlas.register(mut a: ImageAtlas, name: str, load_addr: u64, vm_size: u64, uuid_lo: u64, uuid_hi: u64, is_dyld_cache: bool) {
+    a.entries.push(AtlasEntry {
+        load_addr
+        vm_size
+        uuid_lo
+        uuid_hi
+        text_off: 0u32
+        is_dyld_cache
+    })
+    a.names.push(name.clone())
+}
+
+// Resolves which loaded Mach-O image owns a guest PC (for symbolication, crash logs & AOT chunking).
+pub fn ImageAtlas.find_image_for_pc(a: ImageAtlas, pc: u64) -> Option<u64> {
+    let n = a.entries.len()
+    for i in 0..n {
+        let base = a.entries.load_addr[i]
+        let sz = a.entries.vm_size[i]
+        if pc >= base && pc < base + sz {
+            return .Some(i)
+        }
+    }
+    .None
+}

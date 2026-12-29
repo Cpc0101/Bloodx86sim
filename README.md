@@ -41,12 +41,12 @@ Bloodx86sim/
 
 | 指标 | 实测结果 |
 |---|---|
-| `bloodx86sim` 统一二进制体积 | **471 KiB** |
-| `libblood_arm64jit.so` Darling C-ABI 动态库体积 | **227 KiB**（含自动生成 `blood_arm64jit.h`） |
-| 进程常驻内存（`/proc/self/statm`） | 总 RSS **1,068 KiB**，其中私有内存仅 **100 KiB** |
-| Tier-0 冷解释器吞吐（ARM64 `sum(1..100000)`） | **~131 MIPS**（0 堆分配，0 代码槽内存） |
-| Tier-1 原生 x86-64 JIT 吞吐（自循环融合 + 寄存器钉扎） | **~9,531 MIPS（~72× 提速）**，0 堆分配，仅发射 444 B 机器码 |
-| 1206×2622 iPhone 16 Pro 稀疏 8×8 画面运动扫描 | **~0.66 ms**（0 堆分配） |
+| `bloodx86sim` 统一二进制体积 | **779 KiB** |
+| `libblood_arm64jit.so` Darling C-ABI 动态库体积 | **251 KiB**（含自动生成 `blood_arm64jit.h`） |
+| 守护进程私有常驻内存（`bloodx86sim daemon`） | **120 KiB**（执行 300M 指令 JIT 后峰值 RSS **1,364 KiB**） |
+| Tier-0 冷解释器吞吐（ARM64 `sum(1..100000)`） | **~120–131 MIPS**（0 堆分配，0 代码槽内存） |
+| Tier-1 原生 x86-64 JIT 吞吐（自循环融合 + 寄存器钉扎 + SSE2 FP/128 位 NEON） | **~9,500 MIPS（~79× 提速）**，0 堆分配，仅发射 444 B 机器码 |
+| 1206×2622 iPhone 16 Pro 稀疏 8×8 画面运动扫描 | **~0.64 ms**（0 堆分配） |
 | 32 GiB RAM 理论多开容量（512 MiB 共享 `.baot` + 600 MiB/台预算） | **48 台 iPhone 并发** |
 
 ## 快速开始
@@ -61,7 +61,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 ### 2. 检查、运行原生测试、C-ABI 联调与基准测试
 
 ```sh
-make all      # check + 19 项原生测试 + 构建 bloodx86sim & libblood_arm64jit.so + C-ABI 实机联调
+make all      # check + 23 项原生测试 + 构建 bloodx86sim & libblood_arm64jit.so + C-ABI 实机联调
 make bench    # 运行速度与内存实测基准
 ```
 
@@ -74,7 +74,8 @@ make bench    # 运行速度与内存实测基准
 ./target/bloodx86sim aot build /tmp/demo.baot   # 构建跨进程 MAP_SHARED 共享 PIC .baot 镜像
 ./target/bloodx86sim aot inspect /tmp/demo.baot # 以 MAP_SHARED PROT_READ|PROT_EXEC 校验 .baot 镜像
 ./target/bloodx86sim rss self                   # 查看 Linux /proc/<pid>/statm 共享/私有 RSS 明细
+./target/bloodx86sim daemon                     # 运行低内存多设备 Guardian 守护巡检（单进程仅 ~120 KiB 私有内存）
 ./target/bloodx86sim pool 32                    # 计算 32 GiB RAM 下的多开容量与共享 AOT 预算
-./target/bloodx86sim boot IPHONE-01             # 检查 Darling + mtlvk + iOS Runtime 启动就绪并输出隔离方案
+./target/bloodx86sim boot [--exec] IPHONE-01    # 检查或拉起 Darling + mtlvk + iOS Runtime 隔离实例
 ./target/bloodx86sim bench                      # 运行 Tier-0 / Tier-1 JIT / MADV_DONTNEED / FrameRing 基准
 ```

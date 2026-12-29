@@ -419,3 +419,119 @@ pub fn Asm.patch_rel32(mut a: Asm, patch_at: u64, target_pos: u64) {
     let rel = (target_pos.to_i64() - next_rip.to_i64()).to_i32()
     a.buf.put_u32_le(patch_at, rel.to_u32())
 }
+
+// ---- x86-64 SSE2 Scalar FP & 128-bit SIMD Encoders (XMM0..XMM3 caller-saved) ----
+
+pub const XMM0: u8 = 0u8
+pub const XMM1: u8 = 1u8
+pub const XMM2: u8 = 2u8
+pub const XMM3: u8 = 3u8
+
+// movsd xmm, [base + disp] (loads low 64 bits, zeros high 64 bits)
+pub fn Asm.movsd_xm(mut a: Asm, xmm: u8, base: u8, disp: i32) {
+    a.buf.push_byte(0xf2u8)
+    emit_rex(mut a, false, xmm, 0u8, base)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x10u8)
+    emit_mem_disp(mut a, xmm, base, disp)
+}
+
+// movsd [base + disp], xmm
+pub fn Asm.movsd_mx(mut a: Asm, base: u8, disp: i32, xmm: u8) {
+    a.buf.push_byte(0xf2u8)
+    emit_rex(mut a, false, xmm, 0u8, base)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x11u8)
+    emit_mem_disp(mut a, xmm, base, disp)
+}
+
+// movss xmm, [base + disp] (loads low 32 bits, zeros high 96 bits)
+pub fn Asm.movss_xm(mut a: Asm, xmm: u8, base: u8, disp: i32) {
+    a.buf.push_byte(0xf3u8)
+    emit_rex(mut a, false, xmm, 0u8, base)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x10u8)
+    emit_mem_disp(mut a, xmm, base, disp)
+}
+
+// movss [base + disp], xmm
+pub fn Asm.movss_mx(mut a: Asm, base: u8, disp: i32, xmm: u8) {
+    a.buf.push_byte(0xf3u8)
+    emit_rex(mut a, false, xmm, 0u8, base)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x11u8)
+    emit_mem_disp(mut a, xmm, base, disp)
+}
+
+// movhpd xmm, [base + disp] (loads high 64 bits into XMM lane 1 without touching lane 0)
+pub fn Asm.movhpd_xm(mut a: Asm, xmm: u8, base: u8, disp: i32) {
+    a.buf.push_byte(0x66u8)
+    emit_rex(mut a, false, xmm, 0u8, base)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x16u8)
+    emit_mem_disp(mut a, xmm, base, disp)
+}
+
+// movhpd [base + disp], xmm (stores high 64 bits of XMM)
+pub fn Asm.movhpd_mx(mut a: Asm, base: u8, disp: i32, xmm: u8) {
+    a.buf.push_byte(0x66u8)
+    emit_rex(mut a, false, xmm, 0u8, base)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x17u8)
+    emit_mem_disp(mut a, xmm, base, disp)
+}
+
+// movdqu xmm, [base + index + disp] (128-bit unaligned guest RAM load)
+pub fn Asm.movdqu_xm_sib(mut a: Asm, xmm: u8, base: u8, index: u8, disp: i32) {
+    a.buf.push_byte(0xf3u8)
+    emit_rex(mut a, false, xmm, index, base)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x6fu8)
+    emit_mem_sib(mut a, xmm, base, index, disp)
+}
+
+// movdqu [base + index + disp], xmm (128-bit unaligned guest RAM store)
+pub fn Asm.movdqu_mx_sib(mut a: Asm, base: u8, index: u8, disp: i32, xmm: u8) {
+    a.buf.push_byte(0xf3u8)
+    emit_rex(mut a, false, xmm, index, base)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x7fu8)
+    emit_mem_sib(mut a, xmm, base, index, disp)
+}
+
+// Scalar FP binary op (op: 0x58=ADD, 0x5c=SUB, 0x59=MUL, 0x5e=DIV; is_f64: true=sd, false=ss)
+pub fn Asm.fp_rr(mut a: Asm, opcode: u8, dst: u8, src: u8, is_f64: bool) {
+    a.buf.push_byte(if is_f64 { 0xf2u8 } else { 0xf3u8 })
+    emit_rex(mut a, false, dst, 0u8, src)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(opcode)
+    a.buf.push_byte(modrm(3u8, dst, src))
+}
+
+// cvtsi2sd / cvtsi2ss xmm, gp
+pub fn Asm.cvtsi2fp(mut a: Asm, xmm: u8, gp: u8, is_f64: bool, int_64: bool) {
+    a.buf.push_byte(if is_f64 { 0xf2u8 } else { 0xf3u8 })
+    emit_rex(mut a, int_64, xmm, 0u8, gp)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x2au8)
+    a.buf.push_byte(modrm(3u8, xmm, gp))
+}
+
+// cvttsd2si / cvttss2si gp, xmm
+pub fn Asm.cvttfp2si(mut a: Asm, gp: u8, xmm: u8, is_f64: bool, int_64: bool) {
+    a.buf.push_byte(if is_f64 { 0xf2u8 } else { 0xf3u8 })
+    emit_rex(mut a, int_64, gp, 0u8, xmm)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x2cu8)
+    a.buf.push_byte(modrm(3u8, gp, xmm))
+}
+
+// 128-bit packed integer SIMD op (0xfe=PADDD, 0xfc=PADDB, 0xeb=POR, 0xef=PXOR, 0xdb=PAND)
+pub fn Asm.simd_rr(mut a: Asm, opcode: u8, dst: u8, src: u8) {
+    a.buf.push_byte(0x66u8)
+    emit_rex(mut a, false, dst, 0u8, src)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(opcode)
+    a.buf.push_byte(modrm(3u8, dst, src))
+}
+

@@ -166,3 +166,155 @@ test "file-backed MAP_SHARED .baot executes natively from Linux page cache with 
     }
 }
 
+test "JIT compiles and NATIVELY executes ARM64 SSE2 FP and 128-bit NEON SIMD on x86-64 CPU" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    // Scalar FP + 128-bit NEON kernel (executed 100% natively via x86-64 SSE2 JIT, 0 interp blocks!):
+    //   0x00: SCVTF D0, X0        (0x9e620000) -> 12.0
+    //   0x04: SCVTF D1, X1        (0x9e620021) -> 3.0
+    //   0x08: FADD  D2, D0, D1    (0x1e612802) -> 15.0
+    //   0x0c: FMUL  D2, D2, D1    (0x1e610842) -> 45.0
+    //   0x10: FCVTZS X2, D2       (0x9e780042) -> X2 = 45
+    //   0x14: LDR   Q4, [X3, #0]  (0x3dc00064) -> Q4 = [1, 2, 3, 4] (4x u32)
+    //   0x18: LDR   Q5, [X3, #16] (0x3dc00465) -> Q5 = [10, 20, 30, 40]
+    //   0x1c: ADD   V6.4S, V4.4S, V5.4S (0x4ea58486) -> SSE2 PADDD -> [11, 22, 33, 44]
+    //   0x20: STR   Q6, [X3, #32] (0x3d800866) -> store 128-bit result to RAM
+    //   0x24: RET
+    mem.put_u32_le(0u64, 0x9e620000u32)
+    mem.put_u32_le(4u64, 0x9e620021u32)
+    mem.put_u32_le(8u64, 0x1e612802u32)
+    mem.put_u32_le(12u64, 0x1e610842u32)
+    mem.put_u32_le(16u64, 0x9e780042u32)
+    mem.put_u32_le(20u64, 0x3dc00064u32)
+    mem.put_u32_le(24u64, 0x3dc00465u32)
+    mem.put_u32_le(28u64, 0x4ea58486u32)
+    mem.put_u32_le(32u64, 0x3d800866u32)
+    mem.put_u32_le(36u64, enc_ret())
+
+    // Seed two 128-bit vectors at guest offset 0x200 and 0x210
+    let data_base: u64 = 0x200u64
+    mem.put_u32_le(data_base + 0u64, 1u32)
+    mem.put_u32_le(data_base + 4u64, 2u32)
+    mem.put_u32_le(data_base + 8u64, 3u32)
+    mem.put_u32_le(data_base + 12u64, 4u32)
+    mem.put_u32_le(data_base + 16u64, 10u32)
+    mem.put_u32_le(data_base + 20u64, 20u32)
+    mem.put_u32_le(data_base + 24u64, 30u32)
+    mem.put_u32_le(data_base + 28u64, 40u32)
+
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            // Allocate real mmap guest RAM so we know its exact raw host pointer for JIT loads/stores
+            let ram_sz: u64 = 4096u64
+            let ram_ptr = LinuxVm.mmap(
+                0u64
+                std.ffi.CSize.from_u64(ram_sz)
+                PROT_READ | PROT_WRITE
+                MAP_PRIVATE | MAP_ANONYMOUS
+                -1i32
+                std.ffi.COff.from_i64(0i64)
+            )
+            assert ram_ptr != MAP_FAILED && ram_ptr != 0u64
+            let dst = std.ffi.MutPtr.from_raw<u8>(ram_ptr)
+            let view = mem.view_of()
+            for i in 0..ram_sz {
+                dst.write_at(i, view[i])
+            }
+
+            let eng = JitEngine.create(256u64 * 1024u64, 10u32, 0u32)?
+            let st = a64_core.GuestState.new()
+            st.set_x(0u8, 12u64)
+            st.set_x(1u8, 3u64)
+            st.set_x(3u8, data_base)
+
+            let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), ram_ptr, 100u64)?
+            assert st.exit_reason == a64_core.EXIT_HALT
+            assert st.get_x(2u8) == 45u64
+            assert eng.stats.interp_blocks == 0u64
+            assert eng.stats.jit_compiles == 1u64
+
+            // Verify 128-bit NEON PADDD result written directly to host mmap'd guest RAM!
+            let p32 = std.ffi.Ptr.from_raw<u32>(ram_ptr + data_base + 32u64)
+            assert p32.read_at(0u64) == 11u32
+            assert p32.read_at(1u64) == 22u32
+            assert p32.read_at(2u64) == 33u32
+            assert p32.read_at(3u64) == 44u32
+
+            eng.destroy()
+            let _ = LinuxVm.munmap(ram_ptr, std.ffi.CSize.from_u64(ram_sz))
+        }
+    }
+}
+
+test "native x86-64 _objc_msgSend inline cache probe handles HIT, MISS, and nil receiver" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    // Layout in mmap'd guest RAM:
+    //   0x100: obj (isa = 0x200)
+    //   0x200: objc_class { isa=0, super=0, buckets=0x300, mask=3 }
+    //   0x300: buckets[4] (each 16B: { imp: u64, sel: u64 })
+    //     SEL = 0x42 -> idx = 0x42 & 3 = 2 -> buckets[2] at 0x320 = { imp: 0x500, sel: 0x42 }
+    //   0x500: IMP implementation: MOVZ X0, #777; RET
+    //   0x600: miss fallback:      MOVZ X0, #999; RET
+    let obj_addr: u64 = 0x100u64
+    let cls_addr: u64 = 0x200u64
+    let bkt_addr: u64 = 0x300u64
+    let imp_pc: u64 = 0x500u64
+    let miss_pc: u64 = 0x600u64
+    let msgsend_pc: u64 = 0x400u64
+
+    mem.put_u64_le(obj_addr, cls_addr)
+    mem.put_u64_le(cls_addr + 16u64, bkt_addr)
+    mem.put_u32_le(cls_addr + 24u64, 3u32)
+    mem.put_u64_le(bkt_addr + (2u64 * 16u64), imp_pc)
+    mem.put_u64_le(bkt_addr + (2u64 * 16u64) + 8u64, 0x42u64)
+
+    mem.put_u32_le(imp_pc, enc_movz64(0u32, 777u32, 0u32))
+    mem.put_u32_le(imp_pc + 4u64, enc_ret())
+    mem.put_u32_le(miss_pc, enc_movz64(0u32, 999u32, 0u32))
+    mem.put_u32_le(miss_pc + 4u64, enc_ret())
+
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            let ram_sz: u64 = 4096u64
+            let ram_ptr = LinuxVm.mmap(0u64, std.ffi.CSize.from_u64(ram_sz), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1i32, std.ffi.COff.from_i64(0i64))
+            assert ram_ptr != MAP_FAILED && ram_ptr != 0u64
+            let dst = std.ffi.MutPtr.from_raw<u8>(ram_ptr)
+            let view = mem.view_of()
+            for i in 0..ram_sz {
+                dst.write_at(i, view[i])
+            }
+
+            let eng = JitEngine.create(256u64 * 1024u64, 10u32, 0u32)?
+            let _ = eng.install_objc_msgsend(msgsend_pc, miss_pc)?
+
+            // Case 1: Cache HIT -> jumps straight to imp_pc -> X0 = 777!
+            let st1 = a64_core.GuestState.new()
+            st1.pc = msgsend_pc
+            st1.set_x(0u8, obj_addr)
+            st1.set_x(1u8, 0x42u64)
+            let _ = eng.run(mut st1, mut mem.slice_mut(0u64, 4096u64), ram_ptr, 100u64)?
+            assert st1.get_x(0u8) == 777u64
+
+            // Case 2: Cache MISS (unseen SEL = 0x99) -> falls back to miss_pc -> X0 = 999!
+            let st2 = a64_core.GuestState.new()
+            st2.pc = msgsend_pc
+            st2.set_x(0u8, obj_addr)
+            st2.set_x(1u8, 0x99u64)
+            let _ = eng.run(mut st2, mut mem.slice_mut(0u64, 4096u64), ram_ptr, 100u64)?
+            assert st2.get_x(0u8) == 999u64
+
+            // Case 3: nil receiver (X0 = 0) -> returns 0 immediately without touching memory!
+            let st3 = a64_core.GuestState.new()
+            st3.pc = msgsend_pc
+            st3.set_x(0u8, 0u64)
+            st3.set_x(1u8, 0x42u64)
+            let _ = eng.run(mut st3, mut mem.slice_mut(0u64, 4096u64), ram_ptr, 100u64)?
+            assert st3.exit_reason == a64_core.EXIT_HALT
+            assert st3.get_x(0u8) == 0u64
+
+            eng.destroy()
+            let _ = LinuxVm.munmap(ram_ptr, std.ffi.CSize.from_u64(ram_sz))
+        }
+    }
+}
+
+

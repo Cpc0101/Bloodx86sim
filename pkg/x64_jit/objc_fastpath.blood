@@ -1,0 +1,128 @@
+namespace x64_jit
+
+// Inline x86-64 `_objc_msgSend` Cache Probe & Darwin TSD Fast-Path (100% PIC!).
+//
+// On iOS/UIKit/SpringBoard, Objective-C message dispatch accounts for 15-30% of CPU time.
+// Instead of translating libobjc's ARM64 cache probe loop instruction-by-instruction,
+// Bloodx86sim emits a tight native x86-64 cache probe directly into the code slab:
+//
+//   ARM64 objc_class cache layout (64-bit Darwin):
+//     cls + 0x00 : isa
+//     cls + 0x08 : superclass
+//     cls + 0x10 : buckets_ptr (48-bit pointer in low bits)
+//     cls + 0x18 : mask (u32 in low 32 bits; power-of-two - 1)
+//   Each bucket (16 bytes): { imp: u64 (offset 0), sel: u64 (offset 8) }
+//
+// Fast-path behavior (RDI = &mut GuestState, RSI = mem_base):
+//   1. If X0 (self) == 0 -> nil receiver: set X0 = 0, return to X30 (LR) immediately!
+//   2. Load isa = *(u64*)(mem_base + (self & TBI_MASK)), cls = isa & ISA_MASK.
+//   3. Load buckets = *(u64*)(mem_base + cls + 16) & TBI_MASK, mask = *(u32*)(mem_base + cls + 24).
+//   4. idx = (X1 & mask); probe bucket at buckets + (idx << 4).
+//   5. If bucket.sel == X1 -> HIT! Return bucket.imp as next GuestState.pc!
+//   6. Otherwise -> MISS! Return `miss_fallback_pc` (libobjc slow path).
+
+pub const OBJC_ISA_MASK: u64 = 0x0000000ffffffff8u64
+
+// Emits a 100% position-independent x86-64 `_objc_msgSend` inline cache probe into `a`.
+pub fn emit_objc_msgsend_fastpath(mut a: Asm, miss_fallback_pc: u64) -> u32 {
+    let start = a.pos()
+
+    // Load RSI = GuestState.mem_base, R8 = X0 (self), R9 = X1 (SEL _cmd)
+    a.mov_rm64(RSI, RDI, a64_core.OFF_MEM_BASE)
+    a.mov_rm64(R8, RDI, a64_core.OFF_X0)
+    a.mov_rm64(R9, RDI, a64_core.OFF_X0 + 8i32)
+
+    // 1. nil receiver fast exit: if self == 0 -> return to LR (X30) with X0 = 0
+    a.test_rr(R8, R8, true)
+    let not_nil = a.jcc_rel32(CC_NE, 0i32)
+    a.mov_mi64(RDI, a64_core.OFF_X0, 0i32)
+    a.mov_rm64(RAX, RDI, a64_core.OFF_X0 + (30i32 * 8i32)) // X30 (LR)
+    a.mov_mr64(RDI, a64_core.OFF_PC, RAX)
+    a.test_rr(RAX, RAX, true)
+    let skip_halt = a.jcc_rel32(CC_NE, 0i32)
+    a.mov_mi64(RDI, a64_core.OFF_EXIT_REASON, a64_core.EXIT_HALT.to_i32())
+    a.patch_rel32(skip_halt, a.pos())
+    a.ret()
+
+    // 2. Non-nil: check tagged pointer (bit 63 set -> fallback to slow path)
+    a.patch_rel32(not_nil, a.pos())
+    a.test_rr(R8, R8, true)
+    let miss_tagged = a.jcc_rel32(CC_S, 0i32)
+
+    // 3. Load isa = [RSI + (self & TBI_MASK)], cls = isa & OBJC_ISA_MASK
+    a.mov_rr64(RAX, R8)
+    a.mov_ri64(RCX, a64_core.TBI_MASK)
+    a.and_rr(RAX, RCX, true)
+    a.load_sib(R10, RSI, RAX, 0i32, 3u8)      // R10 = isa
+    a.mov_ri64(RCX, OBJC_ISA_MASK)
+    a.and_rr(R10, RCX, true)                  // R10 = cls
+    a.test_rr(R10, R10, true)
+    let miss_null_cls = a.jcc_rel32(CC_E, 0i32)
+
+    // 4. Load buckets = [RSI + cls + 16] & TBI_MASK, mask = u32 [RSI + cls + 24]
+    a.load_sib(R11, RSI, R10, 16i32, 3u8)     // R11 = buckets_raw
+    a.mov_ri64(RCX, a64_core.TBI_MASK)
+    a.and_rr(R11, RCX, true)                  // R11 = buckets_addr
+    a.load_sib(RDX, RSI, R10, 24i32, 2u8)     // RDX = mask (zero-extended u32)
+    a.test_rr(R11, R11, true)
+    let miss_null_buckets = a.jcc_rel32(CC_E, 0i32)
+
+    // 5. Probe slot: idx = (SEL & mask), entry_addr = buckets + (idx << 4)
+    a.mov_rr64(RAX, R9)
+    a.and_rr(RAX, RDX, true)                  // RAX = idx
+    a.shift_ri(4u8, RAX, 4u8, true)           // RAX = idx * 16
+    a.add_rr(RAX, R11, true)                  // RAX = &buckets[idx]
+
+    // Compare bucket.sel ([RSI + RAX + 8]) == R9 (_cmd)
+    a.load_sib(RCX, RSI, RAX, 8i32, 3u8)      // RCX = bucket.sel
+    a.cmp_rr(RCX, R9, true)
+    let miss_sel = a.jcc_rel32(CC_NE, 0i32)
+
+    // 6. CACHE HIT! Load imp = [RSI + RAX + 0], write GuestState.pc = imp, return!
+    a.load_sib(RAX, RSI, RAX, 0i32, 3u8)      // RAX = imp
+    a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, 1i32)
+    a.mov_mr64(RDI, a64_core.OFF_PC, RAX)
+    a.ret()
+
+    // 7. CACHE MISS -> return miss_fallback_pc
+    let miss_pos = a.pos()
+    a.patch_rel32(miss_tagged, miss_pos)
+    a.patch_rel32(miss_null_cls, miss_pos)
+    a.patch_rel32(miss_null_buckets, miss_pos)
+    a.patch_rel32(miss_sel, miss_pos)
+    a.mov_ri64(RAX, miss_fallback_pc)
+    a.mov_mr64(RDI, a64_core.OFF_PC, RAX)
+    a.ret()
+
+    (a.pos() - start).to_u32()
+}
+
+// Emits a single-instruction native Darwin TSD read (`pthread_getspecific(slot)` for slots 0..6)
+// directly from GuestState.tsd[slot] -> X0 and returns to X30 (LR).
+pub fn emit_darwin_tsd_get_fastpath(mut a: Asm, slot: u8) -> u32 {
+    let start = a.pos()
+    let clamped = if slot < 7u8 { slot } else { 0u8 }
+    let off = a64_core.OFF_TSD + (clamped.to_i32() * 8i32)
+    a.mov_rm64(RAX, RDI, off)
+    a.mov_mr64(RDI, a64_core.OFF_X0, RAX)
+    a.mov_rm64(RAX, RDI, a64_core.OFF_X0 + (30i32 * 8i32))
+    a.mov_mr64(RDI, a64_core.OFF_PC, RAX)
+    a.test_rr(RAX, RAX, true)
+    let skip_halt = a.jcc_rel32(CC_NE, 0i32)
+    a.mov_mi64(RDI, a64_core.OFF_EXIT_REASON, a64_core.EXIT_HALT.to_i32())
+    a.patch_rel32(skip_halt, a.pos())
+    a.ret()
+    (a.pos() - start).to_u32()
+}
+
+// Installs a native `_objc_msgSend` fast-path stub at `guest_pc` directly into JitEngine's slab & FastDispatch.
+pub fn JitEngine.install_objc_msgsend(mut e: JitEngine, guest_pc: u64, miss_fallback_pc: u64) -> u64 needs { LinuxVm, std.Unsafe } fails { SlabError } {
+    e.asm.clear()
+    let _ = emit_objc_msgsend_fastpath(mut e.asm, miss_fallback_pc)
+    let entry = e.slab.append_code(e.asm.buf.view_of())?
+    e.slab.make_executable()?
+    e.dispatch.insert(guest_pc, entry)
+    e.stats.code_bytes_used = e.slab.used
+    e.stats.slab_committed_bytes = e.slab.committed_bytes()
+    entry
+}

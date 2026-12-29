@@ -64,3 +64,45 @@ test "read live Linux /proc/self/statm memory breakdown" {
     }
 }
 
+test "dyld_sim native export-trie walker and SoA ImageAtlas lookup" {
+    // Minimal Mach-O export trie encoding symbol "_objc_msgSend" -> flags=0, addr=0x1234
+    // Node 0 (root): term_size=0, child_count=1, edge="_objc_msgSend\0", child_node=17
+    // Node 17 (leaf): term_size=3, flags=0, addr=0x1234 (ULEB128: 0xb4, 0x24), child_count=0
+    let trie = std.bytes.Bytes.new()
+    trie.push_byte(0u8)   // term_size = 0
+    trie.push_byte(1u8)   // child_count = 1
+    trie.push_str("_objc_msgSend")
+    trie.push_byte(0u8)   // NUL
+    trie.push_byte(17u8)  // child offset = 17
+    // Offset 17:
+    trie.push_byte(3u8)   // term_size = 3
+    trie.push_byte(0u8)   // flags = 0
+    trie.push_byte(0xb4u8)
+    trie.push_byte(0x24u8) // 0x1234 in ULEB128
+    trie.push_byte(0u8)   // child_count = 0
+
+    let found = walk_export_trie(trie.view_of(), "_objc_msgSend")
+    assert found.is_some()
+    let .Some(sym) = found else { return }
+    assert sym.address == 0x1234u64
+    assert walk_export_trie(trie.view_of(), "_missing").is_none()
+
+    let atlas = ImageAtlas.new()
+    atlas.register("/usr/lib/libobjc.A.dylib", 0x1c0100000u64, 0x40000u64, 1u64, 2u64, true)
+    atlas.register("/Applications/App.app/App", 0x100000000u64, 0x10000u64, 3u64, 4u64, false)
+    assert atlas.find_image_for_pc(0x1c0101234u64) == .Some(0u64)
+    assert atlas.find_image_for_pc(0x100004000u64) == .Some(1u64)
+    assert atlas.find_image_for_pc(0x999999u64).is_none()
+}
+
+test "GuardianDaemon monitors live Linux process and enforces per-device memory budgets" {
+    provide { std.sys.Host } {
+        let d = GuardianDaemon.new(32u64 * 1024u64 * 1024u64 * 1024u64, 512u64 * 1024u64 * 1024u64, 600u64)
+        assert d.register_pid(1u32, 0u32, 600u64, 1000u64) // pid 0 -> "self"
+        let evs = d.tick(1000u64)
+        assert evs.len() == 1u64
+        assert d.ticks == 1u64
+    }
+}
+
+

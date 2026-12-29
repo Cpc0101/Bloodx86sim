@@ -11,7 +11,7 @@ namespace x64_jit
 //   - Flag fusion: SUBS/ADDS/ANDS followed by B.cond uses live host x86-64 EFLAGS directly.
 //   - 100% Position-Independent Code (PIC): zero baked host addresses -> clean shared AOT pages.
 
-pub const CODEGEN_VERSION: u32 = 0x00010001u32
+pub const CODEGEN_VERSION: u32 = 0x00010002u32
 pub const KEY_SCHEME: u64 = 1u64
 
 @derive(Copy, Eq, Show)
@@ -205,6 +205,9 @@ fn is_jit_supported(i: a64_core.DecodedInsn) -> bool {
         | .LdrUoff | .StrUoff | .LdrLit
         | .LdrPre | .StrPre | .LdrPost | .StrPost | .LdrReg | .StrReg
         | .Ldp | .Stp | .LdpPre | .StpPre | .LdpPost | .StpPost
+        | .LdrFpUoff | .StrFpUoff | .LdrQ | .StrQ
+        | .Fadd | .Fsub | .Fmul | .Fdiv | .FmovReg | .FmovGpToFp | .FmovFpToGp | .Scvtf | .Fcvtzs
+        | .NeonAdd4S | .NeonAdd16B | .NeonOrr16B | .NeonEor16B | .NeonAnd16B
         | .B | .Bl | .BCond | .Cbz | .Cbnz | .Tbz | .Tbnz | .Br | .Blr | .Ret | .Svc | .Brk
         | .MrsTpidr | .MrsTpidrro | .MsrTpidr => true
         _ => false
@@ -234,7 +237,8 @@ pub fn compile_block(mem: [u8], guest_pc: u64, max_insns: u32, mut a: Asm) -> Co
         match d.op {
             .LdrUoff | .StrUoff | .LdrLit
             | .LdrPre | .StrPre | .LdrPost | .StrPost | .LdrReg | .StrReg
-            | .Ldp | .Stp | .LdpPre | .StpPre | .LdpPost | .StpPost => { has_mem = true }
+            | .Ldp | .Stp | .LdpPre | .StpPre | .LdpPost | .StpPost
+            | .LdrFpUoff | .StrFpUoff | .LdrQ | .StrQ => { has_mem = true }
             _ => {}
         }
         insns.push(d)
@@ -655,6 +659,158 @@ pub fn compile_block(mem: [u8], guest_pc: u64, max_insns: u32, mut a: Asm) -> Co
                     a.add_ri(RAX, insn.imm.to_i32(), true)
                     emit_store_x(mut a, insn.rn, RAX, true, true)
                 }
+                live_flags = 0u8
+            }
+            .LdrFpUoff => {
+                let v_lo_off = a64_core.OFF_V_LO + (insn.rd.to_i32() * 8i32)
+                let v_hi_off = a64_core.OFF_V_HI + (insn.rd.to_i32() * 8i32)
+                emit_load_x(mut a, RAX, insn.rn, true)
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                a.load_sib(RDX, RSI, RAX, insn.imm.to_i32(), insn.shift)
+                a.mov_mr64(RDI, v_lo_off, RDX)
+                a.mov_mi64(RDI, v_hi_off, 0i32)
+                live_flags = 0u8
+            }
+            .StrFpUoff => {
+                let v_lo_off = a64_core.OFF_V_LO + (insn.rd.to_i32() * 8i32)
+                emit_load_x(mut a, RAX, insn.rn, true)
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                a.mov_rm64(RDX, RDI, v_lo_off)
+                a.store_sib(RSI, RAX, insn.imm.to_i32(), RDX, insn.shift)
+                live_flags = 0u8
+            }
+            .LdrQ => {
+                let v_lo_off = a64_core.OFF_V_LO + (insn.rd.to_i32() * 8i32)
+                let v_hi_off = a64_core.OFF_V_HI + (insn.rd.to_i32() * 8i32)
+                emit_load_x(mut a, RAX, insn.rn, true)
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                a.movdqu_xm_sib(XMM0, RSI, RAX, insn.imm.to_i32())
+                a.movsd_mx(RDI, v_lo_off, XMM0)
+                a.movhpd_mx(RDI, v_hi_off, XMM0)
+                live_flags = 0u8
+            }
+            .StrQ => {
+                let v_lo_off = a64_core.OFF_V_LO + (insn.rd.to_i32() * 8i32)
+                let v_hi_off = a64_core.OFF_V_HI + (insn.rd.to_i32() * 8i32)
+                emit_load_x(mut a, RAX, insn.rn, true)
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                a.movsd_xm(XMM0, RDI, v_lo_off)
+                a.movhpd_xm(XMM0, RDI, v_hi_off)
+                a.movdqu_mx_sib(RSI, RAX, insn.imm.to_i32(), XMM0)
+                live_flags = 0u8
+            }
+            .Fadd | .Fsub | .Fmul | .Fdiv => {
+                let rn_off = a64_core.OFF_V_LO + (insn.rn.to_i32() * 8i32)
+                let rm_off = a64_core.OFF_V_LO + (insn.rm.to_i32() * 8i32)
+                let rd_lo = a64_core.OFF_V_LO + (insn.rd.to_i32() * 8i32)
+                let rd_hi = a64_core.OFF_V_HI + (insn.rd.to_i32() * 8i32)
+                let op_b = match insn.op {
+                    .Fadd => 0x58u8
+                    .Fsub => 0x5cu8
+                    .Fmul => 0x59u8
+                    _ => 0x5eu8
+                }
+                if insn.is_64 {
+                    a.movsd_xm(XMM0, RDI, rn_off)
+                    a.movsd_xm(XMM1, RDI, rm_off)
+                    a.fp_rr(op_b, XMM0, XMM1, true)
+                    a.movsd_mx(RDI, rd_lo, XMM0)
+                } else {
+                    a.movss_xm(XMM0, RDI, rn_off)
+                    a.movss_xm(XMM1, RDI, rm_off)
+                    a.fp_rr(op_b, XMM0, XMM1, false)
+                    a.mov_mi64(RDI, rd_lo, 0i32)
+                    a.movss_mx(RDI, rd_lo, XMM0)
+                }
+                a.mov_mi64(RDI, rd_hi, 0i32)
+                live_flags = 0u8
+            }
+            .FmovReg => {
+                let rn_off = a64_core.OFF_V_LO + (insn.rn.to_i32() * 8i32)
+                let rd_lo = a64_core.OFF_V_LO + (insn.rd.to_i32() * 8i32)
+                let rd_hi = a64_core.OFF_V_HI + (insn.rd.to_i32() * 8i32)
+                if insn.is_64 {
+                    a.mov_rm64(RAX, RDI, rn_off)
+                } else {
+                    a.mov_rm32(RAX, RDI, rn_off)
+                }
+                a.mov_mr64(RDI, rd_lo, RAX)
+                a.mov_mi64(RDI, rd_hi, 0i32)
+                live_flags = 0u8
+            }
+            .FmovGpToFp => {
+                let rd_lo = a64_core.OFF_V_LO + (insn.rd.to_i32() * 8i32)
+                let rd_hi = a64_core.OFF_V_HI + (insn.rd.to_i32() * 8i32)
+                emit_load_x(mut a, RAX, insn.rn, false)
+                if !insn.is_64 {
+                    a.mov_rr32(RAX, RAX)
+                }
+                a.mov_mr64(RDI, rd_lo, RAX)
+                a.mov_mi64(RDI, rd_hi, 0i32)
+                live_flags = 0u8
+            }
+            .FmovFpToGp => {
+                let rn_off = a64_core.OFF_V_LO + (insn.rn.to_i32() * 8i32)
+                if insn.is_64 {
+                    a.mov_rm64(RAX, RDI, rn_off)
+                } else {
+                    a.mov_rm32(RAX, RDI, rn_off)
+                }
+                emit_store_x(mut a, insn.rd, RAX, false, insn.is_64)
+                live_flags = 0u8
+            }
+            .Scvtf => {
+                let rd_lo = a64_core.OFF_V_LO + (insn.rd.to_i32() * 8i32)
+                let rd_hi = a64_core.OFF_V_HI + (insn.rd.to_i32() * 8i32)
+                let int_64 = insn.shift != 0u8
+                emit_load_x(mut a, RAX, insn.rn, false)
+                a.cvtsi2fp(XMM0, RAX, insn.is_64, int_64)
+                if insn.is_64 {
+                    a.movsd_mx(RDI, rd_lo, XMM0)
+                } else {
+                    a.mov_mi64(RDI, rd_lo, 0i32)
+                    a.movss_mx(RDI, rd_lo, XMM0)
+                }
+                a.mov_mi64(RDI, rd_hi, 0i32)
+                live_flags = 0u8
+            }
+            .Fcvtzs => {
+                let rn_off = a64_core.OFF_V_LO + (insn.rn.to_i32() * 8i32)
+                let int_64 = insn.shift != 0u8
+                if insn.is_64 {
+                    a.movsd_xm(XMM0, RDI, rn_off)
+                } else {
+                    a.movss_xm(XMM0, RDI, rn_off)
+                }
+                a.cvttfp2si(RAX, XMM0, insn.is_64, int_64)
+                emit_store_x(mut a, insn.rd, RAX, false, int_64)
+                live_flags = 0u8
+            }
+            .NeonAdd4S | .NeonAdd16B | .NeonOrr16B | .NeonEor16B | .NeonAnd16B => {
+                let rn_lo = a64_core.OFF_V_LO + (insn.rn.to_i32() * 8i32)
+                let rn_hi = a64_core.OFF_V_HI + (insn.rn.to_i32() * 8i32)
+                let rm_lo = a64_core.OFF_V_LO + (insn.rm.to_i32() * 8i32)
+                let rm_hi = a64_core.OFF_V_HI + (insn.rm.to_i32() * 8i32)
+                let rd_lo = a64_core.OFF_V_LO + (insn.rd.to_i32() * 8i32)
+                let rd_hi = a64_core.OFF_V_HI + (insn.rd.to_i32() * 8i32)
+                a.movsd_xm(XMM0, RDI, rn_lo)
+                a.movhpd_xm(XMM0, RDI, rn_hi)
+                a.movsd_xm(XMM1, RDI, rm_lo)
+                a.movhpd_xm(XMM1, RDI, rm_hi)
+                let sop = match insn.op {
+                    .NeonAdd4S => 0xfeu8   // PADDD
+                    .NeonAdd16B => 0xfcu8  // PADDB
+                    .NeonOrr16B => 0xebu8  // POR
+                    .NeonEor16B => 0xefu8  // PXOR
+                    _ => 0xdbu8            // PAND
+                }
+                a.simd_rr(sop, XMM0, XMM1)
+                a.movsd_mx(RDI, rd_lo, XMM0)
+                a.movhpd_mx(RDI, rd_hi, XMM0)
                 live_flags = 0u8
             }
             .MrsTpidr => {
