@@ -1,0 +1,421 @@
+namespace x64_jit
+
+// Compact, zero-overhead x86-64 machine-code assembler emitting directly into std.bytes.Bytes.
+// All emitted code is 100% position-independent (zero baked absolute host addresses),
+// enabling clean read-only sharing across 40+ simulator processes.
+
+// x86-64 GP register encodings (0..15)
+pub const RAX: u8 = 0u8
+pub const RCX: u8 = 1u8
+pub const RDX: u8 = 2u8
+pub const RBX: u8 = 3u8
+pub const RSP: u8 = 4u8
+pub const RBP: u8 = 5u8
+pub const RSI: u8 = 6u8
+pub const RDI: u8 = 7u8
+pub const R8: u8 = 8u8
+pub const R9: u8 = 9u8
+pub const R10: u8 = 10u8
+pub const R11: u8 = 11u8
+pub const R12: u8 = 12u8
+pub const R13: u8 = 13u8
+pub const R14: u8 = 14u8
+pub const R15: u8 = 15u8
+
+// x86-64 condition codes (low 4 bits of Jcc/CMOVcc/SETcc)
+pub const CC_O: u8 = 0x0u8
+pub const CC_NO: u8 = 0x1u8
+pub const CC_B: u8 = 0x2u8   // unsigned < (CF=1)
+pub const CC_AE: u8 = 0x3u8  // unsigned >= (CF=0)
+pub const CC_E: u8 = 0x4u8   // == (ZF=1)
+pub const CC_NE: u8 = 0x5u8  // != (ZF=0)
+pub const CC_BE: u8 = 0x6u8  // unsigned <=
+pub const CC_A: u8 = 0x7u8   // unsigned >
+pub const CC_S: u8 = 0x8u8   // negative (SF=1)
+pub const CC_NS: u8 = 0x9u8  // non-negative (SF=0)
+pub const CC_L: u8 = 0xcu8   // signed <
+pub const CC_GE: u8 = 0xdu8  // signed >=
+pub const CC_LE: u8 = 0xeu8  // signed <=
+pub const CC_G: u8 = 0xfu8   // signed >
+
+pub struct Asm {
+    pub buf: std.bytes.Bytes
+}
+
+pub fn Asm.with_capacity(cap: u64) -> Asm {
+    Asm { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn Asm.clear(mut a: Asm) {
+    a.buf.clear()
+}
+
+pub fn Asm.pos(a: Asm) -> u64 {
+    a.buf.len()
+}
+
+@inline(always)
+fn emit_rex(mut a: Asm, w: bool, r: u8, x: u8, b: u8) {
+    let rex: u8 = 0x40u8
+        | (if w { 0x08u8 } else { 0u8 })
+        | (if (r & 8u8) != 0u8 { 0x04u8 } else { 0u8 })
+        | (if (x & 8u8) != 0u8 { 0x02u8 } else { 0u8 })
+        | (if (b & 8u8) != 0u8 { 0x01u8 } else { 0u8 })
+    if rex != 0x40u8 {
+        a.buf.push_byte(rex)
+    }
+}
+
+@inline(always)
+fn emit_rex_always(mut a: Asm, w: bool, r: u8, x: u8, b: u8) {
+    let rex: u8 = 0x40u8
+        | (if w { 0x08u8 } else { 0u8 })
+        | (if (r & 8u8) != 0u8 { 0x04u8 } else { 0u8 })
+        | (if (x & 8u8) != 0u8 { 0x02u8 } else { 0u8 })
+        | (if (b & 8u8) != 0u8 { 0x01u8 } else { 0u8 })
+    a.buf.push_byte(rex)
+}
+
+@inline(always)
+fn modrm(mod_bits: u8, reg: u8, rm: u8) -> u8 {
+    ((mod_bits & 3u8) << 6u8) | ((reg & 7u8) << 3u8) | (rm & 7u8)
+}
+
+@inline(always)
+fn emit_mem_disp(mut a: Asm, reg: u8, base: u8, disp: i32) {
+    let b_low = base & 7u8
+    if disp == 0i32 && b_low != 5u8 {
+        a.buf.push_byte(modrm(0u8, reg, b_low))
+        if b_low == 4u8 {
+            a.buf.push_byte(0x24u8) // SIB for RSP/R12
+        }
+    } else if disp >= -128i32 && disp <= 127i32 {
+        a.buf.push_byte(modrm(1u8, reg, b_low))
+        if b_low == 4u8 {
+            a.buf.push_byte(0x24u8)
+        }
+        a.buf.push_byte((disp & 0xffi32).to_u8())
+    } else {
+        a.buf.push_byte(modrm(2u8, reg, b_low))
+        if b_low == 4u8 {
+            a.buf.push_byte(0x24u8)
+        }
+        a.buf.push_u32_le(disp.to_u32())
+    }
+}
+
+// Emits [base + index*1 + disp32] (for flat guest memory access: [RSI + RAX]).
+@inline(always)
+fn emit_mem_sib(mut a: Asm, reg: u8, base: u8, index: u8, disp: i32) {
+    let b_low = base & 7u8
+    let i_low = index & 7u8
+    let sib: u8 = (i_low << 3u8) | b_low
+    if disp == 0i32 && b_low != 5u8 {
+        a.buf.push_byte(modrm(0u8, reg, 4u8))
+        a.buf.push_byte(sib)
+    } else if disp >= -128i32 && disp <= 127i32 {
+        a.buf.push_byte(modrm(1u8, reg, 4u8))
+        a.buf.push_byte(sib)
+        a.buf.push_byte((disp & 0xffi32).to_u8())
+    } else {
+        a.buf.push_byte(modrm(2u8, reg, 4u8))
+        a.buf.push_byte(sib)
+        a.buf.push_u32_le(disp.to_u32())
+    }
+}
+
+// ---- Core x86-64 instructions ----
+
+pub fn Asm.nop(mut a: Asm) {
+    a.buf.push_byte(0x90u8)
+}
+
+pub fn Asm.ret(mut a: Asm) {
+    a.buf.push_byte(0xc3u8)
+}
+
+pub fn Asm.mfence(mut a: Asm) {
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0xaeu8)
+    a.buf.push_byte(0xf0u8)
+}
+
+pub fn Asm.push(mut a: Asm, r: u8) {
+    emit_rex(mut a, false, 0u8, 0u8, r)
+    a.buf.push_byte(0x50u8 + (r & 7u8))
+}
+
+pub fn Asm.pop(mut a: Asm, r: u8) {
+    emit_rex(mut a, false, 0u8, 0u8, r)
+    a.buf.push_byte(0x58u8 + (r & 7u8))
+}
+
+// mov dst, src (64-bit)
+pub fn Asm.mov_rr64(mut a: Asm, dst: u8, src: u8) {
+    if dst == src {
+        return
+    }
+    emit_rex(mut a, true, src, 0u8, dst)
+    a.buf.push_byte(0x89u8)
+    a.buf.push_byte(modrm(3u8, src, dst))
+}
+
+// mov dst32, src32 (zero-extends to 64-bit)
+pub fn Asm.mov_rr32(mut a: Asm, dst: u8, src: u8) {
+    emit_rex(mut a, false, src, 0u8, dst)
+    a.buf.push_byte(0x89u8)
+    a.buf.push_byte(modrm(3u8, src, dst))
+}
+
+// mov dst, imm64 (compact: uses xor r32,r32 for 0, mov r32,imm32 for u32, movabs otherwise)
+@overflow(wrap)
+pub fn Asm.mov_ri64(mut a: Asm, dst: u8, imm: u64) {
+    if imm == 0u64 {
+        emit_rex(mut a, false, dst, 0u8, dst)
+        a.buf.push_byte(0x31u8)
+        a.buf.push_byte(modrm(3u8, dst, dst))
+        return
+    }
+    if imm <= 0xffffffffu64 {
+        emit_rex(mut a, false, 0u8, 0u8, dst)
+        a.buf.push_byte(0xb8u8 + (dst & 7u8))
+        a.buf.push_u32_le(imm.to_u32())
+        return
+    }
+    let simm = imm.to_i64()
+    if simm >= -2147483648i64 && simm <= 2147483647i64 {
+        emit_rex(mut a, true, 0u8, 0u8, dst)
+        a.buf.push_byte(0xc7u8)
+        a.buf.push_byte(modrm(3u8, 0u8, dst))
+        a.buf.push_u32_le(simm.to_i32().to_u32())
+        return
+    }
+    emit_rex(mut a, true, 0u8, 0u8, dst)
+    a.buf.push_byte(0xb8u8 + (dst & 7u8))
+    a.buf.push_u64_le(imm)
+}
+
+// mov dst, [base + disp] (64-bit)
+pub fn Asm.mov_rm64(mut a: Asm, dst: u8, base: u8, disp: i32) {
+    emit_rex(mut a, true, dst, 0u8, base)
+    a.buf.push_byte(0x8bu8)
+    emit_mem_disp(mut a, dst, base, disp)
+}
+
+// mov [base + disp], src (64-bit)
+pub fn Asm.mov_mr64(mut a: Asm, base: u8, disp: i32, src: u8) {
+    emit_rex(mut a, true, src, 0u8, base)
+    a.buf.push_byte(0x89u8)
+    emit_mem_disp(mut a, src, base, disp)
+}
+
+// mov dst32, [base + disp] (zero-extending 32-bit load)
+pub fn Asm.mov_rm32(mut a: Asm, dst: u8, base: u8, disp: i32) {
+    emit_rex(mut a, false, dst, 0u8, base)
+    a.buf.push_byte(0x8bu8)
+    emit_mem_disp(mut a, dst, base, disp)
+}
+
+// mov [base + disp], imm32 (sign-extended to 64-bit)
+pub fn Asm.mov_mi64(mut a: Asm, base: u8, disp: i32, imm: i32) {
+    emit_rex(mut a, true, 0u8, 0u8, base)
+    a.buf.push_byte(0xc7u8)
+    emit_mem_disp(mut a, 0u8, base, disp)
+    a.buf.push_u32_le(imm.to_u32())
+}
+
+// Memory access via [base + index + disp] for guest RAM (size: 0=u8, 1=u16, 2=u32, 3=u64)
+pub fn Asm.load_sib(mut a: Asm, dst: u8, base: u8, index: u8, disp: i32, size: u8) {
+    match size {
+        0u8 => {
+            // movzx r32, byte [base + index + disp]
+            emit_rex(mut a, false, dst, index, base)
+            a.buf.push_byte(0x0fu8)
+            a.buf.push_byte(0xb6u8)
+            emit_mem_sib(mut a, dst, base, index, disp)
+        }
+        1u8 => {
+            // movzx r32, word [base + index + disp]
+            emit_rex(mut a, false, dst, index, base)
+            a.buf.push_byte(0x0fu8)
+            a.buf.push_byte(0xb7u8)
+            emit_mem_sib(mut a, dst, base, index, disp)
+        }
+        2u8 => {
+            emit_rex(mut a, false, dst, index, base)
+            a.buf.push_byte(0x8bu8)
+            emit_mem_sib(mut a, dst, base, index, disp)
+        }
+        _ => {
+            emit_rex(mut a, true, dst, index, base)
+            a.buf.push_byte(0x8bu8)
+            emit_mem_sib(mut a, dst, base, index, disp)
+        }
+    }
+}
+
+pub fn Asm.store_sib(mut a: Asm, base: u8, index: u8, disp: i32, src: u8, size: u8) {
+    match size {
+        0u8 => {
+            if src >= 4u8 {
+                emit_rex_always(mut a, false, src, index, base)
+            } else {
+                emit_rex(mut a, false, src, index, base)
+            }
+            a.buf.push_byte(0x88u8)
+            emit_mem_sib(mut a, src, base, index, disp)
+        }
+        1u8 => {
+            a.buf.push_byte(0x66u8)
+            emit_rex(mut a, false, src, index, base)
+            a.buf.push_byte(0x89u8)
+            emit_mem_sib(mut a, src, base, index, disp)
+        }
+        2u8 => {
+            emit_rex(mut a, false, src, index, base)
+            a.buf.push_byte(0x89u8)
+            emit_mem_sib(mut a, src, base, index, disp)
+        }
+        _ => {
+            emit_rex(mut a, true, src, index, base)
+            a.buf.push_byte(0x89u8)
+            emit_mem_sib(mut a, src, base, index, disp)
+        }
+    }
+}
+
+// Generic ALU reg, reg (op: 0x01=ADD, 0x29=SUB, 0x21=AND, 0x09=OR, 0x31=XOR, 0x39=CMP)
+pub fn Asm.alu_rr(mut a: Asm, opcode: u8, dst: u8, src: u8, is_64: bool) {
+    emit_rex(mut a, is_64, src, 0u8, dst)
+    a.buf.push_byte(opcode)
+    a.buf.push_byte(modrm(3u8, src, dst))
+}
+
+// Generic ALU reg, imm32 (ext: 0=ADD, 4=AND, 1=OR, 6=XOR, 5=SUB, 7=CMP)
+pub fn Asm.alu_ri(mut a: Asm, ext: u8, dst: u8, imm: i32, is_64: bool) {
+    emit_rex(mut a, is_64, 0u8, 0u8, dst)
+    if imm >= -128i32 && imm <= 127i32 {
+        a.buf.push_byte(0x83u8)
+        a.buf.push_byte(modrm(3u8, ext, dst))
+        a.buf.push_byte((imm & 0xffi32).to_u8())
+    } else {
+        a.buf.push_byte(0x81u8)
+        a.buf.push_byte(modrm(3u8, ext, dst))
+        a.buf.push_u32_le(imm.to_u32())
+    }
+}
+
+// add [base + disp], imm32 (64-bit) — great for updating GuestState.insn_count in one instruction!
+pub fn Asm.add_mi64(mut a: Asm, base: u8, disp: i32, imm: i32) {
+    emit_rex(mut a, true, 0u8, 0u8, base)
+    if imm >= -128i32 && imm <= 127i32 {
+        a.buf.push_byte(0x83u8)
+        emit_mem_disp(mut a, 0u8, base, disp)
+        a.buf.push_byte((imm & 0xffi32).to_u8())
+    } else {
+        a.buf.push_byte(0x81u8)
+        emit_mem_disp(mut a, 0u8, base, disp)
+        a.buf.push_u32_le(imm.to_u32())
+    }
+}
+
+pub fn Asm.add_rr(mut a: Asm, dst: u8, src: u8, is_64: bool) { a.alu_rr(0x01u8, dst, src, is_64) }
+pub fn Asm.sub_rr(mut a: Asm, dst: u8, src: u8, is_64: bool) { a.alu_rr(0x29u8, dst, src, is_64) }
+pub fn Asm.and_rr(mut a: Asm, dst: u8, src: u8, is_64: bool) { a.alu_rr(0x21u8, dst, src, is_64) }
+pub fn Asm.or_rr(mut a: Asm, dst: u8, src: u8, is_64: bool)  { a.alu_rr(0x09u8, dst, src, is_64) }
+pub fn Asm.xor_rr(mut a: Asm, dst: u8, src: u8, is_64: bool) { a.alu_rr(0x31u8, dst, src, is_64) }
+pub fn Asm.cmp_rr(mut a: Asm, dst: u8, src: u8, is_64: bool) { a.alu_rr(0x39u8, dst, src, is_64) }
+
+pub fn Asm.add_ri(mut a: Asm, dst: u8, imm: i32, is_64: bool) { a.alu_ri(0u8, dst, imm, is_64) }
+pub fn Asm.or_ri(mut a: Asm, dst: u8, imm: i32, is_64: bool)  { a.alu_ri(1u8, dst, imm, is_64) }
+pub fn Asm.and_ri(mut a: Asm, dst: u8, imm: i32, is_64: bool) { a.alu_ri(4u8, dst, imm, is_64) }
+pub fn Asm.sub_ri(mut a: Asm, dst: u8, imm: i32, is_64: bool) { a.alu_ri(5u8, dst, imm, is_64) }
+pub fn Asm.xor_ri(mut a: Asm, dst: u8, imm: i32, is_64: bool) { a.alu_ri(6u8, dst, imm, is_64) }
+pub fn Asm.cmp_ri(mut a: Asm, dst: u8, imm: i32, is_64: bool) { a.alu_ri(7u8, dst, imm, is_64) }
+
+pub fn Asm.test_rr(mut a: Asm, r1: u8, r2: u8, is_64: bool) {
+    emit_rex(mut a, is_64, r2, 0u8, r1)
+    a.buf.push_byte(0x85u8)
+    a.buf.push_byte(modrm(3u8, r2, r1))
+}
+
+pub fn Asm.not_r(mut a: Asm, dst: u8, is_64: bool) {
+    emit_rex(mut a, is_64, 0u8, 0u8, dst)
+    a.buf.push_byte(0xf7u8)
+    a.buf.push_byte(modrm(3u8, 2u8, dst))
+}
+
+pub fn Asm.neg_r(mut a: Asm, dst: u8, is_64: bool) {
+    emit_rex(mut a, is_64, 0u8, 0u8, dst)
+    a.buf.push_byte(0xf7u8)
+    a.buf.push_byte(modrm(3u8, 3u8, dst))
+}
+
+// imul dst, src
+pub fn Asm.imul_rr(mut a: Asm, dst: u8, src: u8, is_64: bool) {
+    emit_rex(mut a, is_64, dst, 0u8, src)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0xafu8)
+    a.buf.push_byte(modrm(3u8, dst, src))
+}
+
+// Shifts by imm8 (ext: 4=SHL, 5=SHR, 7=SAR, 1=ROR)
+pub fn Asm.shift_ri(mut a: Asm, ext: u8, dst: u8, amt: u8, is_64: bool) {
+    if amt == 0u8 {
+        return
+    }
+    emit_rex(mut a, is_64, 0u8, 0u8, dst)
+    a.buf.push_byte(0xc1u8)
+    a.buf.push_byte(modrm(3u8, ext, dst))
+    a.buf.push_byte(amt)
+}
+
+// Shifts by CL (ext: 4=SHL, 5=SHR, 7=SAR, 1=ROR)
+pub fn Asm.shift_rcl(mut a: Asm, ext: u8, dst: u8, is_64: bool) {
+    emit_rex(mut a, is_64, 0u8, 0u8, dst)
+    a.buf.push_byte(0xd3u8)
+    a.buf.push_byte(modrm(3u8, ext, dst))
+}
+
+// cmovcc dst, src
+pub fn Asm.cmovcc_rr(mut a: Asm, cc: u8, dst: u8, src: u8, is_64: bool) {
+    emit_rex(mut a, is_64, dst, 0u8, src)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x40u8 | (cc & 0xfu8))
+    a.buf.push_byte(modrm(3u8, dst, src))
+}
+
+// setcc r8
+pub fn Asm.setcc(mut a: Asm, cc: u8, dst: u8) {
+    if dst >= 4u8 {
+        emit_rex_always(mut a, false, 0u8, 0u8, dst)
+    }
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x90u8 | (cc & 0xfu8))
+    a.buf.push_byte(modrm(3u8, 0u8, dst))
+}
+
+// jmp rel32 -> returns patch offset of the 4-byte displacement
+pub fn Asm.jmp_rel32(mut a: Asm, rel: i32) -> u64 {
+    a.buf.push_byte(0xe9u8)
+    let patch_at = a.buf.len()
+    a.buf.push_u32_le(rel.to_u32())
+    patch_at
+}
+
+// jcc rel32 -> returns patch offset of the 4-byte displacement
+pub fn Asm.jcc_rel32(mut a: Asm, cc: u8, rel: i32) -> u64 {
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x80u8 | (cc & 0xfu8))
+    let patch_at = a.buf.len()
+    a.buf.push_u32_le(rel.to_u32())
+    patch_at
+}
+
+// Patches a previously emitted rel32 displacement at `patch_at` to jump to `target_pos`.
+@overflow(wrap)
+pub fn Asm.patch_rel32(mut a: Asm, patch_at: u64, target_pos: u64) {
+    let next_rip = patch_at + 4u64
+    let rel = (target_pos.to_i64() - next_rip.to_i64()).to_i32()
+    a.buf.put_u32_le(patch_at, rel.to_u32())
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "sim_ctl"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "a64_core", source: .Path { path: "../a64_core" }, caps: [] }
+        Dep { name: "x64_jit", source: .Path { path: "../x64_jit" }, allow_ffi: true }
+        Dep { name: "mem_opt", source: .Path { path: "../mem_opt" }, allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

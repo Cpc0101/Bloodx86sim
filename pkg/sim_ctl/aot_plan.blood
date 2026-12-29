@@ -1,0 +1,60 @@
+namespace sim_ctl
+
+// Incremental Hot-Block AOT Planner (inspired by upstream x86sim core/src/hot.rs & aot.rs).
+//
+// Ranks candidate ARM64 basic blocks across system daemons + SpringBoard + apps so the shared
+// read-only .baot slab fits inside a strict byte budget while maximizing cache hits across
+// all booted simulator instances:
+//   - Resident boot programs (SpringBoard, launchd_sim, backboardd) carry RESIDENT_WEIGHT = 4
+//     so transient test apps never evict core UI code from the shared AOT image!
+//   - Recent `.live` profile hits break ties and keep active workloads warm.
+
+pub const RESIDENT_WEIGHT: u32 = 4u32
+
+@derive(Copy, Eq, Show)
+pub struct BlockCandidate {
+    pub guest_pc: u64
+    pub est_code_bytes: u32
+    pub program_hits: u32
+    pub resident_hits: u32
+    pub live_recent: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct AotPlanSummary {
+    pub candidate_count: u64
+    pub selected_count: u64
+    pub selected_bytes: u64
+    pub budget_bytes: u64
+}
+
+pub fn BlockCandidate.score(c: BlockCandidate) -> u64 {
+    let base = c.program_hits.to_u64() + (c.resident_hits.to_u64() * RESIDENT_WEIGHT.to_u64())
+    let live_bonus: u64 = if c.live_recent { 2u64 } else { 0u64 }
+    (base * 10u64) + live_bonus
+}
+
+// Selects top-ranked blocks within `slab_budget_bytes` (descending score, ascending PC tie-break).
+pub fn plan_hot_blocks(mut candidates: Vec<BlockCandidate>, slab_budget_bytes: u64) -> (Vec<BlockCandidate>, AotPlanSummary) {
+    let total_candidates = candidates.len()
+    // Sort descending by score (invert score for ascending sort_by_key)
+    std.sort.sort_by_key(mut candidates) { c => 0xffffffffffffffffu64 - c.score() }
+
+    let selected = Vec.with_capacity<BlockCandidate>(total_candidates)
+    let used: u64 = 0u64
+    for c in candidates {
+        let aligned = x64_jit.align_up(c.est_code_bytes.to_u64(), 16u64)
+        if used + aligned <= slab_budget_bytes {
+            used = used + aligned
+            selected.push(c)
+        }
+    }
+    let count = selected.len()
+    let summary = AotPlanSummary {
+        candidate_count: total_candidates
+        selected_count: count
+        selected_bytes: used
+        budget_bytes: slab_budget_bytes
+    }
+    (move selected, summary)
+}

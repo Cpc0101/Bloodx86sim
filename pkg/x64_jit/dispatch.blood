@@ -1,0 +1,98 @@
+namespace x64_jit
+
+// O(1) Direct-Mapped FastDispatch Table (Guest PC -> Host x86-64 Entry Pointer).
+//
+// Low-memory design (inspired by upstream x86sim FastDispatchTrim):
+//   - Backed by a dedicated anonymous mmap named `[anon:bloodx86:fastdispatch]`.
+//   - Compact 16-byte entry `{ guest_pc: u64, host_entry: u64 }` -> 16,384 slots = only 256 KiB!
+//   - When a simulator goes idle, `trim()` calls `madvise(MADV_DONTNEED)` to drop the entire
+//     table to 0 bytes RSS! Lookups immediately see zeroed entries (miss -> refill from shared AOT).
+
+pub const DEFAULT_DISPATCH_BITS: u32 = 14u32 // 16,384 slots = 256 KiB
+
+pub struct FastDispatch {
+    pub base: u64
+    pub num_slots: u64
+    pub mask: u64
+    pub byte_len: u64
+    pub hits: u64
+    pub misses: u64
+    pub trims: u64
+}
+
+pub fn FastDispatch.create(slot_bits: u32) -> FastDispatch needs { LinuxVm } fails { SlabError } {
+    let bits = if slot_bits < 8u32 { 8u32 } else if slot_bits > 20u32 { 20u32 } else { slot_bits }
+    let num_slots: u64 = 1u64 << bits.to_u64()
+    let byte_len = align_up(num_slots * 16u64, page_size())
+    let addr = LinuxVm.mmap(
+        0u64
+        std.ffi.CSize.from_u64(byte_len)
+        PROT_READ | PROT_WRITE
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+        -1i32
+        std.ffi.COff.from_i64(0i64)
+    )
+    if addr == MAP_FAILED || addr == 0u64 {
+        fail .MmapFailed
+    }
+    name_anon_vma(addr, byte_len, c"bloodx86:fastdispatch")
+    FastDispatch {
+        base: addr
+        num_slots
+        mask: num_slots - 1u64
+        byte_len
+        hits: 0u64
+        misses: 0u64
+        trims: 0u64
+    }
+}
+
+// Fast O(1) lookup: ARM64 instructions are 4-byte aligned, so shift right by 2 before masking.
+@inline(always)
+@overflow(wrap)
+pub fn FastDispatch.lookup(mut d: FastDispatch, guest_pc: u64) -> u64 needs { std.Unsafe } {
+    let slot = ((guest_pc >> 2u64) ^ (guest_pc >> 16u64)) & d.mask
+    let ptr = std.ffi.Ptr.from_raw<u64>(d.base + (slot << 4u64))
+    let tag = ptr.read_at(0u64)
+    if tag == guest_pc {
+        let entry = ptr.read_at(1u64)
+        if entry != 0u64 {
+            d.hits = d.hits + 1u64
+            return entry
+        }
+    }
+    d.misses = d.misses + 1u64
+    0u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn FastDispatch.insert(d: FastDispatch, guest_pc: u64, host_entry: u64) needs { std.Unsafe } {
+    let slot = ((guest_pc >> 2u64) ^ (guest_pc >> 16u64)) & d.mask
+    let ptr = std.ffi.MutPtr.from_raw<u64>(d.base + (slot << 4u64))
+    ptr.write_at(0u64, guest_pc)
+    ptr.write_at(1u64, host_entry)
+}
+
+// Drops all physical RAM pages of the dispatch table back to Linux (0 KB RSS when idle!).
+// Safe because zeroed slots simply behave as cache misses and refill seamlessly from AOT/JIT.
+pub fn FastDispatch.trim(mut d: FastDispatch) -> u64 needs { LinuxVm } {
+    if d.base == 0u64 || d.byte_len == 0u64 {
+        return 0u64
+    }
+    let rc = LinuxVm.madvise(d.base, std.ffi.CSize.from_u64(d.byte_len), MADV_DONTNEED)
+    if rc == 0i32 {
+        d.trims = d.trims + 1u64
+        d.byte_len
+    } else {
+        0u64
+    }
+}
+
+pub fn FastDispatch.destroy(mut d: FastDispatch) needs { LinuxVm } {
+    if d.base != 0u64 && d.byte_len > 0u64 {
+        let _ = LinuxVm.munmap(d.base, std.ffi.CSize.from_u64(d.byte_len))
+        d.base = 0u64
+        d.byte_len = 0u64
+    }
+}

@@ -1,0 +1,289 @@
+namespace x64_jit
+
+// 3-Tier ARM64 Execution Engine:
+//   Tier-2: Pre-translated shared read-only .baot AOT image (0 compile cost, 0 private dirty pages)
+//   Tier-0: Cold-block interpreter (avoids compiling 1-shot boot blocks, saves RAM & boot time)
+//   Tier-1: Native x86-64 JIT compiler (register-pinned, flag-fused, self-looping W^X slab)
+//
+// Plus C-ABI @export symbols so Darling / external C++ harnesses can load Bloodx86sim as a cdylib.
+
+@derive(Copy, Eq, Show)
+pub struct EngineStats {
+    pub aot_hits: u64
+    pub jit_hits: u64
+    pub interp_blocks: u64
+    pub jit_compiles: u64
+    pub self_loops_compiled: u64
+    pub code_bytes_used: u64
+    pub slab_committed_bytes: u64
+    pub trimmed_bytes: u64
+}
+
+pub struct JitEngine {
+    pub slab: CodeSlab
+    pub dispatch: FastDispatch
+    pub asm: Asm
+    pub jit_threshold: u32
+    pub max_block_insns: u32
+    // Compact cold-block hit counter (guest_pc -> hits), cleared once promoted or trimmed.
+    pub cold_hits: std.Map<u64, u32>
+    // Optional pre-loaded AOT slab offset (in-memory) OR file-backed MAP_SHARED .baot mapping
+    pub aot_base: u64
+    pub aot_len: u64
+    pub shared_aot: Option<SharedAotMapping>
+    pub aot_loaded_blocks: u64
+    pub stats: EngineStats
+}
+
+pub fn JitEngine.create(slab_bytes: u64, dispatch_bits: u32, jit_threshold: u32) -> JitEngine needs { LinuxVm } fails { SlabError } {
+    let slab = CodeSlab.create(slab_bytes)?
+    let dispatch = FastDispatch.create(dispatch_bits)?
+    JitEngine {
+        slab
+        dispatch
+        asm: Asm.with_capacity(1024u64)
+        jit_threshold
+        max_block_insns: 64u32
+        cold_hits: std.Map.new<u64, u32>()
+        aot_base: 0u64
+        aot_len: 0u64
+        shared_aot: .None
+        aot_loaded_blocks: 0u64
+        stats: EngineStats {
+            aot_hits: 0u64
+            jit_hits: 0u64
+            interp_blocks: 0u64
+            jit_compiles: 0u64
+            self_loops_compiled: 0u64
+            code_bytes_used: 0u64
+            slab_committed_bytes: 0u64
+            trimmed_bytes: 0u64
+        }
+    }
+}
+
+// Loads a serialized .baot image from a byte slice into the slab and seeds FastDispatch.
+pub fn JitEngine.load_aot(mut e: JitEngine, data: [u8], expected_key: u64) -> u64 needs { LinuxVm, std.Unsafe } fails { AotError } {
+    let hdr = parse_aot_header(data, expected_key)?
+    let code_slice = data[hdr.code_offset..(hdr.code_offset + hdr.code_size)]
+    let aot_base = try {
+        e.slab.append_code(code_slice)?
+    } catch {
+        _ => fail .SlabFail
+    }
+    try {
+        e.slab.make_executable()?
+    } catch {
+        _ => fail .SlabFail
+    }
+    e.aot_base = aot_base
+    e.aot_len = hdr.code_size
+    let loaded: u64 = 0u64
+    for i in 0..hdr.block_count {
+        let off = BAOT_HEADER_SIZE + (i * 16u64)
+        let pc = a64_core.mem_read_u64(data, off) ?? 0u64
+        let code_off = (a64_core.mem_read_u32(data, off + 8u64) ?? 0u32).to_u64()
+        e.dispatch.insert(pc, aot_base + code_off)
+        loaded = loaded + 1u64
+    }
+    e.aot_loaded_blocks = e.aot_loaded_blocks + loaded
+    e.stats.code_bytes_used = e.slab.used
+    e.stats.slab_committed_bytes = e.slab.committed_bytes()
+    loaded
+}
+
+// Zero-copy Linux MAP_SHARED file load: maps .baot directly from disk (PROT_READ|PROT_EXEC)
+// so 48+ simulator processes share 100% of AOT physical pages in the OS page cache!
+pub fn JitEngine.load_aot_file(mut e: JitEngine, path: str, expected_key: u64) -> u64 needs { LinuxVm, std.Unsafe } fails { AotError } {
+    let mapping = SharedAotMapping.open(path, expected_key)?
+    let loaded = mapping.seed_dispatch(e.dispatch)
+    e.aot_base = mapping.base + mapping.header.code_offset
+    e.aot_len = mapping.header.code_size
+    e.aot_loaded_blocks = e.aot_loaded_blocks + loaded
+    e.shared_aot = .Some(move mapping)
+    loaded
+}
+
+// Runs guest execution using the 3-tier strategy until halt/svc/brk/fault or block_limit.
+// `mem_base_ptr` is the raw host pointer to the backing buffer of `mem` (for JIT native loads/stores).
+@overflow(wrap)
+pub fn JitEngine.run(
+    mut e: JitEngine
+    mut st: a64_core.GuestState
+    mut mem: [u8]
+    mem_base_ptr: u64
+    block_limit: u64
+) -> u64 needs { LinuxVm, JitExec, std.Unsafe } fails { SlabError } {
+    st.exit_reason = a64_core.EXIT_NONE
+    st.mem_base = mem_base_ptr
+    st.mem_size = mem.len
+
+    let blocks_run: u64 = 0u64
+    while blocks_run < block_limit {
+        let pc = st.pc
+        // 1. O(1) FastDispatch hit (Tier-2 AOT or Tier-1 JIT)
+        let entry = e.dispatch.lookup(pc)
+        if entry != 0u64 {
+            let is_aot = e.aot_base != 0u64 && entry >= e.aot_base && entry < e.aot_base + e.aot_len
+            if !is_aot && !e.slab.is_exec {
+                e.slab.make_executable()?
+            }
+            let _ = JitExec.enter(entry, mut st)
+            if is_aot {
+                e.stats.aot_hits = e.stats.aot_hits + 1u64
+            } else {
+                e.stats.jit_hits = e.stats.jit_hits + 1u64
+            }
+            blocks_run = blocks_run + 1u64
+            if st.exit_reason != a64_core.EXIT_NONE {
+                break
+            }
+            continue
+        }
+
+        // 2. Cold-block tiering check (skip compiling 1-shot boot blocks!)
+        let hits: u32 = (e.cold_hits.get(pc) ?? 0u32) + 1u32
+        if hits <= e.jit_threshold {
+            let _ = e.cold_hits.insert(pc, hits)
+            let _ = a64_core.interp_block(mut st, mut mem, e.max_block_insns.to_u64())
+            e.stats.interp_blocks = e.stats.interp_blocks + 1u64
+            blocks_run = blocks_run + 1u64
+            if st.exit_reason != a64_core.EXIT_NONE {
+                break
+            }
+            continue
+        }
+
+        // 3. Hot block -> promote to Tier-1 x86-64 native JIT!
+        e.asm.clear()
+        let cr = compile_block(mem, pc, e.max_block_insns, mut e.asm)
+        if cr.ok {
+            let host_entry = e.slab.append_code(e.asm.buf.view_of())?
+            e.slab.make_executable()?
+            e.dispatch.insert(pc, host_entry)
+            let _ = e.cold_hits.remove(pc)
+            e.stats.jit_compiles = e.stats.jit_compiles + 1u64
+            if cr.has_self_loop {
+                e.stats.self_loops_compiled = e.stats.self_loops_compiled + 1u64
+            }
+            e.stats.code_bytes_used = e.slab.used
+            e.stats.slab_committed_bytes = e.slab.committed_bytes()
+
+            let _ = JitExec.enter(host_entry, mut st)
+            e.stats.jit_hits = e.stats.jit_hits + 1u64
+            blocks_run = blocks_run + 1u64
+            if st.exit_reason != a64_core.EXIT_NONE {
+                break
+            }
+        } else {
+            // Unsupported instruction falls back seamlessly to Tier-0 interpreter
+            let _ = a64_core.interp_block(mut st, mut mem, e.max_block_insns.to_u64())
+            e.stats.interp_blocks = e.stats.interp_blocks + 1u64
+            blocks_run = blocks_run + 1u64
+            if st.exit_reason != a64_core.EXIT_NONE {
+                break
+            }
+        }
+    }
+    blocks_run
+}
+
+// Reclaims idle memory (drops FastDispatch pages + unused slab tail + clean AOT pages + cold map).
+pub fn JitEngine.trim_idle(mut e: JitEngine) -> u64 needs { LinuxVm } {
+    let d_freed = e.dispatch.trim()
+    let s_freed = e.slab.trim_unused()
+    let a_freed: u64 = match e.shared_aot {
+        .Some(m) => m.trim()
+        .None => 0u64
+    }
+    e.cold_hits.clear()
+    let total = d_freed + s_freed + a_freed
+    e.stats.trimmed_bytes = e.stats.trimmed_bytes + total
+    total
+}
+
+pub fn JitEngine.destroy(mut e: JitEngine) needs { LinuxVm } {
+    e.dispatch.destroy()
+    e.slab.destroy()
+    let prev = std.mem.replace(mut e.shared_aot, .None)
+    match move prev {
+        .Some(m) => {
+            let mm = move m
+            mm.destroy()
+        }
+        .None => {}
+    }
+}
+
+// ---- C-ABI @export runtime symbols (Darling libblood_arm64jit.so cdylib drop-in) ----
+
+@export("bloodx86_key_scheme")
+pub fn export_key_scheme() -> u64 {
+    KEY_SCHEME
+}
+
+@export("bloodx86_codegen_version")
+pub fn export_codegen_version() -> u32 {
+    CODEGEN_VERSION
+}
+
+@export("bloodx86_compute_cache_key")
+pub fn export_compute_cache_key(cpu_hash: u64, placement_hash: u64, flags: u64) -> u64 {
+    compute_cache_key(cpu_hash, placement_hash, flags)
+}
+
+@export("bloodx86_guest_state_size")
+pub fn export_guest_state_size() -> u64 {
+    896u64
+}
+
+// Creates a live JitEngine stored behind an opaque u64 handle (returns 0 on failure).
+@export("bloodx86_engine_create")
+pub fn export_engine_create(slab_bytes: u64, dispatch_bits: u32, jit_threshold: u32) -> u64 {
+    provide { LinuxVm } {
+        let eng = try { JitEngine.create(slab_bytes, dispatch_bits, jit_threshold)? } catch { _ => return 0u64 }
+        match std.hot.try_box_new(move eng) {
+            .Ok(h) => h
+            .Err(e) => {
+                let ee = move e
+                ee.destroy()
+                0u64
+            }
+        }
+    }
+}
+
+// Runs guest ARM64 code on the native x86-64 JIT engine from C/C++ (Darling).
+@export("bloodx86_engine_run")
+pub fn export_engine_run(handle: u64, mut st: a64_core.GuestState, mut mem: [u8], mem_base_ptr: u64, block_limit: u64) -> u64 {
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return 0u64 }
+    let ran = provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            try { eng.run(mut st, mut mem, mem_base_ptr, block_limit)? } catch { _ => 0u64 }
+        }
+    }
+    let _ = std.hot.try_box_put(handle, move eng)
+    ran
+}
+
+// Reclaims idle memory (MADV_DONTNEED) for a Darling-hosted engine handle.
+@export("bloodx86_engine_trim_idle")
+pub fn export_engine_trim_idle(handle: u64) -> u64 {
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return 0u64 }
+    let freed = provide { LinuxVm } {
+        eng.trim_idle()
+    }
+    let _ = std.hot.try_box_put(handle, move eng)
+    freed
+}
+
+// Destroys a Darling-hosted engine handle and unmaps its slabs.
+@export("bloodx86_engine_destroy")
+pub fn export_engine_destroy(handle: u64) -> i32 {
+    let .Some(eng) = std.hot.try_box_into_inner<JitEngine>(handle) else { return -1i32 }
+    provide { LinuxVm } {
+        eng.destroy()
+    }
+    0i32
+}
+

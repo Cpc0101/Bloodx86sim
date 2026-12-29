@@ -1,0 +1,119 @@
+namespace x64_jit
+
+// W^X Executable Code Slab backed by Linux mmap(MAP_NORESERVE).
+//
+// Low-memory design:
+//   - Virtual reservation uses MAP_NORESERVE -> untouched pages cost 0 bytes of physical RSS!
+//   - Strict W^X: pages flip RW during write and RX before execution.
+//   - Trim support: `trim_unused()` calls `madvise(MADV_DONTNEED)` on unused tail pages so RSS
+//     stays strictly proportional to actually translated hot code.
+//   - Named VMA `[anon:bloodx86:slab]` for fast PROCMAP_QUERY / mem_opt introspection.
+
+@derive(Copy, Eq, Show)
+pub enum SlabError {
+    MmapFailed
+    MprotectFailed
+    SlabFull
+}
+
+pub struct CodeSlab {
+    pub base: u64
+    pub capacity: u64
+    pub used: u64
+    pub page_sz: u64
+    pub is_exec: bool
+    pub write_count: u64
+    pub trim_count: u64
+}
+
+pub fn CodeSlab.create(capacity_bytes: u64) -> CodeSlab needs { LinuxVm } fails { SlabError } {
+    let pg = page_size()
+    let cap = align_up(if capacity_bytes < pg { pg } else { capacity_bytes }, pg)
+    let addr = LinuxVm.mmap(
+        0u64
+        std.ffi.CSize.from_u64(cap)
+        PROT_READ | PROT_WRITE
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+        -1i32
+        std.ffi.COff.from_i64(0i64)
+    )
+    if addr == MAP_FAILED || addr == 0u64 {
+        fail .MmapFailed
+    }
+    name_anon_vma(addr, cap, c"bloodx86:slab")
+    CodeSlab {
+        base: addr
+        capacity: cap
+        used: 0u64
+        page_sz: pg
+        is_exec: false
+        write_count: 0u64
+        trim_count: 0u64
+    }
+}
+
+// Switches slab to RW, copies 16-byte aligned machine code, and returns host entry address.
+pub fn CodeSlab.append_code(mut s: CodeSlab, code: [u8]) -> u64 needs { LinuxVm, std.Unsafe } fails { SlabError } {
+    let aligned_off = align_up(s.used, 16u64)
+    if aligned_off + code.len > s.capacity {
+        fail .SlabFull
+    }
+    if s.is_exec {
+        let rc = LinuxVm.mprotect(s.base, std.ffi.CSize.from_u64(s.capacity), PROT_READ | PROT_WRITE)
+        if rc != 0i32 {
+            fail .MprotectFailed
+        }
+        s.is_exec = false
+    }
+    let entry = s.base + aligned_off
+    let dst = std.ffi.MutPtr.from_raw<u8>(entry)
+    for i in 0..code.len {
+        dst.write_at(i, code[i])
+    }
+    s.used = aligned_off + code.len
+    s.write_count = s.write_count + 1u64
+    entry
+}
+
+// Locks the slab to PROT_READ | PROT_EXEC (strict W^X) before entering native JIT code.
+pub fn CodeSlab.make_executable(mut s: CodeSlab) needs { LinuxVm } fails { SlabError } {
+    if !s.is_exec {
+        let rc = LinuxVm.mprotect(s.base, std.ffi.CSize.from_u64(s.capacity), PROT_READ | PROT_EXEC)
+        if rc != 0i32 {
+            fail .MprotectFailed
+        }
+        s.is_exec = true
+    }
+}
+
+// Drops clean/unused tail pages above `used` back to the OS with MADV_DONTNEED.
+pub fn CodeSlab.trim_unused(mut s: CodeSlab) -> u64 needs { LinuxVm } {
+    let used_end = align_up(s.used, s.page_sz)
+    if used_end >= s.capacity {
+        return 0u64
+    }
+    let tail_len = s.capacity - used_end
+    let rc = LinuxVm.madvise(s.base + used_end, std.ffi.CSize.from_u64(tail_len), MADV_DONTNEED)
+    if rc == 0i32 {
+        s.trim_count = s.trim_count + 1u64
+        tail_len
+    } else {
+        0u64
+    }
+}
+
+// Releases the entire mmap reservation.
+pub fn CodeSlab.destroy(mut s: CodeSlab) needs { LinuxVm } {
+    if s.base != 0u64 && s.capacity > 0u64 {
+        let _ = LinuxVm.munmap(s.base, std.ffi.CSize.from_u64(s.capacity))
+        s.base = 0u64
+        s.capacity = 0u64
+        s.used = 0u64
+        s.is_exec = false
+    }
+}
+
+// Estimates committed physical RSS of this slab (aligned up to host page size).
+pub fn CodeSlab.committed_bytes(s: CodeSlab) -> u64 {
+    align_up(s.used, s.page_sz)
+}

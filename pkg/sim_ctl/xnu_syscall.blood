@@ -1,0 +1,267 @@
+namespace sim_ctl
+
+// Darwin ARM64 XNU Syscall & Mach Trap Bridge (`svc #0x80`).
+//
+// Follows exact Apple XNU ARM64 ABI:
+//   - X16: positive = BSD syscall number (SYS_exit=1, SYS_write=4, SYS_getpid=20, SYS_mmap=197...)
+//          negative = Mach trap number (-27=mach_reply_port, -28=thread_self_trap, -29=task_self_trap...)
+//   - X0..X5: arguments
+//   - Return: X0 = result; Carry flag (NZCV bit 29) = 0 on success, 1 on error (X0 = Darwin errno).
+
+pub const SYS_EXIT: i64 = 1i64
+pub const SYS_READ: i64 = 3i64
+pub const SYS_WRITE: i64 = 4i64
+pub const SYS_CLOSE: i64 = 6i64
+pub const SYS_GETPID: i64 = 20i64
+pub const SYS_GETUID: i64 = 24i64
+pub const SYS_GETGID: i64 = 47i64
+pub const SYS_MUNMAP: i64 = 73i64
+pub const SYS_MPROTECT: i64 = 74i64
+pub const SYS_GETTIMEOFDAY: i64 = 116i64
+pub const SYS_MMAP: i64 = 197i64
+pub const SYS_THREAD_SELFID: i64 = 372i64
+
+pub const MACH_REPLY_PORT: i64 = -27i64
+pub const MACH_THREAD_SELF: i64 = -28i64
+pub const MACH_TASK_SELF: i64 = -29i64
+pub const MACH_HOST_SELF: i64 = -30i64
+
+pub const DARWIN_ENOSYS: u64 = 78u64
+pub const DARWIN_EBADF: u64 = 9u64
+pub const DARWIN_EFAULT: u64 = 14u64
+pub const DARWIN_ENOMEM: u64 = 12u64
+
+@derive(Copy, Eq, Show)
+pub enum SyscallOutcome {
+    Continue
+    Exited { code: i32 }
+}
+
+pub struct XnuEnv {
+    pub pid: u64
+    pub uid: u64
+    pub gid: u64
+    pub guest_brk: u64
+    pub guest_mem_limit: u64
+    pub syscall_count: u64
+    pub stdout_buf: std.bytes.Bytes
+    pub stderr_buf: std.bytes.Bytes
+    pub live_stdio: bool
+}
+
+pub fn XnuEnv.new(guest_heap_start: u64, guest_mem_limit: u64, live_stdio: bool) -> XnuEnv {
+    XnuEnv {
+        pid: 1001u64
+        uid: 501u64
+        gid: 20u64
+        guest_brk: guest_heap_start
+        guest_mem_limit
+        syscall_count: 0u64
+        stdout_buf: std.bytes.Bytes.with_capacity(256u64)
+        stderr_buf: std.bytes.Bytes.with_capacity(128u64)
+        live_stdio
+    }
+}
+
+@inline(always)
+fn set_xnu_ok(mut st: a64_core.GuestState, ret: u64) {
+    st.set_x(0u8, ret)
+    // Clear ARM64 Carry flag to signal syscall success
+    st.nzcv = st.nzcv & (a64_core.FLAG_C ^ 0xffffffffffffffffu64)
+}
+
+@inline(always)
+fn set_xnu_err(mut st: a64_core.GuestState, errno: u64) {
+    st.set_x(0u8, errno)
+    // Set ARM64 Carry flag to signal Darwin syscall error
+    st.nzcv = st.nzcv | a64_core.FLAG_C
+}
+
+// Dispatches one Darwin ARM64 XNU `svc #0x80` syscall against GuestState + flat guest memory.
+pub fn handle_xnu_syscall(mut env: XnuEnv, mut st: a64_core.GuestState, mut mem: [u8]) -> SyscallOutcome needs { std.sys.Stdio } {
+    env.syscall_count = env.syscall_count + 1u64
+    let num = st.get_x(16u8).to_i64()
+
+    // Mach traps (negative syscall numbers)
+    if num == MACH_REPLY_PORT {
+        set_xnu_ok(mut st, 0x1003u64)
+        return .Continue
+    } else if num == MACH_THREAD_SELF {
+        set_xnu_ok(mut st, 0x2003u64)
+        return .Continue
+    } else if num == MACH_TASK_SELF {
+        set_xnu_ok(mut st, 0x3003u64)
+        return .Continue
+    } else if num == MACH_HOST_SELF {
+        set_xnu_ok(mut st, 0x4003u64)
+        return .Continue
+    }
+
+    // BSD syscalls
+    if num == SYS_EXIT {
+        let code = (st.get_x(0u8) & 0xffffffffu64).to_i32()
+        return .Exited { code }
+    } else if num == SYS_WRITE {
+        let fd = st.get_x(0u8)
+        let buf_addr = a64_core.tbi_strip(st.get_x(1u8))
+        let count = st.get_x(2u8)
+        if buf_addr + count > mem.len {
+            set_xnu_err(mut st, DARWIN_EFAULT)
+            return .Continue
+        }
+        let slice = mem[buf_addr..(buf_addr + count)]
+        if fd == 1u64 {
+            env.stdout_buf.push_bytes(slice)
+            if env.live_stdio {
+                let _ = try { std.sys.Stdio.write_out(slice)? } catch { _ => {} }
+            }
+            set_xnu_ok(mut st, count)
+            return .Continue
+        } else if fd == 2u64 {
+            env.stderr_buf.push_bytes(slice)
+            if env.live_stdio {
+                let s = env.stderr_buf.to_str() ?? ""
+                std.sys.Stdio.eprintln(s)
+            }
+            set_xnu_ok(mut st, count)
+            return .Continue
+        }
+        set_xnu_err(mut st, DARWIN_EBADF)
+        return .Continue
+    } else if num == SYS_GETPID {
+        set_xnu_ok(mut st, env.pid)
+        return .Continue
+    } else if num == SYS_GETUID {
+        set_xnu_ok(mut st, env.uid)
+        return .Continue
+    } else if num == SYS_GETGID {
+        set_xnu_ok(mut st, env.gid)
+        return .Continue
+    } else if num == SYS_THREAD_SELFID {
+        set_xnu_ok(mut st, env.pid + 100u64)
+        return .Continue
+    } else if num == SYS_MMAP {
+        let len = x64_jit.align_up(st.get_x(1u8), 4096u64)
+        if len == 0u64 || env.guest_brk + len > env.guest_mem_limit {
+            set_xnu_err(mut st, DARWIN_ENOMEM)
+            return .Continue
+        }
+        let addr = env.guest_brk
+        env.guest_brk = env.guest_brk + len
+        for i in 0..len {
+            if addr + i < mem.len {
+                mem[addr + i] = 0u8
+            }
+        }
+        set_xnu_ok(mut st, addr)
+        return .Continue
+    } else if num == SYS_MUNMAP || num == SYS_MPROTECT || num == SYS_CLOSE {
+        set_xnu_ok(mut st, 0u64)
+        return .Continue
+    } else if num == SYS_GETTIMEOFDAY {
+        let tv_addr = a64_core.tbi_strip(st.get_x(0u8))
+        let ns = std.perf.now_ns()
+        let secs = ns / 1000000000u64
+        let usecs = (ns % 1000000000u64) / 1000u64
+        if tv_addr != 0u64 && tv_addr + 16u64 <= mem.len {
+            let _ = a64_core.mem_write_u64(mut mem, tv_addr, secs)
+            let _ = a64_core.mem_write_u64(mut mem, tv_addr + 8u64, usecs)
+        }
+        set_xnu_ok(mut st, 0u64)
+        return .Continue
+    }
+
+    set_xnu_err(mut st, DARWIN_ENOSYS)
+    .Continue
+}
+
+@derive(Copy, Eq, Show)
+pub struct MachORunResult {
+    pub exit_code: i32
+    pub blocks_executed: u64
+    pub syscalls_handled: u64
+    pub jit_compiles: u64
+    pub aot_hits: u64
+}
+
+// Loads a real ARM64 Mach-O 64-bit executable and executes it end-to-end on Linux using Bloodx86sim's
+// 3-tier JIT/AOT engine + Darwin XNU `svc #0x80` syscall bridge!
+pub fn run_macho_bytes(
+    macho_raw: [u8]
+    jit_threshold: u32
+    live_stdio: bool
+) -> (MachORunResult, std.bytes.Bytes) needs { std.sys.Stdio, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } fails { a64_core.MachOError, x64_jit.SlabError } {
+    let img = a64_core.parse_macho64(macho_raw)?
+    let mem_size: u64 = 2u64 * 1024u64 * 1024u64 // 2 MiB flat guest address space (stack + code + mmap heap)
+    let guest_mem = std.bytes.Bytes.zeroed(mem_size)
+    let load_base: u64 = 0x10000u64
+    let entry_pc = a64_core.load_macho_into(img, macho_raw, mut guest_mem.slice_mut(0u64, mem_size), load_base)?
+
+    let eng = x64_jit.JitEngine.create(1024u64 * 1024u64, 12u32, jit_threshold)?
+    let st = a64_core.GuestState.new()
+    st.pc = entry_pc
+    st.sp = mem_size - 4096u64
+    let env = XnuEnv.new(0x100000u64, mem_size - 65536u64, live_stdio)
+
+    let exit_code: i32 = 0i32
+    let total_blocks: u64 = 0u64
+    let rounds: u64 = 0u64
+    while rounds < 10000u64 {
+        rounds = rounds + 1u64
+        let ran = eng.run(mut st, mut guest_mem.slice_mut(0u64, mem_size), 0u64, 10000u64)?
+        total_blocks = total_blocks + ran
+        if st.exit_reason == a64_core.EXIT_SVC {
+            match handle_xnu_syscall(mut env, mut st, mut guest_mem.slice_mut(0u64, mem_size)) {
+                .Continue => {}
+                .Exited { code } => {
+                    exit_code = code
+                    break
+                }
+            }
+        } else if st.exit_reason == a64_core.EXIT_HALT {
+            exit_code = (st.get_x(0u8) & 0xffffffffu64).to_i32()
+            break
+        } else if st.exit_reason != a64_core.EXIT_NONE {
+            exit_code = -1i32
+            break
+        }
+    }
+
+    let res = MachORunResult {
+        exit_code
+        blocks_executed: total_blocks
+        syscalls_handled: env.syscall_count
+        jit_compiles: eng.stats.jit_compiles
+        aot_hits: eng.stats.aot_hits
+    }
+    eng.destroy()
+    (res, move env.stdout_buf)
+}
+
+// Builds a real self-contained ARM64 Darwin Mach-O executable that prints a message via `svc #0x80`
+// (`SYS_write` = 4) and exits cleanly via `svc #0x80` (`SYS_exit` = 1) with status 0.
+pub fn build_demo_darwin_macho() -> std.bytes.Bytes {
+    // Assembly layout starting at text_off (160 bytes):
+    //   +0x00: ADR  X1, #0x24     (0x10000121) -> points to message at +0x24
+    //   +0x04: MOVZ X0, #1        (0xd2800020) -> fd = stdout (1)
+    //   +0x08: MOVZ X2, #40       (0xd2800502) -> len = 40 bytes
+    //   +0x0c: MOVZ X16, #4       (0xd2800090) -> SYS_write (4)
+    //   +0x10: SVC  #0x80         (0xd4001001) -> Darwin XNU syscall!
+    //   +0x14: MOVZ X0, #0        (0xd2800000) -> exit code = 0
+    //   +0x18: MOVZ X16, #1       (0xd2800030) -> SYS_exit (1)
+    //   +0x1c: SVC  #0x80         (0xd4001001) -> Darwin XNU exit!
+    //   +0x20: RET                (0xd65f03c0)
+    //   +0x24: "Hello from ARM64 Mach-O on Bloodx86sim!\n" (40 bytes)
+    let code = std.bytes.Bytes.with_capacity(128u64)
+    code.push_u32_le(0x10000121u32)
+    code.push_u32_le(0xd2800020u32)
+    code.push_u32_le(0xd2800502u32)
+    code.push_u32_le(0xd2800090u32)
+    code.push_u32_le(0xd4001001u32)
+    code.push_u32_le(0xd2800000u32)
+    code.push_u32_le(0xd2800030u32)
+    code.push_u32_le(0xd4001001u32)
+    code.push_u32_le(0xd65f03c0u32)
+    code.push_str("Hello from ARM64 Mach-O on Bloodx86sim!\n")
+    a64_core.build_minimal_arm64_macho(code.view_of(), 0xb100d8651a000001u64, 0x0000000000000001u64)
+}

@@ -1,0 +1,139 @@
+namespace mem_opt
+
+// Adaptive Idle & Burst Memory Trimmer (MADV_DONTNEED / MADV_MERGEABLE).
+//
+// Prevents RSS bloat across 40+ concurrent simulator instances:
+//   - Burst trim: if RSS grows by >= burst_threshold_bytes (default 64 MiB, e.g. app launch),
+//     trim clean file pages & FastDispatch immediately.
+//   - Exponential backoff: if an idle process wakes frequently and re-faults pages, double the
+//     cooldown up to max_interval_ms (60s) so we never thrash page faults.
+//   - Optional KSM (MADV_MERGEABLE) hint for anonymous private pages duplicated across phones.
+
+pub const MADV_DONTNEED: i32 = 4i32
+pub const MADV_FREE: i32 = 8i32
+pub const MADV_MERGEABLE: i32 = 12i32
+
+pub extern service MemVm {
+    fn mmap(
+        addr: u64
+        len: std.ffi.CSize
+        prot: i32
+        flags: i32
+        fd: i32
+        offset: std.ffi.COff
+    ) -> u64 = "mmap"
+
+    fn munmap(addr: u64, len: std.ffi.CSize) -> i32 = "munmap"
+    fn madvise(addr: u64, len: std.ffi.CSize, advice: i32) -> i32 = "madvise"
+    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 = "prctl"
+    fn sysconf(name: i32) -> std.ffi.CLong = "sysconf"
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrimAction {
+    Skip
+    IdleTrim
+    BurstTrim
+}
+
+@derive(Copy, Eq, Show)
+pub struct TrimPolicy {
+    pub base_interval_ms: u64
+    pub max_interval_ms: u64
+    pub burst_delta_bytes: u64
+    pub min_reclaim_bytes: u64
+}
+
+pub fn TrimPolicy.default() -> TrimPolicy {
+    TrimPolicy {
+        base_interval_ms: 2000u64
+        max_interval_ms: 60000u64
+        burst_delta_bytes: 64u64 * 1024u64 * 1024u64 // 64 MiB burst triggers immediate trim
+        min_reclaim_bytes: 4u64 * 1024u64 * 1024u64  // ignore tiny <4 MiB noise
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AdaptiveTrimmer {
+    pub policy: TrimPolicy
+    pub last_trim_ms: u64
+    pub current_interval_ms: u64
+    pub last_rss_bytes: u64
+    pub total_trims: u64
+    pub total_burst_trims: u64
+    pub total_reclaimed_bytes: u64
+}
+
+pub fn AdaptiveTrimmer.new(policy: TrimPolicy) -> AdaptiveTrimmer {
+    AdaptiveTrimmer {
+        policy
+        last_trim_ms: 0u64
+        current_interval_ms: policy.base_interval_ms
+        last_rss_bytes: 0u64
+        total_trims: 0u64
+        total_burst_trims: 0u64
+        total_reclaimed_bytes: 0u64
+    }
+}
+
+// Evaluates whether a simulator process should trim clean/dispatch pages right now.
+// Zero allocations, O(1) time.
+pub fn AdaptiveTrimmer.evaluate(mut t: AdaptiveTrimmer, now_ms: u64, current_rss: u64, is_quiet: bool) -> TrimAction {
+    // 1. Burst check: a big launch spike trims right away even before cooldown expires.
+    if current_rss > t.last_rss_bytes && (current_rss - t.last_rss_bytes) >= t.policy.burst_delta_bytes {
+        t.last_trim_ms = now_ms
+        t.current_interval_ms = t.policy.base_interval_ms
+        t.total_trims = t.total_trims + 1u64
+        t.total_burst_trims = t.total_burst_trims + 1u64
+        return .BurstTrim
+    }
+
+    // 2. Cooldown check
+    let elapsed = if now_ms >= t.last_trim_ms { now_ms - t.last_trim_ms } else { 0u64 }
+    if !is_quiet {
+        // Active processes (e.g. 60fps compositor) trim at most once per max_interval_ms if RSS grew.
+        if elapsed < t.policy.max_interval_ms {
+            return .Skip
+        }
+        if current_rss <= t.last_rss_bytes + t.policy.min_reclaim_bytes {
+            return .Skip
+        }
+        t.last_trim_ms = now_ms
+        t.total_trims = t.total_trims + 1u64
+        return .IdleTrim
+    }
+
+    if elapsed < t.current_interval_ms {
+        return .Skip
+    }
+
+    t.last_trim_ms = now_ms
+    t.total_trims = t.total_trims + 1u64
+    // Exponential backoff if we trimmed recently and pages came right back
+    let next = t.current_interval_ms * 2u64
+    t.current_interval_ms = if next > t.policy.max_interval_ms { t.policy.max_interval_ms } else { next }
+    .IdleTrim
+}
+
+pub fn AdaptiveTrimmer.record_result(mut t: AdaptiveTrimmer, rss_before: u64, rss_after: u64) {
+    t.last_rss_bytes = rss_after
+    if rss_before > rss_after {
+        t.total_reclaimed_bytes = t.total_reclaimed_bytes + (rss_before - rss_after)
+    }
+}
+
+// Issues MADV_DONTNEED on a page-aligned region to immediately drop RSS.
+pub fn reclaim_region(addr: u64, len: u64) -> bool needs { MemVm } {
+    if addr == 0u64 || len == 0u64 {
+        return false
+    }
+    MemVm.madvise(addr, std.ffi.CSize.from_u64(len), MADV_DONTNEED) == 0i32
+}
+
+// Marks an anonymous private region as KSM-mergeable across simulator instances.
+pub fn mark_ksm_mergeable(addr: u64, len: u64) -> bool needs { MemVm } {
+    if addr == 0u64 || len == 0u64 {
+        return false
+    }
+    MemVm.madvise(addr, std.ffi.CSize.from_u64(len), MADV_MERGEABLE) == 0i32
+}

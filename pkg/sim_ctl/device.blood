@@ -1,0 +1,98 @@
+namespace sim_ctl
+
+// Device Profile Catalog & Darling / metal2vulkan (mtlvk) Backend Bridge.
+//
+// Keeps per-phone state strictly isolated (own Darling prefix, own mtlvk Unix socket,
+// own systemd scope / cgroup, shared read-only .baot AOT image).
+
+@derive(Copy, Eq, Show)
+pub enum DeviceFamily {
+    IPhone
+    IPad
+    AppleTV
+    AppleWatch
+    VisionPro
+}
+
+@derive(Eq, Show)
+pub struct DeviceModel {
+    pub id: str
+    pub name: str
+    pub family: DeviceFamily
+    pub width_px: u32
+    pub height_px: u32
+    pub scale: u8
+    pub default_budget_mb: u64
+}
+
+@derive(Eq, Show)
+pub struct DeviceInstance {
+    pub udid: str
+    pub model_id: str
+    pub runtime_build: str
+    pub state_dir: str
+    pub darling_prefix: str
+    pub mtlvk_socket: str
+    pub aot_image_path: str
+    pub cgroup_scope: str
+    pub budget_mb: u64
+}
+
+@derive(Eq, Show)
+pub struct BackendPlan {
+    pub darling_cmd: str
+    pub mtlvk_cmd: str
+    pub env_pairs: Vec<(str, str)>
+}
+
+pub fn builtin_models() -> Vec<DeviceModel> {
+    let v = Vec.with_capacity<DeviceModel>(6u64)
+    v.push(DeviceModel { id: "iPhone17,1", name: "iPhone 16 Pro", family: .IPhone, width_px: 1206u32, height_px: 2622u32, scale: 3u8, default_budget_mb: 600u64 })
+    v.push(DeviceModel { id: "iPhone16,1", name: "iPhone 15 Pro", family: .IPhone, width_px: 1179u32, height_px: 2556u32, scale: 3u8, default_budget_mb: 580u64 })
+    v.push(DeviceModel { id: "iPhone14,6", name: "iPhone SE (3rd gen)", family: .IPhone, width_px: 750u32, height_px: 1334u32, scale: 2u8, default_budget_mb: 480u64 })
+    v.push(DeviceModel { id: "iPad16,6", name: "iPad Pro 13-inch (M4)", family: .IPad, width_px: 2064u32, height_px: 2752u32, scale: 2u8, default_budget_mb: 850u64 })
+    v.push(DeviceModel { id: "Watch7,5", name: "Apple Watch Ultra 2", family: .AppleWatch, width_px: 410u32, height_px: 502u32, scale: 2u8, default_budget_mb: 320u64 })
+    v.push(DeviceModel { id: "RealityDevice14,1", name: "Apple Vision Pro", family: .VisionPro, width_px: 2560u32, height_px: 1440u32, scale: 2u8, default_budget_mb: 1400u64 })
+    v
+}
+
+// Constructs the isolated per-device paths for Darling, metal2vulkan, and shared AOT image.
+pub fn make_device_instance(cfg: SimConfig, udid: str, model_id: str, runtime_build: str, slot_num: u32) -> DeviceInstance {
+    let state_dir = "${cfg.scratch_dir}/run-${udid}"
+    let darling_prefix = "${cfg.darling_prefix_root}/${udid}"
+    let mtlvk_socket = "${state_dir}/mtlvk.sock"
+    let aot_image_path = "${cfg.scratch_dir}/aot/runtime-${runtime_build}.baot"
+    let cgroup_scope = "bloodx86sim-${slot_num}.scope"
+    DeviceInstance {
+        udid: udid.clone()
+        model_id: model_id.clone()
+        runtime_build: runtime_build.clone()
+        state_dir
+        darling_prefix
+        mtlvk_socket
+        aot_image_path
+        cgroup_scope
+        budget_mb: cfg.per_device_budget_mb
+    }
+}
+
+// Builds the launch plan bridging Bloodx86sim's translator/memory policy with Darling & metal2vulkan.
+pub fn build_backend_plan(cfg: SimConfig, dev: DeviceInstance) -> BackendPlan {
+    let envs = Vec.with_capacity<(str, str)>(12u64)
+    envs.push(("DPREFIX", dev.darling_prefix.clone()))
+    envs.push(("X86SIM_MTLVK_SOCK", dev.mtlvk_socket.clone()))
+    envs.push(("BLOODX86_AOT_IMAGE", dev.aot_image_path.clone()))
+    envs.push(("X86SIM_A64_INTERP", "${cfg.jit_threshold}"))
+    envs.push(("X86SIM_A64_AOT", if cfg.aot_enabled { "1" } else { "0" }))
+    envs.push(("X86SIM_A64_FILETRIM", if cfg.file_trim_enabled { "1" } else { "0" }))
+    envs.push(("X86SIM_KSM", if cfg.ksm_enabled { "1" } else { "0" }))
+    envs.push(("BLOODX86_DEVICE_BUDGET_MB", "${dev.budget_mb}"))
+
+    let darling_cmd = "darling shell /usr/libexec/bloodx86_simhost --udid ${dev.udid} --model ${dev.model_id}"
+    let mtlvk_cmd = "${cfg.mtlvk_bin} --socket ${dev.mtlvk_socket} --device ${dev.udid}"
+    BackendPlan {
+        darling_cmd
+        mtlvk_cmd
+        env_pairs: move envs
+    }
+}

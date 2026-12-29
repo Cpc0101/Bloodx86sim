@@ -1,0 +1,314 @@
+namespace x64_jit
+
+// Shared Read-Only Persistent AOT Image Format (.baot).
+//
+// Why this slashes multi-instance memory:
+//   - All x86-64 code emitted by Bloodx86sim is 100% position-independent (zero absolute host pointers).
+//   - A single .baot image file is built once per runtime/dyld-cache UUID and shared read-only
+//     across every running iPhone/iPad simulator process (zero CoW private pages!).
+//   - Binary layout (64-byte header + sorted 16-byte index entries + packed x86-64 code slab):
+//       [0..8)   magic       "BAOT0001" (0x31303030544f4142)
+//       [8..12)  codegen_ver CODEGEN_VERSION
+//       [12..16) reserved    0
+//       [16..24) key_hash    FNV-1a hash of (key_scheme, cpu_features, placement_hash)
+//       [24..32) uuid_lo     dyld cache / Mach-O LC_UUID low 64 bits
+//       [32..40) uuid_hi     dyld cache / Mach-O LC_UUID high 64 bits
+//       [40..48) block_count number of indexed blocks
+//       [48..56) code_offset byte offset where packed x86-64 code begins (16-byte aligned)
+//       [56..64) code_size   total byte length of packed x86-64 code
+
+pub const BAOT_MAGIC: u64 = 0x31303030544f4142u64
+pub const BAOT_HEADER_SIZE: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum AotError {
+    BadMagic
+    VersionMismatch
+    KeyMismatch
+    Truncated
+    SlabFail
+}
+
+@derive(Copy, Eq, Show)
+pub struct AotBlockEntry {
+    pub guest_pc: u64
+    pub code_off: u32
+    pub code_len: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct AotHeader {
+    pub codegen_ver: u32
+    pub key_hash: u64
+    pub uuid_lo: u64
+    pub uuid_hi: u64
+    pub block_count: u64
+    pub code_offset: u64
+    pub code_size: u64
+}
+
+pub struct AotBuilder {
+    pub key_hash: u64
+    pub uuid_lo: u64
+    pub uuid_hi: u64
+    pub entries: Vec<AotBlockEntry>
+    pub code: std.bytes.Bytes
+}
+
+// Computes deterministic FNV-1a 64-bit cache key hash combining codegen, cpu features, and placement.
+@overflow(wrap)
+pub fn compute_cache_key(cpu_feature_hash: u64, placement_hash: u64, flags: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let prime: u64 = 0x100000001b3u64
+    h = (h ^ KEY_SCHEME) * prime
+    h = (h ^ CODEGEN_VERSION.to_u64()) * prime
+    h = (h ^ cpu_feature_hash) * prime
+    h = (h ^ placement_hash) * prime
+    h = (h ^ flags) * prime
+    h
+}
+
+pub fn AotBuilder.new(key_hash: u64, uuid_lo: u64, uuid_hi: u64) -> AotBuilder {
+    AotBuilder {
+        key_hash
+        uuid_lo
+        uuid_hi
+        entries: Vec.with_capacity<AotBlockEntry>(256u64)
+        code: std.bytes.Bytes.with_capacity(16384u64)
+    }
+}
+
+// Compiles a single guest PC block directly into the AOT builder's PIC code buffer.
+pub fn AotBuilder.add_block(mut b: AotBuilder, mem: [u8], guest_pc: u64, max_insns: u32) -> bool {
+    // Align each AOT block to 16 bytes for optimal host I-cache fetch
+    while (b.code.len() & 15u64) != 0u64 {
+        b.code.push_byte(0x90u8)
+    }
+    let off = b.code.len().to_u32()
+    let tmp = Asm.with_capacity(256u64)
+    let res = compile_block(mem, guest_pc, max_insns, mut tmp)
+    if !res.ok {
+        return false
+    }
+    b.code.push_bytes(tmp.buf.view_of())
+    b.entries.push(AotBlockEntry {
+        guest_pc
+        code_off: off
+        code_len: res.code_len
+    })
+    true
+}
+
+// Serializes the AOT image into a compact, binary-searchable .baot buffer.
+pub fn AotBuilder.finish(mut b: AotBuilder) -> std.bytes.Bytes {
+    // Sort entries by guest_pc for O(log N) lookup
+    std.sort.sort_by_key(mut b.entries) { e => e.guest_pc }
+    let index_bytes = b.entries.len() * 16u64
+    let code_offset = align_up(BAOT_HEADER_SIZE + index_bytes, 16u64)
+    let total = code_offset + b.code.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+
+    out.push_u64_le(BAOT_MAGIC)
+    out.push_u32_le(CODEGEN_VERSION)
+    out.push_u32_le(0u32)
+    out.push_u64_le(b.key_hash)
+    out.push_u64_le(b.uuid_lo)
+    out.push_u64_le(b.uuid_hi)
+    out.push_u64_le(b.entries.len())
+    out.push_u64_le(code_offset)
+    out.push_u64_le(b.code.len())
+
+    for e in b.entries {
+        out.push_u64_le(e.guest_pc)
+        out.push_u32_le(e.code_off)
+        out.push_u32_le(e.code_len)
+    }
+    while out.len() < code_offset {
+        out.push_byte(0u8)
+    }
+    out.push_bytes(b.code.view_of())
+    out
+}
+
+// Validates and parses a .baot header directly from a byte slice (zero copy).
+pub fn parse_aot_header(data: [u8], expected_key: u64) -> AotHeader fails { AotError } {
+    if data.len < BAOT_HEADER_SIZE {
+        fail .Truncated
+    }
+    let magic = a64_core.mem_read_u64(data, 0u64) ?? 0u64
+    if magic != BAOT_MAGIC {
+        fail .BadMagic
+    }
+    let ver = a64_core.mem_read_u32(data, 8u64) ?? 0u32
+    if ver != CODEGEN_VERSION {
+        fail .VersionMismatch
+    }
+    let key_hash = a64_core.mem_read_u64(data, 16u64) ?? 0u64
+    if expected_key != 0u64 && key_hash != expected_key {
+        fail .KeyMismatch
+    }
+    let uuid_lo = a64_core.mem_read_u64(data, 24u64) ?? 0u64
+    let uuid_hi = a64_core.mem_read_u64(data, 32u64) ?? 0u64
+    let block_count = a64_core.mem_read_u64(data, 40u64) ?? 0u64
+    let code_offset = a64_core.mem_read_u64(data, 48u64) ?? 0u64
+    let code_size = a64_core.mem_read_u64(data, 56u64) ?? 0u64
+    if code_offset + code_size > data.len {
+        fail .Truncated
+    }
+    AotHeader {
+        codegen_ver: ver
+        key_hash
+        uuid_lo
+        uuid_hi
+        block_count
+        code_offset
+        code_size
+    }
+}
+
+// O(log N) binary search for a guest_pc inside the sorted .baot index slice.
+pub fn aot_lookup_index(data: [u8], hdr: AotHeader, guest_pc: u64) -> Option<AotBlockEntry> {
+    if hdr.block_count == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = hdr.block_count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let off = BAOT_HEADER_SIZE + (mid * 16u64)
+        let pc = a64_core.mem_read_u64(data, off) ?? 0u64
+        if pc == guest_pc {
+            let code_off = a64_core.mem_read_u32(data, off + 8u64) ?? 0u32
+            let code_len = a64_core.mem_read_u32(data, off + 12u64) ?? 0u32
+            return .Some(AotBlockEntry { guest_pc: pc, code_off, code_len })
+        } else if pc < guest_pc {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+// Genuine Linux file-backed read-only executable mapping (MAP_SHARED | PROT_READ | PROT_EXEC).
+// Multiple simulator processes mmap the exact same .baot file on disk and share 100% of its
+// physical pages in the Linux page cache (0 private CoW dirty pages!).
+pub struct SharedAotMapping {
+    pub base: u64
+    pub file_len: u64
+    pub header: AotHeader
+}
+
+@inline(always)
+fn read_mapped_u64(base: u64, off: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(base + off).read()
+}
+
+@inline(always)
+fn read_mapped_u32(base: u64, off: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(base + off).read()
+}
+
+// Opens and mmaps a .baot image directly with PROT_READ|PROT_EXEC + MAP_SHARED.
+pub fn SharedAotMapping.open(path: str, expected_key: u64) -> SharedAotMapping needs { LinuxVm, std.Unsafe } fails { AotError } {
+    let fd: i32 = provide { std.mem.Arena } {
+        let cpath = try { std.ffi.CStr.from_str(path)? } catch { _ => fail .Truncated }
+        LinuxVm.open_ro(cpath, O_RDONLY)
+    }
+    if fd < 0i32 {
+        fail .Truncated
+    }
+    let sz_i64 = LinuxVm.lseek(fd, std.ffi.COff.from_i64(0i64), SEEK_END).to_i64()
+    if sz_i64 < BAOT_HEADER_SIZE.to_i64() {
+        let _ = LinuxVm.close(fd)
+        fail .Truncated
+    }
+    let file_len = sz_i64.to_u64()
+    let base = LinuxVm.mmap(
+        0u64
+        std.ffi.CSize.from_u64(file_len)
+        PROT_READ | PROT_EXEC
+        MAP_SHARED
+        fd
+        std.ffi.COff.from_i64(0i64)
+    )
+    let _ = LinuxVm.close(fd)
+    if base == MAP_FAILED || base == 0u64 {
+        fail .SlabFail
+    }
+
+    let magic = read_mapped_u64(base, 0u64)
+    let ver = read_mapped_u32(base, 8u64)
+    let key_hash = read_mapped_u64(base, 16u64)
+    let uuid_lo = read_mapped_u64(base, 24u64)
+    let uuid_hi = read_mapped_u64(base, 32u64)
+    let block_count = read_mapped_u64(base, 40u64)
+    let code_offset = read_mapped_u64(base, 48u64)
+    let code_size = read_mapped_u64(base, 56u64)
+
+    if magic != BAOT_MAGIC {
+        let _ = LinuxVm.munmap(base, std.ffi.CSize.from_u64(file_len))
+        fail .BadMagic
+    }
+    if ver != CODEGEN_VERSION {
+        let _ = LinuxVm.munmap(base, std.ffi.CSize.from_u64(file_len))
+        fail .VersionMismatch
+    }
+    if expected_key != 0u64 && key_hash != expected_key {
+        let _ = LinuxVm.munmap(base, std.ffi.CSize.from_u64(file_len))
+        fail .KeyMismatch
+    }
+    if code_offset + code_size > file_len {
+        let _ = LinuxVm.munmap(base, std.ffi.CSize.from_u64(file_len))
+        fail .Truncated
+    }
+
+    SharedAotMapping {
+        base
+        file_len
+        header: AotHeader {
+            codegen_ver: ver
+            key_hash
+            uuid_lo
+            uuid_hi
+            block_count
+            code_offset
+            code_size
+        }
+    }
+}
+
+// Seeds a FastDispatch table directly with host entry pointers inside the shared mmap'd file!
+pub fn SharedAotMapping.seed_dispatch(m: SharedAotMapping, d: FastDispatch) -> u64 needs { std.Unsafe } {
+    let code_base = m.base + m.header.code_offset
+    let loaded: u64 = 0u64
+    for i in 0..m.header.block_count {
+        let off = BAOT_HEADER_SIZE + (i * 16u64)
+        let pc = read_mapped_u64(m.base, off)
+        let code_off = read_mapped_u32(m.base, off + 8u64).to_u64()
+        d.insert(pc, code_base + code_off)
+        loaded = loaded + 1u64
+    }
+    loaded
+}
+
+// Drops clean file-backed pages from this process's page tables on idle (zero data loss!).
+pub fn SharedAotMapping.trim(m: SharedAotMapping) -> u64 needs { LinuxVm } {
+    if m.base == 0u64 || m.file_len == 0u64 {
+        return 0u64
+    }
+    if LinuxVm.madvise(m.base, std.ffi.CSize.from_u64(m.file_len), MADV_DONTNEED) == 0i32 {
+        m.file_len
+    } else {
+        0u64
+    }
+}
+
+pub fn SharedAotMapping.destroy(mut m: SharedAotMapping) needs { LinuxVm } {
+    if m.base != 0u64 && m.file_len > 0u64 {
+        let _ = LinuxVm.munmap(m.base, std.ffi.CSize.from_u64(m.file_len))
+        m.base = 0u64
+        m.file_len = 0u64
+    }
+}
+

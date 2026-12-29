@@ -1,0 +1,990 @@
+namespace a64_core
+
+// Little-endian memory access helpers operating directly on a flat guest memory byte slice.
+// Zero allocations, zero copies, TBI-masked addresses.
+
+@inline(always)
+@overflow(wrap)
+pub fn mem_read_u8(mem: [u8], addr: u64) -> Option<u8> {
+    let a = tbi_strip(addr)
+    if a >= mem.len {
+        return .None
+    }
+    .Some(mem[a])
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn mem_read_u16(mem: [u8], addr: u64) -> Option<u16> {
+    let a = tbi_strip(addr)
+    if a + 2u64 > mem.len {
+        return .None
+    }
+    let v = mem[a].to_u16() | (mem[a + 1u64].to_u16() << 8u16)
+    .Some(v)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn mem_read_u32(mem: [u8], addr: u64) -> Option<u32> {
+    let a = tbi_strip(addr)
+    if a + 4u64 > mem.len {
+        return .None
+    }
+    let b0 = mem[a].to_u32()
+    let b1 = mem[a + 1u64].to_u32() << 8u32
+    let b2 = mem[a + 2u64].to_u32() << 16u32
+    let b3 = mem[a + 3u64].to_u32() << 24u32
+    .Some(b0 | b1 | b2 | b3)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn mem_read_u64(mem: [u8], addr: u64) -> Option<u64> {
+    let a = tbi_strip(addr)
+    if a + 8u64 > mem.len {
+        return .None
+    }
+    let lo = mem_read_u32(mem, a) ?? 0u32
+    let hi = mem_read_u32(mem, a + 4u64) ?? 0u32
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn mem_write_u8(mut mem: [u8], addr: u64, val: u8) -> bool {
+    let a = tbi_strip(addr)
+    if a >= mem.len {
+        return false
+    }
+    mem[a] = val
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn mem_write_u16(mut mem: [u8], addr: u64, val: u16) -> bool {
+    let a = tbi_strip(addr)
+    if a + 2u64 > mem.len {
+        return false
+    }
+    mem[a] = (val & 0xffu16).to_u8()
+    mem[a + 1u64] = ((val >> 8u16) & 0xffu16).to_u8()
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn mem_write_u32(mut mem: [u8], addr: u64, val: u32) -> bool {
+    let a = tbi_strip(addr)
+    if a + 4u64 > mem.len {
+        return false
+    }
+    mem[a] = (val & 0xffu32).to_u8()
+    mem[a + 1u64] = ((val >> 8u32) & 0xffu32).to_u8()
+    mem[a + 2u64] = ((val >> 16u32) & 0xffu32).to_u8()
+    mem[a + 3u64] = ((val >> 24u32) & 0xffu32).to_u8()
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn mem_write_u64(mut mem: [u8], addr: u64, val: u64) -> bool {
+    let a = tbi_strip(addr)
+    if a + 8u64 > mem.len {
+        return false
+    }
+    let _ = mem_write_u32(mut mem, a, (val & 0xffffffffu64).to_u32())
+    let _ = mem_write_u32(mut mem, a + 4u64, ((val >> 32u64) & 0xffffffffu64).to_u32())
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+fn apply_shift(val: u64, shift_ty: u8, amt: u8, is_64: bool) -> u64 {
+    if amt == 0u8 {
+        return if is_64 { val } else { val & 0xffffffffu64 }
+    }
+    if is_64 {
+        let a = (amt & 63u8).to_u64()
+        match shift_ty {
+            0u8 => val << a
+            1u8 => val >> a
+            2u8 => (val.to_i64() >> a.to_i64()).to_u64()
+            _ => (val >> a) | (val << (64u64 - a))
+        }
+    } else {
+        let v32 = (val & 0xffffffffu64).to_u32()
+        let a = (amt & 31u8).to_u32()
+        let r32 = match shift_ty {
+            0u8 => v32 << a
+            1u8 => v32 >> a
+            2u8 => (v32.to_i32() >> a.to_i32()).to_u32()
+            _ => (v32 >> a) | (v32 << (32u32 - a))
+        }
+        r32.to_u64()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn load_sized(mem: [u8], addr: u64, size: u8) -> Option<u64> {
+    match size {
+        0u8 => match mem_read_u8(mem, addr) { .Some(v) => .Some(v.to_u64()), .None => .None }
+        1u8 => match mem_read_u16(mem, addr) { .Some(v) => .Some(v.to_u64()), .None => .None }
+        2u8 => match mem_read_u32(mem, addr) { .Some(v) => .Some(v.to_u64()), .None => .None }
+        _ => mem_read_u64(mem, addr)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn store_sized(mut mem: [u8], addr: u64, size: u8, val: u64) -> bool {
+    match size {
+        0u8 => mem_write_u8(mut mem, addr, (val & 0xffu64).to_u8())
+        1u8 => mem_write_u16(mut mem, addr, (val & 0xffffu64).to_u16())
+        2u8 => mem_write_u32(mut mem, addr, (val & 0xffffffffu64).to_u32())
+        _ => mem_write_u64(mut mem, addr, val)
+    }
+}
+
+// Executes a single decoded ARM64 instruction in Tier-0 interpreter mode.
+// Returns true if execution should continue, false if an exit condition occurred.
+@inline
+@overflow(wrap)
+pub fn step_insn(mut st: GuestState, mut mem: [u8], insn: DecodedInsn) -> bool {
+    let pc = st.pc
+    let next_pc = pc + 4u64
+    st.insn_count = st.insn_count + 1u64
+
+    match insn.op {
+        .Nop | .Dmb => {
+            st.pc = next_pc
+            return true
+        }
+        .AddImm => {
+            let lhs = st.get_x_or_sp(insn.rn)
+            let rhs = insn.imm.to_u64()
+            let res = if insn.is_64 { lhs + rhs } else { ((lhs + rhs) & 0xffffffffu64) }
+            st.set_x_or_sp(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .AddsImm => {
+            let lhs = st.get_x_or_sp(insn.rn)
+            let rhs = insn.imm.to_u64()
+            if insn.is_64 {
+                let res = lhs + rhs
+                st.set_flags_add64(lhs, rhs, res)
+                st.set_x(insn.rd, res)
+            } else {
+                let l32 = (lhs & 0xffffffffu64).to_u32()
+                let r32 = (rhs & 0xffffffffu64).to_u32()
+                let res = l32 + r32
+                st.set_flags_add32(l32, r32, res)
+                st.set_w(insn.rd, res)
+            }
+            st.pc = next_pc
+            return true
+        }
+        .SubImm => {
+            let lhs = st.get_x_or_sp(insn.rn)
+            let rhs = insn.imm.to_u64()
+            let res = if insn.is_64 { lhs - rhs } else { ((lhs - rhs) & 0xffffffffu64) }
+            st.set_x_or_sp(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .SubsImm => {
+            let lhs = st.get_x_or_sp(insn.rn)
+            let rhs = insn.imm.to_u64()
+            if insn.is_64 {
+                let res = lhs - rhs
+                st.set_flags_sub64(lhs, rhs, res)
+                st.set_x(insn.rd, res)
+            } else {
+                let l32 = (lhs & 0xffffffffu64).to_u32()
+                let r32 = (rhs & 0xffffffffu64).to_u32()
+                let res = l32 - r32
+                st.set_flags_sub32(l32, r32, res)
+                st.set_w(insn.rd, res)
+            }
+            st.pc = next_pc
+            return true
+        }
+        .AddReg => {
+            let lhs = st.get_x(insn.rn)
+            let rhs = apply_shift(st.get_x(insn.rm), insn.shift, insn.shift_amt, insn.is_64)
+            let res = if insn.is_64 { lhs + rhs } else { (lhs + rhs) & 0xffffffffu64 }
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .AddsReg => {
+            let lhs = st.get_x(insn.rn)
+            let rhs = apply_shift(st.get_x(insn.rm), insn.shift, insn.shift_amt, insn.is_64)
+            if insn.is_64 {
+                let res = lhs + rhs
+                st.set_flags_add64(lhs, rhs, res)
+                st.set_x(insn.rd, res)
+            } else {
+                let l32 = (lhs & 0xffffffffu64).to_u32()
+                let r32 = (rhs & 0xffffffffu64).to_u32()
+                let res = l32 + r32
+                st.set_flags_add32(l32, r32, res)
+                st.set_w(insn.rd, res)
+            }
+            st.pc = next_pc
+            return true
+        }
+        .SubReg => {
+            let lhs = st.get_x(insn.rn)
+            let rhs = apply_shift(st.get_x(insn.rm), insn.shift, insn.shift_amt, insn.is_64)
+            let res = if insn.is_64 { lhs - rhs } else { (lhs - rhs) & 0xffffffffu64 }
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .SubsReg => {
+            let lhs = st.get_x(insn.rn)
+            let rhs = apply_shift(st.get_x(insn.rm), insn.shift, insn.shift_amt, insn.is_64)
+            if insn.is_64 {
+                let res = lhs - rhs
+                st.set_flags_sub64(lhs, rhs, res)
+                st.set_x(insn.rd, res)
+            } else {
+                let l32 = (lhs & 0xffffffffu64).to_u32()
+                let r32 = (rhs & 0xffffffffu64).to_u32()
+                let res = l32 - r32
+                st.set_flags_sub32(l32, r32, res)
+                st.set_w(insn.rd, res)
+            }
+            st.pc = next_pc
+            return true
+        }
+        .AndReg => {
+            let lhs = st.get_x(insn.rn)
+            let rhs = apply_shift(st.get_x(insn.rm), insn.shift, insn.shift_amt, insn.is_64)
+            let res = if insn.is_64 { lhs & rhs } else { (lhs & rhs) & 0xffffffffu64 }
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .OrrReg => {
+            let lhs = st.get_x(insn.rn)
+            let rhs = apply_shift(st.get_x(insn.rm), insn.shift, insn.shift_amt, insn.is_64)
+            let res = if insn.is_64 { lhs | rhs } else { (lhs | rhs) & 0xffffffffu64 }
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .OrnReg => {
+            let lhs = st.get_x(insn.rn)
+            let rhs = apply_shift(st.get_x(insn.rm), insn.shift, insn.shift_amt, insn.is_64) ^ 0xffffffffffffffffu64
+            let res = if insn.is_64 { lhs | rhs } else { (lhs | rhs) & 0xffffffffu64 }
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .EorReg => {
+            let lhs = st.get_x(insn.rn)
+            let rhs = apply_shift(st.get_x(insn.rm), insn.shift, insn.shift_amt, insn.is_64)
+            let res = if insn.is_64 { lhs ^ rhs } else { (lhs ^ rhs) & 0xffffffffu64 }
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .AndsReg => {
+            let lhs = st.get_x(insn.rn)
+            let rhs = apply_shift(st.get_x(insn.rm), insn.shift, insn.shift_amt, insn.is_64)
+            let res = if insn.is_64 { lhs & rhs } else { (lhs & rhs) & 0xffffffffu64 }
+            st.set_flags_logic(res, insn.is_64)
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .AndImm => {
+            let res = st.get_x(insn.rn) & insn.imm.to_u64()
+            st.set_x_or_sp(insn.rd, if insn.is_64 { res } else { res & 0xffffffffu64 })
+            st.pc = next_pc
+            return true
+        }
+        .OrrImm => {
+            let res = st.get_x(insn.rn) | insn.imm.to_u64()
+            st.set_x_or_sp(insn.rd, if insn.is_64 { res } else { res & 0xffffffffu64 })
+            st.pc = next_pc
+            return true
+        }
+        .EorImm => {
+            let res = st.get_x(insn.rn) ^ insn.imm.to_u64()
+            st.set_x_or_sp(insn.rd, if insn.is_64 { res } else { res & 0xffffffffu64 })
+            st.pc = next_pc
+            return true
+        }
+        .AndsImm => {
+            let res = st.get_x(insn.rn) & insn.imm.to_u64()
+            let masked = if insn.is_64 { res } else { res & 0xffffffffu64 }
+            st.set_flags_logic(masked, insn.is_64)
+            st.set_x(insn.rd, masked)
+            st.pc = next_pc
+            return true
+        }
+        .Movz => {
+            let v = (insn.imm.to_u64() & 0xffffu64) << insn.shift_amt.to_u64()
+            st.set_x(insn.rd, if insn.is_64 { v } else { v & 0xffffffffu64 })
+            st.pc = next_pc
+            return true
+        }
+        .Movn => {
+            let v = ((insn.imm.to_u64() & 0xffffu64) << insn.shift_amt.to_u64()) ^ 0xffffffffffffffffu64
+            st.set_x(insn.rd, if insn.is_64 { v } else { v & 0xffffffffu64 })
+            st.pc = next_pc
+            return true
+        }
+        .Movk => {
+            let sh = insn.shift_amt.to_u64()
+            let cur = st.get_x(insn.rd)
+            let clear = (0xffffu64 << sh) ^ 0xffffffffffffffffu64
+            let v = (cur & clear) | ((insn.imm.to_u64() & 0xffffu64) << sh)
+            st.set_x(insn.rd, if insn.is_64 { v } else { v & 0xffffffffu64 })
+            st.pc = next_pc
+            return true
+        }
+        .Adr => {
+            st.set_x(insn.rd, (pc.to_i64() + insn.imm).to_u64())
+            st.pc = next_pc
+            return true
+        }
+        .Adrp => {
+            let page = pc & 0xfffffffffffff000u64
+            st.set_x(insn.rd, (page.to_i64() + insn.imm).to_u64())
+            st.pc = next_pc
+            return true
+        }
+        .Lslv => {
+            let v = st.get_x(insn.rn)
+            let sh = st.get_x(insn.rm)
+            let res = if insn.is_64 { v << (sh & 63u64) } else { (((v & 0xffffffffu64).to_u32()) << ((sh & 31u64).to_u32())).to_u64() }
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .Lsrv => {
+            let v = st.get_x(insn.rn)
+            let sh = st.get_x(insn.rm)
+            let res = if insn.is_64 { v >> (sh & 63u64) } else { (((v & 0xffffffffu64).to_u32()) >> ((sh & 31u64).to_u32())).to_u64() }
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .Asrv => {
+            let v = st.get_x(insn.rn)
+            let sh = st.get_x(insn.rm)
+            let res = if insn.is_64 {
+                (v.to_i64() >> (sh & 63u64).to_i64()).to_u64()
+            } else {
+                (((v & 0xffffffffu64).to_u32().to_i32()) >> ((sh & 31u64).to_i32())).to_u32().to_u64()
+            }
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .Rorv => {
+            let v = st.get_x(insn.rn)
+            let sh = st.get_x(insn.rm)
+            let res = apply_shift(v, 3u8, (sh & 63u64).to_u8(), insn.is_64)
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .Ubfm => {
+            let width: u8 = if insn.is_64 { 64u8 } else { 32u8 }
+            let src = if insn.is_64 { st.get_x(insn.rn) } else { st.get_x(insn.rn) & 0xffffffffu64 }
+            let r = insn.shift
+            let s = insn.shift_amt
+            let res: u64 = if s >= r {
+                let len = (s - r) + 1u8
+                let shifted = src >> r.to_u64()
+                if len >= 64u8 { shifted } else { shifted & ((1u64 << len.to_u64()) - 1u64) }
+            } else {
+                let lsl = (width - r).to_u64()
+                let len = (s + 1u8).to_u64()
+                let mask = if len >= 64u64 { 0xffffffffffffffffu64 } else { (1u64 << len) - 1u64 }
+                let out = (src & mask) << lsl
+                if insn.is_64 { out } else { out & 0xffffffffu64 }
+            }
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .Sbfm => {
+            let width: u8 = if insn.is_64 { 64u8 } else { 32u8 }
+            let src = if insn.is_64 { st.get_x(insn.rn) } else { st.get_x(insn.rn) & 0xffffffffu64 }
+            let r = insn.shift
+            let s = insn.shift_amt
+            let res: u64 = if s >= r {
+                let len = (s - r) + 1u8
+                let shifted = src >> r.to_u64()
+                let ext = sign_extend(shifted, len).to_u64()
+                if insn.is_64 { ext } else { ext & 0xffffffffu64 }
+            } else {
+                let lsl = (width - r).to_u64()
+                let ext = sign_extend(src, s + 1u8).to_u64() << lsl
+                if insn.is_64 { ext } else { ext & 0xffffffffu64 }
+            }
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .Madd => {
+            let res = st.get_x(insn.ra) + (st.get_x(insn.rn) * st.get_x(insn.rm))
+            st.set_x(insn.rd, if insn.is_64 { res } else { res & 0xffffffffu64 })
+            st.pc = next_pc
+            return true
+        }
+        .Msub => {
+            let res = st.get_x(insn.ra) - (st.get_x(insn.rn) * st.get_x(insn.rm))
+            st.set_x(insn.rd, if insn.is_64 { res } else { res & 0xffffffffu64 })
+            st.pc = next_pc
+            return true
+        }
+        .Udiv => {
+            let d = if insn.is_64 { st.get_x(insn.rm) } else { st.get_x(insn.rm) & 0xffffffffu64 }
+            let res = if d == 0u64 {
+                0u64
+            } else if insn.is_64 {
+                st.get_x(insn.rn) / d
+            } else {
+                (st.get_x(insn.rn) & 0xffffffffu64) / d
+            }
+            st.set_x(insn.rd, res)
+            st.pc = next_pc
+            return true
+        }
+        .Sdiv => {
+            if insn.is_64 {
+                let d = st.get_x(insn.rm).to_i64()
+                let n = st.get_x(insn.rn).to_i64()
+                let res = if d == 0i64 {
+                    0i64
+                } else if n == (-9223372036854775807i64 - 1i64) && d == -1i64 {
+                    n
+                } else {
+                    n / d
+                }
+                st.set_x(insn.rd, res.to_u64())
+            } else {
+                let d = st.get_w(insn.rm).to_i32()
+                let n = st.get_w(insn.rn).to_i32()
+                let res = if d == 0i32 {
+                    0i32
+                } else if n == (-2147483647i32 - 1i32) && d == -1i32 {
+                    n
+                } else {
+                    n / d
+                }
+                st.set_w(insn.rd, res.to_u32())
+            }
+            st.pc = next_pc
+            return true
+        }
+        .Csel | .Csinc | .Csinv | .Csneg => {
+            let res = if st.cond_holds(insn.ra) {
+                st.get_x(insn.rn)
+            } else {
+                let m = st.get_x(insn.rm)
+                match insn.op {
+                    .Csinc => m + 1u64
+                    .Csinv => m ^ 0xffffffffffffffffu64
+                    .Csneg => 0u64 - m
+                    _ => m
+                }
+            }
+            st.set_x(insn.rd, if insn.is_64 { res } else { res & 0xffffffffu64 })
+            st.pc = next_pc
+            return true
+        }
+        .LdrUoff => {
+            let addr = (st.get_x_or_sp(insn.rn).to_i64() + insn.imm).to_u64()
+            let .Some(v) = load_sized(mem, addr, insn.shift) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            st.set_x(insn.rd, v)
+            st.pc = next_pc
+            return true
+        }
+        .StrUoff => {
+            let addr = (st.get_x_or_sp(insn.rn).to_i64() + insn.imm).to_u64()
+            if !store_sized(mut mem, addr, insn.shift, st.get_x(insn.rd)) {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            st.pc = next_pc
+            return true
+        }
+        .LdrPre => {
+            let addr = (st.get_x_or_sp(insn.rn).to_i64() + insn.imm).to_u64()
+            let .Some(v) = load_sized(mem, addr, insn.shift) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            st.set_x_or_sp(insn.rn, addr)
+            st.set_x(insn.rd, v)
+            st.pc = next_pc
+            return true
+        }
+        .StrPre => {
+            let addr = (st.get_x_or_sp(insn.rn).to_i64() + insn.imm).to_u64()
+            if !store_sized(mut mem, addr, insn.shift, st.get_x(insn.rd)) {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            st.set_x_or_sp(insn.rn, addr)
+            st.pc = next_pc
+            return true
+        }
+        .LdrPost => {
+            let base = st.get_x_or_sp(insn.rn)
+            let .Some(v) = load_sized(mem, base, insn.shift) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = base
+                return false
+            }
+            st.set_x_or_sp(insn.rn, (base.to_i64() + insn.imm).to_u64())
+            st.set_x(insn.rd, v)
+            st.pc = next_pc
+            return true
+        }
+        .StrPost => {
+            let base = st.get_x_or_sp(insn.rn)
+            if !store_sized(mut mem, base, insn.shift, st.get_x(insn.rd)) {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = base
+                return false
+            }
+            st.set_x_or_sp(insn.rn, (base.to_i64() + insn.imm).to_u64())
+            st.pc = next_pc
+            return true
+        }
+        .LdrReg => {
+            let addr = st.get_x_or_sp(insn.rn) + (st.get_x(insn.rm) << insn.shift_amt.to_u64())
+            let .Some(v) = load_sized(mem, addr, insn.shift) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            st.set_x(insn.rd, v)
+            st.pc = next_pc
+            return true
+        }
+        .StrReg => {
+            let addr = st.get_x_or_sp(insn.rn) + (st.get_x(insn.rm) << insn.shift_amt.to_u64())
+            if !store_sized(mut mem, addr, insn.shift, st.get_x(insn.rd)) {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            st.pc = next_pc
+            return true
+        }
+        .Ldp | .LdpPre | .LdpPost => {
+            let base = st.get_x_or_sp(insn.rn)
+            let addr = match insn.op {
+                .LdpPost => base
+                _ => (base.to_i64() + insn.imm).to_u64()
+            }
+            let stride: u64 = if insn.is_64 { 8u64 } else { 4u64 }
+            let .Some(v1) = load_sized(mem, addr, insn.shift) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            let .Some(v2) = load_sized(mem, addr + stride, insn.shift) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr + stride
+                return false
+            }
+            if insn.op == .LdpPre {
+                st.set_x_or_sp(insn.rn, addr)
+            } else if insn.op == .LdpPost {
+                st.set_x_or_sp(insn.rn, (base.to_i64() + insn.imm).to_u64())
+            }
+            st.set_x(insn.rd, v1)
+            st.set_x(insn.ra, v2)
+            st.pc = next_pc
+            return true
+        }
+        .Stp | .StpPre | .StpPost => {
+            let base = st.get_x_or_sp(insn.rn)
+            let addr = match insn.op {
+                .StpPost => base
+                _ => (base.to_i64() + insn.imm).to_u64()
+            }
+            let stride: u64 = if insn.is_64 { 8u64 } else { 4u64 }
+            if !store_sized(mut mem, addr, insn.shift, st.get_x(insn.rd)) {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            if !store_sized(mut mem, addr + stride, insn.shift, st.get_x(insn.ra)) {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr + stride
+                return false
+            }
+            if insn.op == .StpPre {
+                st.set_x_or_sp(insn.rn, addr)
+            } else if insn.op == .StpPost {
+                st.set_x_or_sp(insn.rn, (base.to_i64() + insn.imm).to_u64())
+            }
+            st.pc = next_pc
+            return true
+        }
+        .B => {
+            st.pc = (pc.to_i64() + insn.imm).to_u64()
+            return true
+        }
+        .Bl => {
+            st.set_x(30u8, next_pc)
+            st.pc = (pc.to_i64() + insn.imm).to_u64()
+            return true
+        }
+        .BCond => {
+            st.pc = if st.cond_holds(insn.ra) {
+                (pc.to_i64() + insn.imm).to_u64()
+            } else {
+                next_pc
+            }
+            return true
+        }
+        .Cbz => {
+            let v = if insn.is_64 { st.get_x(insn.rd) } else { st.get_x(insn.rd) & 0xffffffffu64 }
+            st.pc = if v == 0u64 { (pc.to_i64() + insn.imm).to_u64() } else { next_pc }
+            return true
+        }
+        .Cbnz => {
+            let v = if insn.is_64 { st.get_x(insn.rd) } else { st.get_x(insn.rd) & 0xffffffffu64 }
+            st.pc = if v != 0u64 { (pc.to_i64() + insn.imm).to_u64() } else { next_pc }
+            return true
+        }
+        .Tbz => {
+            let bit = (st.get_x(insn.rd) >> insn.shift_amt.to_u64()) & 1u64
+            st.pc = if bit == 0u64 { (pc.to_i64() + insn.imm).to_u64() } else { next_pc }
+            return true
+        }
+        .Tbnz => {
+            let bit = (st.get_x(insn.rd) >> insn.shift_amt.to_u64()) & 1u64
+            st.pc = if bit != 0u64 { (pc.to_i64() + insn.imm).to_u64() } else { next_pc }
+            return true
+        }
+        .Br => {
+            st.pc = st.get_x(insn.rn)
+            return true
+        }
+        .Blr => {
+            let target = st.get_x(insn.rn)
+            st.set_x(30u8, next_pc)
+            st.pc = target
+            return true
+        }
+        .Ret => {
+            let target = st.get_x(insn.rn)
+            st.pc = target
+            if target == 0u64 {
+                st.exit_reason = EXIT_HALT
+                return false
+            }
+            return true
+        }
+        .Svc => {
+            st.pc = next_pc
+            st.exit_reason = EXIT_SVC
+            st.exit_imm = insn.imm.to_u64()
+            return false
+        }
+        .Brk => {
+            st.pc = next_pc
+            st.exit_reason = EXIT_BRK
+            st.exit_imm = insn.imm.to_u64()
+            return false
+        }
+        .MrsTpidr => {
+            st.set_x(insn.rd, st.tpidr_el0)
+            st.pc = next_pc
+            return true
+        }
+        .MrsTpidrro => {
+            st.set_x(insn.rd, st.tpidrro_el0)
+            st.pc = next_pc
+            return true
+        }
+        .MrsCntvct => {
+            st.set_x(insn.rd, st.insn_count)
+            st.pc = next_pc
+            return true
+        }
+        .MsrTpidr => {
+            st.tpidr_el0 = st.get_x(insn.rd)
+            st.pc = next_pc
+            return true
+        }
+        .LdrSignedUoff => {
+            let addr = (st.get_x_or_sp(insn.rn).to_i64() + insn.imm).to_u64()
+            let .Some(raw_v) = load_sized(mem, addr, insn.shift) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            let bits: u8 = match insn.shift {
+                0u8 => 8u8
+                1u8 => 16u8
+                _ => 32u8
+            }
+            let ext = sign_extend(raw_v, bits).to_u64()
+            st.set_x(insn.rd, if insn.is_64 { ext } else { ext & 0xffffffffu64 })
+            st.pc = next_pc
+            return true
+        }
+        .LdrLit => {
+            let addr = (pc.to_i64() + insn.imm).to_u64()
+            let .Some(v) = load_sized(mem, addr, insn.shift) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            st.set_x(insn.rd, v)
+            st.pc = next_pc
+            return true
+        }
+        .Ldadd => {
+            let addr = st.get_x_or_sp(insn.rn)
+            let .Some(old_v) = load_sized(mem, addr, insn.shift) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            let addend = st.get_x(insn.rm)
+            let new_v = if insn.is_64 { old_v + addend } else { (old_v + addend) & 0xffffffffu64 }
+            if !store_sized(mut mem, addr, insn.shift, new_v) {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            st.set_x(insn.rd, old_v)
+            st.pc = next_pc
+            return true
+        }
+        .Swp => {
+            let addr = st.get_x_or_sp(insn.rn)
+            let .Some(old_v) = load_sized(mem, addr, insn.shift) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            let new_v = st.get_x(insn.rm)
+            if !store_sized(mut mem, addr, insn.shift, new_v) {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            st.set_x(insn.rd, old_v)
+            st.pc = next_pc
+            return true
+        }
+        .Cas => {
+            let addr = st.get_x_or_sp(insn.rn)
+            let .Some(old_v) = load_sized(mem, addr, insn.shift) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            let expected = if insn.is_64 { st.get_x(insn.rm) } else { st.get_x(insn.rm) & 0xffffffffu64 }
+            if old_v == expected {
+                if !store_sized(mut mem, addr, insn.shift, st.get_x(insn.rd)) {
+                    st.exit_reason = EXIT_FAULT
+                    st.exit_imm = addr
+                    return false
+                }
+            }
+            st.set_x(insn.rm, old_v)
+            st.pc = next_pc
+            return true
+        }
+        .LdrFpUoff => {
+            let addr = (st.get_x_or_sp(insn.rn).to_i64() + insn.imm).to_u64()
+            let .Some(v) = load_sized(mem, addr, insn.shift) else {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            st.v_lo[insn.rd.to_u64()] = v
+            st.v_hi[insn.rd.to_u64()] = 0u64
+            st.pc = next_pc
+            return true
+        }
+        .StrFpUoff => {
+            let addr = (st.get_x_or_sp(insn.rn).to_i64() + insn.imm).to_u64()
+            let v = st.v_lo[insn.rd.to_u64()]
+            if !store_sized(mut mem, addr, insn.shift, v) {
+                st.exit_reason = EXIT_FAULT
+                st.exit_imm = addr
+                return false
+            }
+            st.pc = next_pc
+            return true
+        }
+        .Fadd | .Fsub | .Fmul | .Fdiv => {
+            if insn.is_64 {
+                let a = std.f64.from_bits(st.v_lo[insn.rn.to_u64()])
+                let b = std.f64.from_bits(st.v_lo[insn.rm.to_u64()])
+                let res = match insn.op {
+                    .Fadd => a + b
+                    .Fsub => a - b
+                    .Fmul => a * b
+                    _ => a / b
+                }
+                st.v_lo[insn.rd.to_u64()] = std.f64.to_bits(res)
+                st.v_hi[insn.rd.to_u64()] = 0u64
+            } else {
+                let a = std.f32.from_bits((st.v_lo[insn.rn.to_u64()] & 0xffffffffu64).to_u32())
+                let b = std.f32.from_bits((st.v_lo[insn.rm.to_u64()] & 0xffffffffu64).to_u32())
+                let res = match insn.op {
+                    .Fadd => a + b
+                    .Fsub => a - b
+                    .Fmul => a * b
+                    _ => a / b
+                }
+                st.v_lo[insn.rd.to_u64()] = std.f32.to_bits(res).to_u64()
+                st.v_hi[insn.rd.to_u64()] = 0u64
+            }
+            st.pc = next_pc
+            return true
+        }
+        .Fcmp => {
+            let a = if insn.is_64 {
+                std.f64.from_bits(st.v_lo[insn.rn.to_u64()])
+            } else {
+                std.f32.from_bits((st.v_lo[insn.rn.to_u64()] & 0xffffffffu64).to_u32()).to_f64()
+            }
+            let b = if insn.imm != 0i64 {
+                0.0
+            } else if insn.is_64 {
+                std.f64.from_bits(st.v_lo[insn.rm.to_u64()])
+            } else {
+                std.f32.from_bits((st.v_lo[insn.rm.to_u64()] & 0xffffffffu64).to_u32()).to_f64()
+            }
+            if std.f64.is_nan(a) || std.f64.is_nan(b) {
+                st.nzcv = FLAG_C | FLAG_V
+            } else if a == b {
+                st.nzcv = FLAG_Z | FLAG_C
+            } else if a < b {
+                st.nzcv = FLAG_N
+            } else {
+                st.nzcv = FLAG_C
+            }
+            st.pc = next_pc
+            return true
+        }
+        .FmovReg => {
+            let v = st.v_lo[insn.rn.to_u64()]
+            st.v_lo[insn.rd.to_u64()] = if insn.is_64 { v } else { v & 0xffffffffu64 }
+            st.v_hi[insn.rd.to_u64()] = 0u64
+            st.pc = next_pc
+            return true
+        }
+        .FmovGpToFp => {
+            let v = st.get_x(insn.rn)
+            st.v_lo[insn.rd.to_u64()] = if insn.is_64 { v } else { v & 0xffffffffu64 }
+            st.v_hi[insn.rd.to_u64()] = 0u64
+            st.pc = next_pc
+            return true
+        }
+        .FmovFpToGp => {
+            let v = st.v_lo[insn.rn.to_u64()]
+            st.set_x(insn.rd, if insn.is_64 { v } else { v & 0xffffffffu64 })
+            st.pc = next_pc
+            return true
+        }
+        .Scvtf => {
+            let n: i64 = if insn.shift != 0u8 {
+                st.get_x(insn.rn).to_i64()
+            } else {
+                st.get_w(insn.rn).to_i32().to_i64()
+            }
+            if insn.is_64 {
+                st.v_lo[insn.rd.to_u64()] = std.f64.to_bits(n.to_f64())
+            } else {
+                st.v_lo[insn.rd.to_u64()] = std.f32.to_bits(n.to_f64().to_f32()).to_u64()
+            }
+            st.v_hi[insn.rd.to_u64()] = 0u64
+            st.pc = next_pc
+            return true
+        }
+        .Fcvtzs => {
+            let f = if insn.is_64 {
+                std.f64.from_bits(st.v_lo[insn.rn.to_u64()])
+            } else {
+                std.f32.from_bits((st.v_lo[insn.rn.to_u64()] & 0xffffffffu64).to_u32()).to_f64()
+            }
+            if insn.shift != 0u8 {
+                st.set_x(insn.rd, f.to_i64().to_u64())
+            } else {
+                st.set_w(insn.rd, f.to_i32().to_u32())
+            }
+            st.pc = next_pc
+            return true
+        }
+        .Unknown => {
+            st.exit_reason = EXIT_UNIMPL
+            st.exit_imm = insn.raw.to_u64()
+            return false
+        }
+    }
+}
+
+// Interprets exactly one basic block (up to max_insns) starting at st.pc.
+// Zero allocations — used for Tier-0 cold paths before promoting hot blocks to x86-64 JIT.
+@overflow(wrap)
+pub fn interp_block(mut st: GuestState, mut mem: [u8], max_insns: u64) -> u64 {
+    let executed: u64 = 0u64
+    while executed < max_insns {
+        let .Some(raw) = mem_read_u32(mem, st.pc) else {
+            st.exit_reason = EXIT_FAULT
+            st.exit_imm = st.pc
+            return executed
+        }
+        let insn = decode(raw)
+        let cont = step_insn(mut st, mut mem, insn)
+        executed = executed + 1u64
+        if !cont || insn.is_terminator() {
+            return executed
+        }
+    }
+    executed
+}
+
+// Runs Tier-0 interpreter continuously until halt/svc/brk/fault or step_limit.
+@overflow(wrap)
+pub fn interp_run(mut st: GuestState, mut mem: [u8], step_limit: u64) -> u64 {
+    st.exit_reason = EXIT_NONE
+    let steps: u64 = 0u64
+    while steps < step_limit {
+        let .Some(raw) = mem_read_u32(mem, st.pc) else {
+            st.exit_reason = EXIT_FAULT
+            st.exit_imm = st.pc
+            return steps
+        }
+        let insn = decode(raw)
+        let cont = step_insn(mut st, mut mem, insn)
+        steps = steps + 1u64
+        if !cont {
+            return steps
+        }
+    }
+    st.exit_reason = EXIT_STEP_LIMIT
+    steps
+}

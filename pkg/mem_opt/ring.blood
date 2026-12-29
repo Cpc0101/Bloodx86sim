@@ -1,0 +1,100 @@
+namespace mem_opt
+
+// Zero-Copy Triple-Buffered BGRA Frame Ring & Sparse 8x8 Motion Detector.
+//
+// Matching upstream x86sim's sparse sampling technique (STEP = 8, DIFF = 32):
+//   - Avoids full-frame copies or re-encoding when an idle simulator screen hasn't changed.
+//   - Samples 1 in 64 pixels directly from BGRA memory with zero intermediate RGB buffer!
+
+pub const SAMPLE_STEP: u64 = 8u64
+pub const CHANNEL_DIFF_THRESH: u8 = 32u8
+pub const MOTION_PERMILLE_THRESH: u64 = 5u64 // 0.5% of sampled pixels changed -> screen moved
+
+@derive(Copy, Eq, Show)
+pub struct RingHeader {
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+    pub active_slot: u32
+    pub seq: u64
+}
+
+pub struct FrameRing {
+    pub header: RingHeader
+    pub slot_bytes: u64
+    // 3 slots packed contiguously in a single pre-allocated buffer (zero per-frame allocs!)
+    pub data: std.bytes.Bytes
+}
+
+pub fn FrameRing.new(width: u32, height: u32) -> FrameRing {
+    let stride = width * 4u32
+    let slot_bytes = stride.to_u64() * height.to_u64()
+    FrameRing {
+        header: RingHeader {
+            width
+            height
+            stride
+            active_slot: 0u32
+            seq: 0u64
+        }
+        slot_bytes
+        data: std.bytes.Bytes.zeroed(slot_bytes * 3u64)
+    }
+}
+
+pub fn FrameRing.slot_offset(r: FrameRing, slot: u32) -> u64 {
+    (slot % 3u32).to_u64() * r.slot_bytes
+}
+
+// Publishes a new frame into the next inactive slot and advances the monotonic sequence number.
+pub fn FrameRing.publish_bgra(mut r: FrameRing, bgra: [u8]) -> u64 {
+    let next_slot = (r.header.active_slot + 1u32) % 3u32
+    let dst_off = r.slot_offset(next_slot)
+    let copy_len = if bgra.len < r.slot_bytes { bgra.len } else { r.slot_bytes }
+    r.data.copy_from_slice(dst_off, bgra, 0u64, copy_len)
+    r.header.active_slot = next_slot
+    r.header.seq = r.header.seq + 1u64
+    r.header.seq
+}
+
+pub fn FrameRing.active_frame(r: FrameRing) -> [u8] {
+    let off = r.slot_offset(r.header.active_slot)
+    r.data.view_range(off, off + r.slot_bytes)
+}
+
+@inline(always)
+fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+// Compares two BGRA frames in-place using 8x8 sparse striding (0 heap allocations!).
+// Returns the permille (0..1000) of sampled pixels whose B/G/R delta exceeded CHANNEL_DIFF_THRESH.
+pub fn sparse_motion_permille(prev_bgra: [u8], cur_bgra: [u8], width: u32, height: u32) -> u64 {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = w * 4u64
+    let need = stride * h
+    if prev_bgra.len < need || cur_bgra.len < need || w == 0u64 || h == 0u64 {
+        return 0u64
+    }
+    let sampled: u64 = 0u64
+    let changed: u64 = 0u64
+    let y: u64 = 0u64
+    while y < h {
+        let row_off = y * stride
+        let x: u64 = 0u64
+        while x < w {
+            let o = row_off + (x * 4u64)
+            let db = abs_diff_u8(prev_bgra[o], cur_bgra[o])
+            let dg = abs_diff_u8(prev_bgra[o + 1u64], cur_bgra[o + 1u64])
+            let dr = abs_diff_u8(prev_bgra[o + 2u64], cur_bgra[o + 2u64])
+            if db > CHANNEL_DIFF_THRESH || dg > CHANNEL_DIFF_THRESH || dr > CHANNEL_DIFF_THRESH {
+                changed = changed + 1u64
+            }
+            sampled = sampled + 1u64
+            x = x + SAMPLE_STEP
+        }
+        y = y + SAMPLE_STEP
+    }
+    if sampled == 0u64 { 0u64 } else { (changed * 1000u64) / sampled }
+}

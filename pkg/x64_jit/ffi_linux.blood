@@ -1,0 +1,84 @@
+namespace x64_jit
+
+// Linux x86-64 virtual memory & indirect native code execution FFI.
+
+pub const PROT_NONE: i32 = 0i32
+pub const PROT_READ: i32 = 1i32
+pub const PROT_WRITE: i32 = 2i32
+pub const PROT_EXEC: i32 = 4i32
+
+pub const MAP_SHARED: i32 = 0x01i32
+pub const MAP_PRIVATE: i32 = 0x02i32
+pub const MAP_ANONYMOUS: i32 = 0x20i32
+pub const MAP_NORESERVE: i32 = 0x4000i32
+
+pub const MADV_NORMAL: i32 = 0i32
+pub const MADV_SEQUENTIAL: i32 = 2i32
+pub const MADV_WILLNEED: i32 = 3i32
+pub const MADV_DONTNEED: i32 = 4i32
+pub const MADV_FREE: i32 = 8i32
+pub const MADV_MERGEABLE: i32 = 12i32
+pub const MADV_HUGEPAGE: i32 = 14i32
+pub const MADV_NOHUGEPAGE: i32 = 15i32
+
+pub const PR_SET_VMA: i32 = 0x53564d41i32
+pub const PR_SET_VMA_ANON_NAME: u64 = 0u64
+
+pub const MAP_FAILED: u64 = 0xffffffffffffffffu64
+
+pub const O_RDONLY: i32 = 0i32
+pub const SEEK_END: i32 = 2i32
+
+pub extern service LinuxVm {
+    fn mmap(
+        addr: u64
+        len: std.ffi.CSize
+        prot: i32
+        flags: i32
+        fd: i32
+        offset: std.ffi.COff
+    ) -> u64 = "mmap"
+
+    fn munmap(addr: u64, len: std.ffi.CSize) -> i32 = "munmap"
+
+    fn mprotect(addr: u64, len: std.ffi.CSize, prot: i32) -> i32 = "mprotect"
+
+    fn madvise(addr: u64, len: std.ffi.CSize, advice: i32) -> i32 = "madvise"
+
+    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 = "prctl"
+
+    fn sysconf(name: i32) -> std.ffi.CLong = "sysconf"
+
+    fn getpid() -> i32 = "getpid"
+
+    fn open_ro(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+
+    fn close(fd: i32) -> i32 = "close"
+
+    fn lseek(fd: i32, offset: std.ffi.COff, whence: i32) -> std.ffi.COff = "lseek"
+}
+
+// Indirect call into JIT/AOT-emitted x86-64 machine code.
+// System V AMD64 ABI: RDI = &mut GuestState, returns RAX = next guest PC.
+pub extern service JitExec {
+    @indirect
+    fn enter(fp: u64, mut st: a64_core.GuestState) -> u64
+}
+
+pub fn page_size() -> u64 needs { LinuxVm } {
+    // _SC_PAGESIZE = 30 on Linux x86-64
+    let sz = LinuxVm.sysconf(30i32).to_i64()
+    if sz <= 0i64 { 4096u64 } else { sz.to_u64() }
+}
+
+pub fn align_up(n: u64, align: u64) -> u64 {
+    if align <= 1u64 {
+        return n
+    }
+    ((n + align - 1u64) / align) * align
+}
+
+// Names an anonymous VMA on Linux 5.17+ (e.g. "bloodx86:slab") for fast PROCMAP_QUERY / RSS tracking.
+pub fn name_anon_vma(addr: u64, len: u64, name: std.ffi.CStr) needs { LinuxVm } {
+    let _ = LinuxVm.prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, addr, len, name.as_ptr())
+}

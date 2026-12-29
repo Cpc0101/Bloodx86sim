@@ -1,0 +1,16 @@
+Package {
+    name: "bloodx86sim"
+    version: "0.1.0"
+    entry: "bloodx86sim.main"
+    deps: [
+        Dep { name: "a64_core", source: .Path { path: "../../pkg/a64_core" }, caps: [] }
+        Dep { name: "x64_jit", source: .Path { path: "../../pkg/x64_jit" }, allow_ffi: true }
+        Dep { name: "mem_opt", source: .Path { path: "../../pkg/mem_opt" }, allow_ffi: true }
+        Dep { name: "sim_ctl", source: .Path { path: "../../pkg/sim_ctl" }, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "@indirect"
+        ]
+    }
+}

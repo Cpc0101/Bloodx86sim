@@ -1,0 +1,144 @@
+namespace sim_ctl
+
+// x86sim Configuration & Fixed-Address Mach-O Placement Table Loader.
+//
+// Compatible with upstream x86sim's `x86sim.env`, per-device `translator.conf`,
+// and `placement-<build>.txt` so existing Darling & metal2vulkan installations plug right in.
+
+@derive(Eq, Show)
+pub struct SimConfig {
+    pub scratch_dir: str
+    pub darling_prefix_root: str
+    pub mtlvk_bin: str
+    pub jit_threshold: u32          // X86SIM_A64_INTERP (default 2)
+    pub code_slab_mb: u64           // Per-process JIT slab cap (default 64 MB, MAP_NORESERVE)
+    pub dispatch_bits: u32          // 2^14 = 16384 slots = 256 KB
+    pub aot_enabled: bool           // X86SIM_A64_AOT=1
+    pub file_trim_enabled: bool     // X86SIM_A64_FILETRIM=1
+    pub ksm_enabled: bool           // MADV_MERGEABLE across devices
+    pub per_device_budget_mb: u64   // Target private RSS budget per iPhone (default 600 MB)
+}
+
+pub fn SimConfig.default() -> SimConfig {
+    SimConfig {
+        scratch_dir: "/tmp/bloodx86sim"
+        darling_prefix_root: "/var/lib/bloodx86sim/prefixes"
+        mtlvk_bin: "/usr/local/bin/mtlvk"
+        jit_threshold: 2u32
+        code_slab_mb: 64u64
+        dispatch_bits: 14u32
+        aot_enabled: true
+        file_trim_enabled: true
+        ksm_enabled: true
+        per_device_budget_mb: 600u64
+    }
+}
+
+@derive(Eq, Show)
+pub struct PlacementEntry {
+    pub path: str
+    pub fixed_addr: u64
+}
+
+@derive(Eq, Show)
+pub struct PlacementTable {
+    pub entries: Vec<PlacementEntry>
+    pub hash: u64
+}
+
+@overflow(wrap)
+fn fnv1a_str(seed: u64, s: str) -> u64 {
+    let h = seed
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        h = (h ^ bs[i].to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+fn parse_hex_u64(s: str) -> Option<u64> {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    if bs.len >= 2u64 && bs[0u64] == 48u8 && (bs[1u64] == 120u8 || bs[1u64] == 88u8) {
+        start = 2u64
+    }
+    if start >= bs.len {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in start..bs.len {
+        let c = bs[i]
+        let digit: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | digit
+    }
+    .Some(acc)
+}
+
+// Parses KEY=VALUE lines (like x86sim.env / translator.conf) into SimConfig.
+pub fn parse_env_config(text: str, mut cfg: SimConfig) {
+    let lines = std.text.split_views(text, "\n")
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.len() == 0u64 || line.starts_with("#") {
+            continue
+        }
+        let parts = std.text.split_views(line, "=")
+        if parts.len() < 2u64 {
+            continue
+        }
+        let k = parts[0u64].trim()
+        let v = parts[1u64].trim()
+        if k == "X86SIM_SCRATCH" {
+            cfg.scratch_dir = v.clone()
+        } else if k == "X86SIM_DARLING_PREFIX" {
+            cfg.darling_prefix_root = v.clone()
+        } else if k == "X86SIM_MTLVK_BIN" {
+            cfg.mtlvk_bin = v.clone()
+        } else if k == "X86SIM_A64_INTERP" {
+            let n = std.num.parse_u64(v) ?? 2u64
+            cfg.jit_threshold = n.to_u32()
+        } else if k == "X86SIM_A64_SLAB_MB" {
+            cfg.code_slab_mb = std.num.parse_u64(v) ?? cfg.code_slab_mb
+        } else if k == "X86SIM_A64_AOT" {
+            cfg.aot_enabled = v != "0"
+        } else if k == "X86SIM_A64_FILETRIM" {
+            cfg.file_trim_enabled = v != "0"
+        } else if k == "X86SIM_KSM" {
+            cfg.ksm_enabled = v != "0"
+        } else if k == "X86SIM_DEVICE_BUDGET_MB" {
+            cfg.per_device_budget_mb = std.num.parse_u64(v) ?? cfg.per_device_budget_mb
+        }
+    }
+}
+
+// Parses a placement table ("<hex_addr> <macho_path>" per line) and computes its deterministic FNV-1a hash.
+@overflow(wrap)
+pub fn parse_placement_table(text: str) -> PlacementTable {
+    let entries = Vec.with_capacity<PlacementEntry>(32u64)
+    let hash: u64 = 0xcbf29ce484222325u64
+    let lines = std.text.split_views(text, "\n")
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.len() == 0u64 || line.starts_with("#") {
+            continue
+        }
+        let parts = std.text.split_views(line, " ")
+        if parts.len() < 2u64 {
+            continue
+        }
+        let .Some(addr) = parse_hex_u64(parts[0u64].trim()) else { continue }
+        let path = parts[1u64].trim().clone()
+        hash = (hash ^ addr) * 0x100000001b3u64
+        hash = fnv1a_str(hash, path)
+        entries.push(PlacementEntry { path, fixed_addr: addr })
+    }
+    PlacementTable { entries, hash }
+}

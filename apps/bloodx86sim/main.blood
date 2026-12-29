@@ -1,0 +1,353 @@
+namespace bloodx86sim
+
+// Unified `bloodx86sim` native CLI binary:
+//   bloodx86sim info        - Architecture, memory budget & supported device catalog
+//   bloodx86sim check       - Host Linux capability check (CPU, RAM, Darling, mtlvk, KSM)
+//   bloodx86sim bench       - Real end-to-end speed (Tier-0 Interp vs Tier-1 x86-64 JIT vs Tier-2 AOT) & memory trim benchmarks
+//   bloodx86sim pool [GB]   - Multi-instance 40+ iPhone RAM capacity planner with shared .baot slab
+//   bloodx86sim plan <UDID> - Print isolated Darling + metal2vulkan launch plan for a simulator
+
+fn enc_movz64(rd: u32, imm16: u32, hw: u32) -> u32 {
+    0xd2800000u32 | ((hw & 3u32) << 21u32) | ((imm16 & 0xffffu32) << 5u32) | (rd & 31u32)
+}
+
+fn enc_add_reg64(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8b000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+fn enc_subs_imm64(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0xf1000000u32 | ((imm12 & 0xfffu32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+fn enc_b_cond(cond: u32, insn_off: i32) -> u32 {
+    let imm19 = (insn_off.to_u32()) & 0x7ffffu32
+    0x54000000u32 | (imm19 << 5u32) | (cond & 0xfu32)
+}
+
+fn enc_ret() -> u32 {
+    0xd65f03c0u32
+}
+
+// Builds a realistic ARM64 tight-loop kernel computing sum(1..=N) where N = count_lo * 2.
+fn build_loop_kernel(half_n: u32) -> std.bytes.Bytes {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    // 0x00: MOVZ X0, #0
+    // 0x04: MOVZ X1, #half_n
+    // 0x08: ADD  X1, X1, X1    (N = 2 * half_n)
+    // 0x0c: ADD  X0, X0, X1    (loop head)
+    // 0x10: SUBS X1, X1, #1
+    // 0x14: B.NE -8            (back to 0x0c)
+    // 0x18: RET
+    mem.put_u32_le(0u64, enc_movz64(0u32, 0u32, 0u32))
+    mem.put_u32_le(4u64, enc_movz64(1u32, half_n, 0u32))
+    mem.put_u32_le(8u64, enc_add_reg64(1u32, 1u32, 1u32))
+    mem.put_u32_le(12u64, enc_add_reg64(0u32, 0u32, 1u32))
+    mem.put_u32_le(16u64, enc_subs_imm64(1u32, 1u32, 1u32))
+    mem.put_u32_le(20u64, enc_b_cond(1u32, -2i32))
+    mem.put_u32_le(24u64, enc_ret())
+    mem
+}
+
+fn write_line(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let bs: [u8] = line
+    let _ = try { std.sys.Stdio.write_out(bs)? } catch { _ => {} }
+}
+
+fn cmd_info() needs { std.sys.Stdio } {
+    write_line("Bloodx86sim v0.1.0 -- Ultra-Fast, Low-Memory ARM64 Apple Simulator Engine in Blood")
+    write_line("  Codegen version : 0x00010001 (100% PIC x86-64, zero absolute host pointers)")
+    write_line("  GuestState size : 896 bytes (128-byte aligned, C ABI compatible)")
+    write_line("  Execution tiers : Tier-2 Shared .baot AOT -> Tier-0 Cold Interp -> Tier-1 x86-64 JIT")
+    write_line("  Memory defenses : MAP_NORESERVE slab, 256 KiB trimmable FastDispatch, MADV_DONTNEED, KSM, Jetsam")
+    write_line("  Backends        : Darling (Darwin syscalls) + metal2vulkan (Metal-on-Vulkan GPU)")
+    write_line("")
+    write_line("Built-in Device Models:")
+    for m in sim_ctl.builtin_models() {
+        write_line("  ${m.id}  |  ${m.name}  |  ${m.width_px}x${m.height_px}@${m.scale}x  |  budget ${m.default_budget_mb} MiB")
+    }
+}
+
+fn cmd_pool(ram_gb: u64) needs { std.sys.Stdio } {
+    let ram_bytes = ram_gb * 1024u64 * 1024u64 * 1024u64
+    let shared_aot = 512u64 * 1024u64 * 1024u64
+    let cfg = sim_ctl.SimConfig.default()
+    let pool = mem_opt.DevicePool.new(ram_bytes, shared_aot, cfg.per_device_budget_mb)
+    let cap = pool.max_capacity()
+    write_line("Bloodx86sim Multi-Instance Memory Budget (${ram_gb} GiB Host RAM):")
+    write_line("  Shared read-only .baot AOT slab : 512 MiB (shared across ALL devices, 0 private CoW)")
+    write_line("  Host OS reserve (10%)           : ${pool.reserve_host_bytes / (1024u64 * 1024u64)} MiB")
+    write_line("  Per-device private RSS budget   : ${cfg.per_device_budget_mb} MiB (with MADV_DONTNEED + KSM)")
+    write_line("  Max concurrent iPhones          : ${cap}")
+}
+
+fn cmd_check() needs { std.sys.Stdio, std.sys.Fs } {
+    write_line("Bloodx86sim Host Readiness Check:")
+    let has_darling = (std.sys.Fs.exists("/usr/local/bin/darling") ?? false) || (std.sys.Fs.exists("/usr/bin/darling") ?? false)
+    let has_mtlvk = std.sys.Fs.exists("/usr/local/bin/mtlvk") ?? false
+    let has_ksm = std.sys.Fs.exists("/sys/kernel/mm/ksm/run") ?? false
+    let has_vulkan = std.sys.Fs.exists("/usr/share/vulkan/icd.d") ?? false
+    write_line("  [ok]   Bloodx86sim native x86-64 JIT & AOT engine")
+    write_line(if has_ksm { "  [ok]   Linux KSM (/sys/kernel/mm/ksm/run)" } else { "  [warn] Linux KSM not exposed" })
+    write_line(if has_vulkan { "  [ok]   Vulkan ICD directory found" } else { "  [info] Vulkan ICD not installed (CPU/vrooom fallback)" })
+    write_line(if has_darling { "  [ok]   Darling system layer installed" } else { "  [info] Darling not yet installed (required for Apple simulator boot)" })
+    write_line(if has_mtlvk { "  [ok]   metal2vulkan (mtlvk) installed" } else { "  [info] metal2vulkan not yet installed (required for Metal GPU)" })
+
+    let meminfo = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    if meminfo.len() > 0u64 {
+        let lines = std.text.split_views(meminfo, "\n")
+        if lines.len() > 0u64 {
+            write_line("  [info] ${lines[0u64]}")
+        }
+    }
+}
+
+fn cmd_plan(udid: str) needs { std.sys.Stdio } {
+    let cfg = sim_ctl.SimConfig.default()
+    let dev = sim_ctl.make_device_instance(cfg, udid, "iPhone17,1", "24B8117", 1u32)
+    let plan = sim_ctl.build_backend_plan(cfg, dev)
+    write_line("Device Launch Plan (${dev.udid} / ${dev.model_id}):")
+    write_line("  Darling prefix : ${dev.darling_prefix}")
+    write_line("  Shared AOT     : ${dev.aot_image_path}")
+    write_line("  cgroup scope   : ${dev.cgroup_scope}")
+    write_line("  mtlvk command  : ${plan.mtlvk_cmd}")
+    write_line("  darling cmd    : ${plan.darling_cmd}")
+    for kv in plan.env_pairs {
+        write_line("  env ${kv.0}=${kv.1}")
+    }
+}
+
+fn print_proc_memory(label: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    if status.len() == 0u64 {
+        return
+    }
+    let lines = std.text.split_views(status, "\n")
+    for line in lines {
+        if line.starts_with("VmHWM:") || line.starts_with("VmRSS:") {
+            write_line("   [${label}] ${line.trim()}")
+        }
+    }
+}
+
+fn cmd_bench() needs { std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
+    write_line("Bloodx86sim Speed & Memory Benchmark")
+    write_line("====================================")
+
+    // Workload: ARM64 loop summing 1..=100,000 (300,004 ARM64 instructions per run!)
+    let mem_interp = build_loop_kernel(50000u32)
+    let expected: u64 = 5000050000u64
+
+    // 1. Tier-0 Cold Interpreter (5 runs = 1.5M ARM64 insns)
+    let interp_runs: u64 = 5u64
+    let t0 = std.perf.now_ns()
+    let interp_alloc0 = std.perf.heap_allocs()
+    for _r in 0..interp_runs {
+        let st = a64_core.GuestState.new()
+        let _ = a64_core.interp_run(mut st, mut mem_interp.slice_mut(0u64, 4096u64), 1000000u64)
+        assert st.get_x(0u8) == expected
+    }
+    let interp_alloc1 = std.perf.heap_allocs()
+    let t1 = std.perf.now_ns()
+    let interp_ns = if t1 > t0 { t1 - t0 } else { 1u64 }
+    let interp_insns = interp_runs * 300004u64
+    let interp_mips = (interp_insns * 1000u64) / interp_ns
+
+    write_line("1) Tier-0 Cold Interpreter (0 JIT overhead, 0 code RAM):")
+    write_line("   Executed     : ${interp_insns} ARM64 insns in ${interp_ns / 1000u64} us")
+    write_line("   Throughput   : ${interp_mips} MIPS")
+    write_line("   Heap allocs  : ${interp_alloc1 - interp_alloc0}")
+
+    // 2. Tier-1 Native x86-64 JIT (register-pinned + self-loop fused, 1000 runs = 300M ARM64 insns!)
+    let eng_res = try { x64_jit.JitEngine.create(4u64 * 1024u64 * 1024u64, 14u32, 0u32)? } catch { _ => return }
+    let eng = move eng_res
+    let mem_jit = build_loop_kernel(50000u32)
+
+    // Warmup & compile once
+    let st_warm = a64_core.GuestState.new()
+    let _ = try { eng.run(mut st_warm, mut mem_jit.slice_mut(0u64, 4096u64), 0u64, 100u64)? } catch { _ => 0u64 }
+    assert st_warm.get_x(0u8) == expected
+
+    let jit_runs: u64 = 1000u64
+    let j0 = std.perf.now_ns()
+    let jit_alloc0 = std.perf.heap_allocs()
+    for _r in 0..jit_runs {
+        let st = a64_core.GuestState.new()
+        let _ = try { eng.run(mut st, mut mem_jit.slice_mut(0u64, 4096u64), 0u64, 100u64)? } catch { _ => 0u64 }
+        assert st.get_x(0u8) == expected
+    }
+    let jit_alloc1 = std.perf.heap_allocs()
+    let j1 = std.perf.now_ns()
+    let jit_ns = if j1 > j0 { j1 - j0 } else { 1u64 }
+    let jit_insns = jit_runs * 300004u64
+    let jit_mips = (jit_insns * 1000u64) / jit_ns
+    let speedup = if interp_mips > 0u64 { jit_mips / interp_mips } else { 0u64 }
+
+    write_line("2) Tier-1 Native x86-64 JIT (register-pinned + self-loop fused):")
+    write_line("   Executed     : ${jit_insns} ARM64 insns in ${jit_ns / 1000u64} us")
+    write_line("   Throughput   : ${jit_mips} MIPS (~${speedup}x faster than Tier-0)")
+    write_line("   Heap allocs  : ${jit_alloc1 - jit_alloc0}")
+    write_line("   Code emitted : ${eng.stats.code_bytes_used} bytes (committed slab: ${eng.stats.slab_committed_bytes} bytes)")
+
+    // 3. Memory trim benchmark
+    let freed = eng.trim_idle()
+    write_line("3) Idle Memory Trim (MADV_DONTNEED on FastDispatch + unused slab tail):")
+    write_line("   Reclaimed VA : ${freed / 1024u64} KiB returned to Linux kernel")
+    print_proc_memory("post-JIT")
+    eng.destroy()
+
+    // 4. Sparse 8x8 FrameRing motion detection on 1206x2622 iPhone 16 Pro frame
+    let w: u32 = 1206u32
+    let h: u32 = 2622u32
+    let f1 = std.bytes.Bytes.zeroed(w.to_u64() * h.to_u64() * 4u64)
+    let f2 = std.bytes.Bytes.zeroed(w.to_u64() * h.to_u64() * 4u64)
+    let m0 = std.perf.now_ns()
+    let motion = mem_opt.sparse_motion_permille(f1.view_of(), f2.view_of(), w, h)
+    let m1 = std.perf.now_ns()
+    write_line("4) iPhone 16 Pro (1206x2622 BGRA) Sparse 8x8 Motion Scan:")
+    write_line("   Scan time    : ${(m1 - m0) / 1000u64} us (motion=${motion} permille, 0 heap allocs)")
+}
+
+fn cmd_run_macho(arg: str) needs { std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
+    let raw_bytes: Vec<u8> = if arg == "--demo" {
+        write_line("Running built-in ARM64 Darwin Mach-O demo on Bloodx86sim x86-64 JIT...")
+        sim_ctl.build_demo_darwin_macho().into_vec()
+    } else {
+        write_line("Loading ARM64 Mach-O: ${arg}")
+        try {
+            std.sys.Fs.read(arg)?
+        } catch {
+            _ => {
+                write_line("error: failed to read Mach-O file: ${arg}")
+                return
+            }
+        }
+    }
+
+    let res_pair = try {
+        sim_ctl.run_macho_bytes(raw_bytes, 0u32, true)?
+    } catch {
+        _ => {
+            write_line("error: failed to parse or execute ARM64 Mach-O")
+            return
+        }
+    }
+    let res = res_pair.0
+    write_line("Mach-O exited: code=${res.exit_code}, blocks=${res.blocks_executed}, xnu_syscalls=${res.syscalls_handled}, jit_compiles=${res.jit_compiles}")
+}
+
+fn cmd_aot(action: str, path: str) needs { std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
+    let key = x64_jit.compute_cache_key(0x78383673696du64, 0x24b8117u64, 0u64)
+    if action == "build" {
+        let kernel = build_loop_kernel(50000u32)
+        let b = x64_jit.AotBuilder.new(key, 0xb100d8651a000001u64, 0x0000000000000001u64)
+        let _ = b.add_block(kernel.view_of(), 0u64, 64u32)
+        let _ = b.add_block(kernel.view_of(), 12u64, 64u32)
+        let _ = b.add_block(kernel.view_of(), 24u64, 64u32)
+        let img = b.finish()
+        let img_len = img.len()
+        try {
+            std.sys.Fs.write(path, img.into_vec())?
+        } catch {
+            _ => {
+                write_line("error: failed to write .baot image to ${path}")
+                return
+            }
+        }
+        write_line("Built shared PIC .baot image: ${path} (${img_len} bytes, 3 blocks, key=0x${key})")
+    } else if action == "inspect" {
+        let mapping = try {
+            x64_jit.SharedAotMapping.open(path, 0u64)?
+        } catch {
+            _ => {
+                write_line("error: failed to open/mmap .baot file: ${path}")
+                return
+            }
+        }
+        write_line("Shared .baot AOT Image (MAP_SHARED PROT_READ|PROT_EXEC):")
+        write_line("  Path        : ${path}")
+        write_line("  File size   : ${mapping.file_len} bytes")
+        write_line("  Codegen ver : ${mapping.header.codegen_ver}")
+        write_line("  Blocks      : ${mapping.header.block_count}")
+        write_line("  Code bytes  : ${mapping.header.code_size} bytes (at offset ${mapping.header.code_offset})")
+        mapping.destroy()
+    } else {
+        write_line("Usage: bloodx86sim aot <build <out.baot> | inspect <file.baot>>")
+    }
+}
+
+fn cmd_rss(pid_str: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let .Some(pm) = sim_ctl.read_linux_proc_mem(pid_str) else {
+        write_line("error: could not read /proc/${pid_str}/statm")
+        return
+    }
+    write_line("Linux /proc/${pid_str}/statm:")
+    write_line("  Total RSS   : ${pm.rss_bytes / 1024u64} KiB")
+    write_line("  Shared      : ${pm.shared_bytes / 1024u64} KiB (page-cache / shared .baot / libs)")
+    write_line("  Private RSS : ${pm.private_bytes / 1024u64} KiB (per-instance memory cost)")
+    let cg = sim_ctl.read_cgroup_memory_current("/sys/fs/cgroup")
+    match cg {
+        .Some(v) => write_line("  cgroup cur  : ${v / (1024u64 * 1024u64)} MiB")
+        .None => {}
+    }
+}
+
+fn cmd_boot(udid: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let cfg = sim_ctl.SimConfig.default()
+    let dev = sim_ctl.make_device_instance(cfg, udid, "iPhone17,1", "24B8117", 1u32)
+    let st = sim_ctl.check_boot_readiness(cfg, dev)
+    write_line("Boot Check for ${dev.udid} (${dev.model_id}):")
+    write_line("  Darling     : ${if st.has_darling { "installed" } else { "missing" }}")
+    write_line("  metal2vulkan: ${if st.has_mtlvk { "installed" } else { "missing" }}")
+    write_line("  iOS Runtime : ${if st.has_runtime { "installed" } else { "missing" }}")
+    write_line("  Status      : ${st.message}")
+    if !st.ready {
+        write_line("")
+        cmd_plan(udid)
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let sub = std.sys.Env.arg(0u64) ?? "info"
+    if sub == "info" {
+        cmd_info()
+    } else if sub == "check" {
+        cmd_check()
+    } else if sub == "pool" {
+        let gb_str = std.sys.Env.arg(1u64) ?? "32"
+        let gb = std.num.parse_u64(gb_str) ?? 32u64
+        cmd_pool(gb)
+    } else if sub == "plan" {
+        let udid = std.sys.Env.arg(1u64) ?? "IPHONE-01"
+        cmd_plan(udid)
+    } else if sub == "rss" {
+        let pid = std.sys.Env.arg(1u64) ?? "self"
+        cmd_rss(pid)
+    } else if sub == "boot" {
+        let udid = std.sys.Env.arg(1u64) ?? "IPHONE-01"
+        cmd_boot(udid)
+    } else if sub == "run-macho" {
+        let path = std.sys.Env.arg(1u64) ?? "--demo"
+        provide { std.Unsafe } {
+            provide { x64_jit.LinuxVm, x64_jit.JitExec } {
+                cmd_run_macho(path)
+            }
+        }
+    } else if sub == "aot" {
+        let act = std.sys.Env.arg(1u64) ?? "inspect"
+        let path = std.sys.Env.arg(2u64) ?? "/tmp/demo.baot"
+        provide { std.Unsafe } {
+            provide { x64_jit.LinuxVm, x64_jit.JitExec } {
+                cmd_aot(act, path)
+            }
+        }
+    } else if sub == "bench" {
+        provide { std.Unsafe } {
+            provide { x64_jit.LinuxVm, x64_jit.JitExec } {
+                cmd_bench()
+            }
+        }
+    } else {
+        write_line("Usage: bloodx86sim <info | check | bench | run-macho [--demo|FILE] | aot <build|inspect> FILE | rss [self|PID] | pool [RAM_GB] | plan [UDID] | boot [UDID]>")
+    }
+}

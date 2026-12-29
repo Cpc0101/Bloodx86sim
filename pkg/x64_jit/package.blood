@@ -1,0 +1,23 @@
+Package {
+    name: "x64_jit"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "a64_core", source: .Path { path: "../a64_core" }, caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "mmap"
+            "munmap"
+            "mprotect"
+            "madvise"
+            "prctl"
+            "sysconf"
+            "getpid"
+            "open"
+            "close"
+            "lseek"
+            "@indirect"
+            "bloodx86_*"
+        ]
+    }
+}

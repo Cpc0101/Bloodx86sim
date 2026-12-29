@@ -1,0 +1,85 @@
+namespace mem_opt
+
+test "AdaptiveTrimmer handles burst launch spike and exponential backoff" {
+    let pol = TrimPolicy.default()
+    let tr = AdaptiveTrimmer.new(pol)
+    tr.last_rss_bytes = 200u64 * 1024u64 * 1024u64
+
+    // Small bump before cooldown -> Skip
+    assert tr.evaluate(1000u64, 210u64 * 1024u64 * 1024u64, true) == .Skip
+
+    // Huge +80 MiB launch spike -> immediate BurstTrim
+    assert tr.evaluate(1500u64, 280u64 * 1024u64 * 1024u64, true) == .BurstTrim
+    tr.record_result(280u64 * 1024u64 * 1024u64, 220u64 * 1024u64 * 1024u64)
+    assert tr.total_reclaimed_bytes == 60u64 * 1024u64 * 1024u64
+
+    // Next quiet trim after base_interval (2000ms) -> IdleTrim and interval doubles to 4000ms
+    assert tr.evaluate(3600u64, 225u64 * 1024u64 * 1024u64, true) == .IdleTrim
+    assert tr.current_interval_ms == 4000u64
+    // 2500ms later is still inside 4000ms backoff -> Skip
+    assert tr.evaluate(6100u64, 225u64 * 1024u64 * 1024u64, true) == .Skip
+}
+
+test "Jetsam protects SpringBoard/SystemDaemons and reaps lowest priority first" {
+    let limits = JetsamLimits.for_budget_mb(600u64)
+    let procs = [
+        SimProc { pid: 10u32, band: .SystemDaemon, rss_bytes: 200u64 * 1024u64 * 1024u64, shared_bytes: 50u64, private_bytes: 150u64 * 1024u64 * 1024u64 }
+        SimProc { pid: 20u32, band: .SpringBoard, rss_bytes: 180u64 * 1024u64 * 1024u64, shared_bytes: 40u64, private_bytes: 140u64 * 1024u64 * 1024u64 }
+        SimProc { pid: 30u32, band: .SuspendedApp, rss_bytes: 90u64 * 1024u64 * 1024u64, shared_bytes: 10u64, private_bytes: 80u64 * 1024u64 * 1024u64 }
+        SimProc { pid: 40u32, band: .IdleExtension, rss_bytes: 40u64 * 1024u64 * 1024u64, shared_bytes: 5u64, private_bytes: 35u64 * 1024u64 * 1024u64 }
+    ]
+
+    // At 75% budget -> TrimAll
+    assert evaluate_jetsam(450u64 * 1024u64 * 1024u64, limits, procs) == .TrimAll
+    // At 90% budget -> kills IdleExtension (pid 40) before SuspendedApp (pid 30)
+    let dec = evaluate_jetsam(540u64 * 1024u64 * 1024u64, limits, procs)
+    assert dec == .KillPid { pid: 40u32, band: .IdleExtension, private_bytes: 35u64 * 1024u64 * 1024u64 }
+}
+
+test "parse_proc_statm computes exact private bytes with zero heap allocs" {
+    let alloc_before = std.perf.heap_allocs()
+    let parsed = parse_proc_statm("120000 50000 32000 100 0 18000 0", 4096u64)
+    let alloc_after = std.perf.heap_allocs()
+    assert alloc_after == alloc_before
+    let .Some((rss, sh, priv_b)) = parsed else { assert false; return }
+    assert rss == 50000u64 * 4096u64
+    assert sh == 32000u64 * 4096u64
+    assert priv_b == 18000u64 * 4096u64
+}
+
+test "DevicePool budgets 44+ simulators on 32 GiB RAM with shared AOT slab" {
+    let ram_32g = 32u64 * 1024u64 * 1024u64 * 1024u64
+    let shared_aot = 512u64 * 1024u64 * 1024u64 // 512 MiB shared once across all devices!
+    // 600 MiB private budget per phone -> (32G - 3.2G - 0.5G) / 600M = 48 phones!
+    let pool = DevicePool.new(ram_32g, shared_aot, 600u64)
+    assert pool.max_capacity() >= 44u64
+
+    for i in 0..44u64 {
+        let slot = pool.admit((i + 1u64).to_u32(), 1000u64)
+        assert slot.is_some()
+        let .Some(idx) = slot else { continue }
+        pool.update_rss(idx, 520u64 * 1024u64 * 1024u64, .Running, 1000u64)
+    }
+    let sum = pool.summary()
+    assert sum.active_devices == 44u64
+    assert sum.total_private_bytes == 44u64 * 520u64 * 1024u64 * 1024u64
+}
+
+test "FrameRing zero-alloc sparse motion detection" {
+    let ring = FrameRing.new(64u32, 64u32)
+    let f1 = std.bytes.Bytes.zeroed(64u64 * 64u64 * 4u64)
+    let f2 = std.bytes.Bytes.zeroed(64u64 * 64u64 * 4u64)
+    let _ = ring.publish_bgra(f1.view_of())
+    assert sparse_motion_permille(ring.active_frame(), f2.view_of(), 64u32, 64u32) == 0u64
+
+    // Change 8 pixels on sampled grid points (x=0,8,16,... y=0)
+    for k in 0..8u64 {
+        f2.set((k * 8u64) * 4u64, 255u8)
+    }
+    let alloc_before = std.perf.heap_allocs()
+    let motion = sparse_motion_permille(ring.active_frame(), f2.view_of(), 64u32, 64u32)
+    let alloc_after = std.perf.heap_allocs()
+    assert alloc_after == alloc_before
+    // 8 out of 64 sampled pixels = 125 permille
+    assert motion == 125u64
+}

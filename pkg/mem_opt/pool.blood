@@ -1,0 +1,150 @@
+namespace mem_opt
+
+// Struct-of-Arrays (SoA) Multi-Instance Device Pool & Memory Budget Planner.
+//
+// Uses Blood's native @derive(std.SoA) so hot scans over 64+ running iOS simulators stay
+// densely packed in L1 cache with zero pointer chasing and minimal RAM overhead.
+
+@derive(Copy, Eq, Show)
+pub enum SlotState {
+    Free
+    Booting
+    Running
+    Idle
+    Paused
+}
+
+@derive(Copy, Eq, Show, std.SoA)
+pub struct DeviceSlot {
+    pub id: u32
+    pub state: SlotState
+    pub private_rss_bytes: u64
+    pub budget_bytes: u64
+    pub last_active_ms: u64
+    pub trim_count: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolSummary {
+    pub total_slots: u64
+    pub active_devices: u64
+    pub idle_devices: u64
+    pub shared_aot_bytes: u64
+    pub total_private_bytes: u64
+    pub host_ram_bytes: u64
+    pub max_recommended_devices: u64
+}
+
+pub struct DevicePool {
+    pub host_ram_bytes: u64
+    pub shared_aot_bytes: u64
+    pub per_device_budget_bytes: u64
+    pub reserve_host_bytes: u64
+    pub slots: DeviceSlot.SoA
+}
+
+pub fn DevicePool.new(host_ram_bytes: u64, shared_aot_bytes: u64, per_device_budget_mb: u64) -> DevicePool {
+    let reserve = host_ram_bytes / 10u64 // keep 10% headroom for Linux kernel & host
+    let budget = per_device_budget_mb * 1024u64 * 1024u64
+    DevicePool {
+        host_ram_bytes
+        shared_aot_bytes
+        per_device_budget_bytes: budget
+        reserve_host_bytes: reserve
+        slots: DeviceSlot.SoA.new()
+    }
+}
+
+pub fn DevicePool.max_capacity(p: DevicePool) -> u64 {
+    let fixed = p.shared_aot_bytes + p.reserve_host_bytes
+    if p.host_ram_bytes <= fixed || p.per_device_budget_bytes == 0u64 {
+        return 0u64
+    }
+    (p.host_ram_bytes - fixed) / p.per_device_budget_bytes
+}
+
+// Admits a new simulator instance if host memory budget permits (accounting for shared AOT once!).
+pub fn DevicePool.admit(mut p: DevicePool, id: u32, now_ms: u64) -> Option<u64> {
+    let active: u64 = 0u64
+    let n = p.slots.len()
+    let free_idx: Option<u64> = .None
+    for i in 0..n {
+        if p.slots.state[i] == .Free {
+            if free_idx.is_none() {
+                free_idx = .Some(i)
+            }
+        } else {
+            active = active + 1u64
+        }
+    }
+    if active >= p.max_capacity() {
+        return .None
+    }
+    match free_idx {
+        .Some(idx) => {
+            p.slots.id[idx] = id
+            p.slots.state[idx] = .Booting
+            p.slots.private_rss_bytes[idx] = 0u64
+            p.slots.budget_bytes[idx] = p.per_device_budget_bytes
+            p.slots.last_active_ms[idx] = now_ms
+            p.slots.trim_count[idx] = 0u32
+            .Some(idx)
+        }
+        .None => {
+            let idx = p.slots.len()
+            p.slots.push(DeviceSlot {
+                id
+                state: .Booting
+                private_rss_bytes: 0u64
+                budget_bytes: p.per_device_budget_bytes
+                last_active_ms: now_ms
+                trim_count: 0u32
+            })
+            .Some(idx)
+        }
+    }
+}
+
+pub fn DevicePool.update_rss(mut p: DevicePool, slot_idx: u64, rss_bytes: u64, state: SlotState, now_ms: u64) {
+    if slot_idx < p.slots.len() {
+        p.slots.private_rss_bytes[slot_idx] = rss_bytes
+        p.slots.state[slot_idx] = state
+        if state == .Running {
+            p.slots.last_active_ms[slot_idx] = now_ms
+        }
+    }
+}
+
+pub fn DevicePool.release(mut p: DevicePool, slot_idx: u64) {
+    if slot_idx < p.slots.len() {
+        p.slots.state[slot_idx] = .Free
+        p.slots.private_rss_bytes[slot_idx] = 0u64
+    }
+}
+
+// Fast cache-friendly summary scan across the SoA columns.
+pub fn DevicePool.summary(p: DevicePool) -> PoolSummary {
+    let n = p.slots.len()
+    let active: u64 = 0u64
+    let idle: u64 = 0u64
+    let total_priv: u64 = 0u64
+    for i in 0..n {
+        let st = p.slots.state[i]
+        if st != .Free {
+            active = active + 1u64
+            total_priv = total_priv + p.slots.private_rss_bytes[i]
+            if st == .Idle || st == .Paused {
+                idle = idle + 1u64
+            }
+        }
+    }
+    PoolSummary {
+        total_slots: n
+        active_devices: active
+        idle_devices: idle
+        shared_aot_bytes: p.shared_aot_bytes
+        total_private_bytes: total_priv
+        host_ram_bytes: p.host_ram_bytes
+        max_recommended_devices: p.max_capacity()
+    }
+}

@@ -1,0 +1,738 @@
+namespace a64_core
+
+// Compact, zero-allocation decoded ARM64 instruction opcode.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Nop
+    AddImm
+    AddsImm
+    SubImm
+    SubsImm
+    AddReg
+    AddsReg
+    SubReg
+    SubsReg
+    AndReg
+    OrrReg
+    OrnReg
+    EorReg
+    AndsReg
+    AndImm
+    OrrImm
+    EorImm
+    AndsImm
+    Movz
+    Movn
+    Movk
+    Adr
+    Adrp
+    Lslv
+    Lsrv
+    Asrv
+    Rorv
+    Ubfm
+    Sbfm
+    Madd
+    Msub
+    Udiv
+    Sdiv
+    Csel
+    Csinc
+    Csinv
+    Csneg
+    LdrUoff
+    StrUoff
+    LdrSignedUoff
+    LdrLit
+    LdrPre
+    StrPre
+    LdrPost
+    StrPost
+    LdrReg
+    StrReg
+    Ldp
+    Stp
+    LdpPre
+    StpPre
+    LdpPost
+    StpPost
+    Ldadd
+    Swp
+    Cas
+    LdrFpUoff
+    StrFpUoff
+    Fadd
+    Fsub
+    Fmul
+    Fdiv
+    Fcmp
+    FmovReg
+    FmovGpToFp
+    FmovFpToGp
+    Scvtf
+    Fcvtzs
+    B
+    Bl
+    BCond
+    Cbz
+    Cbnz
+    Tbz
+    Tbnz
+    Br
+    Blr
+    Ret
+    Svc
+    Brk
+    MrsTpidr
+    MrsTpidrro
+    MrsCntvct
+    MsrTpidr
+    Dmb
+    Unknown
+}
+
+// Decoded ARM64 instruction in a compact 24-byte value struct (fits cleanly in registers, zero heap).
+@derive(Copy, Eq, Show)
+pub struct DecodedInsn {
+    pub op: Op
+    pub is_64: bool
+    pub rd: u8
+    pub rn: u8
+    pub rm: u8
+    pub ra: u8        // 4th register (MADD/MSUB Ra, LDP/STP Rt2) or condition code
+    pub shift: u8     // Shift type (0=LSL, 1=LSR, 2=ASR, 3=ROR) or memory width log2 (0=B, 1=H, 2=W, 3=X)
+    pub shift_amt: u8 // Shift amount (0..63) or bit index for TBZ/TBNZ
+    pub imm: i64      // Signed/unsigned immediate or PC-relative byte offset
+    pub raw: u32
+}
+
+@inline(always)
+fn blank_insn(raw: u32) -> DecodedInsn {
+    DecodedInsn {
+        op: .Unknown
+        is_64: true
+        rd: 0u8
+        rn: 0u8
+        rm: 0u8
+        ra: 0u8
+        shift: 0u8
+        shift_amt: 0u8
+        imm: 0i64
+        raw
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn sign_extend(val: u64, bits: u8) -> i64 {
+    let shift = (64u8 - bits).to_u64()
+    ((val << shift).to_i64()) >> shift.to_i64()
+}
+
+// Decodes ARM64 logical bitmask immediates (N:immr:imms) into a 64-bit mask.
+@inline(always)
+@overflow(wrap)
+pub fn decode_bitmask(n: u32, immr: u32, imms: u32, is_64: bool) -> Option<u64> {
+    let combined = (n << 6u32) | ((imms ^ 0x3fu32) & 0x3fu32)
+    // Find highest set bit (len in 1..=6)
+    let len: u32 = if (combined & 0x40u32) != 0u32 {
+        6u32
+    } else if (combined & 0x20u32) != 0u32 {
+        5u32
+    } else if (combined & 0x10u32) != 0u32 {
+        4u32
+    } else if (combined & 0x08u32) != 0u32 {
+        3u32
+    } else if (combined & 0x04u32) != 0u32 {
+        2u32
+    } else if (combined & 0x02u32) != 0u32 {
+        1u32
+    } else {
+        return .None
+    }
+    if !is_64 && len == 6u32 {
+        return .None
+    }
+    let esize: u64 = 1u64 << len.to_u64()
+    let levels: u32 = (esize - 1u64).to_u32()
+    let s: u32 = imms & levels
+    if s == levels {
+        return .None
+    }
+    let r: u64 = (immr & levels).to_u64()
+    let ones_count: u64 = (s + 1u32).to_u64()
+    let welem: u64 = if ones_count == 64u64 {
+        0xffffffffffffffffu64
+    } else {
+        (1u64 << ones_count) - 1u64
+    }
+    let elem_mask: u64 = if esize == 64u64 {
+        0xffffffffffffffffu64
+    } else {
+        (1u64 << esize) - 1u64
+    }
+    let rot = if r == 0u64 {
+        welem
+    } else {
+        ((welem >> r) | (welem << (esize - r))) & elem_mask
+    }
+    // Replicate element across 64 bits
+    let pattern: u64 = rot
+    let width: u64 = esize
+    while width < 64u64 {
+        pattern = pattern | (pattern << width)
+        width = width << 1u64
+    }
+    if is_64 {
+        .Some(pattern)
+    } else {
+        .Some(pattern & 0xffffffffu64)
+    }
+}
+
+// Fast, zero-allocation AArch64 instruction decoder.
+@inline
+@overflow(wrap)
+pub fn decode(raw: u32) -> DecodedInsn {
+    let insn = blank_insn(raw)
+    // Fast-path NOP (0xD503201F)
+    if raw == 0xd503201fu32 {
+        insn.op = .Nop
+        return insn
+    }
+
+    let op0 = (raw >> 25u32) & 0xfu32
+    let rd = (raw & 0x1fu32).to_u8()
+    let rn = ((raw >> 5u32) & 0x1fu32).to_u8()
+    let rm = ((raw >> 16u32) & 0x1fu32).to_u8()
+    let sf = (raw >> 31u32) != 0u32
+
+    // 1. Branches, Exception Generating and System instructions (op0 == 101x)
+    if (op0 & 0xeu32) == 0xau32 {
+        // Unconditional branch immediate: B / BL
+        if (raw & 0x7c000000u32) == 0x14000000u32 {
+            insn.op = if sf { .Bl } else { .B }
+            insn.imm = sign_extend((raw & 0x03ffffffu32).to_u64(), 26u8) << 2i64
+            return insn
+        }
+        // Conditional branch immediate: B.cond
+        if (raw & 0xff000010u32) == 0x54000000u32 {
+            insn.op = .BCond
+            insn.ra = (raw & 0xfu32).to_u8()
+            insn.imm = sign_extend(((raw >> 5u32) & 0x7ffffu32).to_u64(), 19u8) << 2i64
+            return insn
+        }
+        // Compare and branch: CBZ / CBNZ
+        if (raw & 0x7e000000u32) == 0x34000000u32 {
+            let is_nz = ((raw >> 24u32) & 1u32) != 0u32
+            insn.op = if is_nz { .Cbnz } else { .Cbz }
+            insn.is_64 = sf
+            insn.rd = rd
+            insn.imm = sign_extend(((raw >> 5u32) & 0x7ffffu32).to_u64(), 19u8) << 2i64
+            return insn
+        }
+        // Test and branch: TBZ / TBNZ
+        if (raw & 0x7e000000u32) == 0x36000000u32 {
+            let is_nz = ((raw >> 24u32) & 1u32) != 0u32
+            let b5 = ((raw >> 31u32) & 1u32) << 5u32
+            let b40 = (raw >> 19u32) & 0x1fu32
+            insn.op = if is_nz { .Tbnz } else { .Tbz }
+            insn.is_64 = true
+            insn.rd = rd
+            insn.shift_amt = (b5 | b40).to_u8()
+            insn.imm = sign_extend(((raw >> 5u32) & 0x3fffu32).to_u64(), 14u8) << 2i64
+            return insn
+        }
+        // Unconditional branch register: BR / BLR / RET / RETAA / RETAB
+        if (raw & 0xfe000000u32) == 0xd6000000u32 {
+            let opc = (raw >> 21u32) & 0xfu32
+            insn.rn = rn
+            if opc == 0u32 {
+                insn.op = .Br
+                return insn
+            } else if opc == 1u32 {
+                insn.op = .Blr
+                return insn
+            } else if opc == 2u32 {
+                insn.op = .Ret
+                return insn
+            }
+            // PAuth RETAA / RETAB (keys off on simulator, treat as RET X30 like upstream x86sim)
+            if raw == 0xd65f0bffu32 || raw == 0xd65f0fffu32 {
+                insn.op = .Ret
+                insn.rn = 30u8
+                return insn
+            }
+            return insn
+        }
+        // Exception generation: SVC / BRK
+        if (raw & 0xff000000u32) == 0xd4000000u32 {
+            let opc = (raw >> 21u32) & 0x7u32
+            let ll = raw & 0x3u32
+            let imm16 = ((raw >> 5u32) & 0xffffu32).to_i64()
+            if opc == 0u32 && ll == 1u32 {
+                insn.op = .Svc
+                insn.imm = imm16
+                return insn
+            } else if opc == 1u32 && ll == 0u32 {
+                insn.op = .Brk
+                insn.imm = imm16
+                return insn
+            }
+            return insn
+        }
+        // System instructions: barriers, hints, MRS/MSR
+        if (raw & 0xffc00000u32) == 0xd5000000u32 {
+            // Hints (NOP/YIELD/WFE/WFI/SEV/PACIASP/AUTIASP/BTI) -> NOP when PAuth keys off
+            if (raw & 0xfffff000u32) == 0xd5032000u32 {
+                insn.op = .Nop
+                return insn
+            }
+            // Barriers (DMB / DSB / ISB)
+            if (raw & 0xfffff01fu32) == 0xd503301fu32 {
+                insn.op = .Dmb
+                insn.imm = ((raw >> 8u32) & 0xfu32).to_i64()
+                return insn
+            }
+            // MRS Xt, sysreg
+            if (raw & 0xfff00000u32) == 0xd5300000u32 {
+                let sysreg = (raw >> 5u32) & 0x7fffu32
+                insn.rd = rd
+                if sysreg == 0x5e82u32 {
+                    insn.op = .MrsTpidr
+                    return insn
+                } else if sysreg == 0x5e83u32 {
+                    insn.op = .MrsTpidrro
+                    return insn
+                } else if sysreg == 0x5f02u32 {
+                    insn.op = .MrsCntvct
+                    return insn
+                }
+            }
+            // MSR TPIDR_EL0, Xt
+            if (raw & 0xffffffe0u32) == 0xd51bd040u32 {
+                insn.op = .MsrTpidr
+                insn.rd = rd
+                return insn
+            }
+            return insn
+        }
+        return insn
+    }
+
+    // 2. Data Processing -- Immediate (op0 == 100x)
+    if (op0 & 0xeu32) == 0x8u32 {
+        let op23_25 = (raw >> 23u32) & 0x7u32
+        // PC-rel addressing: ADR / ADRP
+        if (op23_25 & 0x6u32) == 0x0u32 {
+            let immlo = ((raw >> 29u32) & 0x3u32).to_u64()
+            let immhi = ((raw >> 5u32) & 0x7ffffu32).to_u64()
+            let imm21 = sign_extend((immhi << 2u64) | immlo, 21u8)
+            insn.rd = rd
+            if sf {
+                insn.op = .Adrp
+                insn.imm = imm21 << 12i64
+            } else {
+                insn.op = .Adr
+                insn.imm = imm21
+            }
+            return insn
+        }
+        // Add/subtract immediate: ADD / ADDS / SUB / SUBS
+        if (op23_25 & 0x6u32) == 0x2u32 {
+            let op_sub = ((raw >> 30u32) & 1u32) != 0u32
+            let s_flag = ((raw >> 29u32) & 1u32) != 0u32
+            let sh = ((raw >> 22u32) & 1u32) != 0u32
+            let imm12 = ((raw >> 10u32) & 0xfffu32).to_i64()
+            insn.is_64 = sf
+            insn.rd = rd
+            insn.rn = rn
+            insn.imm = if sh { imm12 << 12i64 } else { imm12 }
+            insn.op = if op_sub {
+                if s_flag { .SubsImm } else { .SubImm }
+            } else {
+                if s_flag { .AddsImm } else { .AddImm }
+            }
+            return insn
+        }
+        // Logical immediate: AND / ORR / EOR / ANDS
+        if op23_25 == 0x4u32 {
+            let opc = (raw >> 29u32) & 0x3u32
+            let n = (raw >> 22u32) & 1u32
+            let immr = (raw >> 16u32) & 0x3fu32
+            let imms = (raw >> 10u32) & 0x3fu32
+            let .Some(mask) = decode_bitmask(n, immr, imms, sf) else { return insn }
+            insn.is_64 = sf
+            insn.rd = rd
+            insn.rn = rn
+            insn.imm = mask.to_i64()
+            insn.op = match opc {
+                0u32 => .AndImm
+                1u32 => .OrrImm
+                2u32 => .EorImm
+                _ => .AndsImm
+            }
+            return insn
+        }
+        // Move wide immediate: MOVN / MOVZ / MOVK
+        if op23_25 == 0x5u32 {
+            let opc = (raw >> 29u32) & 0x3u32
+            let hw = ((raw >> 21u32) & 0x3u32).to_u8()
+            let imm16 = ((raw >> 5u32) & 0xffffu32).to_i64()
+            insn.is_64 = sf
+            insn.rd = rd
+            insn.shift_amt = hw * 16u8
+            insn.imm = imm16
+            insn.op = match opc {
+                0u32 => .Movn
+                2u32 => .Movz
+                3u32 => .Movk
+                _ => .Unknown
+            }
+            return insn
+        }
+        // Bitfield: SBFM / UBFM
+        if op23_25 == 0x6u32 {
+            let opc = (raw >> 29u32) & 0x3u32
+            let immr = ((raw >> 16u32) & 0x3fu32).to_u8()
+            let imms = ((raw >> 10u32) & 0x3fu32).to_u8()
+            insn.is_64 = sf
+            insn.rd = rd
+            insn.rn = rn
+            insn.shift = immr
+            insn.shift_amt = imms
+            insn.op = match opc {
+                0u32 => .Sbfm
+                2u32 => .Ubfm
+                _ => .Unknown
+            }
+            return insn
+        }
+        return insn
+    }
+
+    // 3. Loads and Stores (op0 == x1x0)
+    if (op0 & 0x5u32) == 0x4u32 {
+        // Load Register (PC-relative literal): LDR Wt/Xt, label
+        if (raw & 0x3b000000u32) == 0x18000000u32 {
+            let opc = (raw >> 30u32) & 0x3u32
+            let v_bit = ((raw >> 26u32) & 1u32) != 0u32
+            if !v_bit && (opc == 0u32 || opc == 1u32) {
+                insn.op = .LdrLit
+                insn.is_64 = opc == 1u32
+                insn.rd = rd
+                insn.shift = if opc == 1u32 { 3u8 } else { 2u8 }
+                insn.imm = sign_extend(((raw >> 5u32) & 0x7ffffu32).to_u64(), 19u8) << 2i64
+                return insn
+            }
+        }
+        // LSE Atomic Memory Operations: LDADD / SWP (op31:30=size, 29:21=111000xx1, 15:10=opc)
+        if (raw & 0x3f200c00u32) == 0x38200000u32 {
+            let size = ((raw >> 30u32) & 0x3u32).to_u8()
+            let opc = (raw >> 12u32) & 0x7u32
+            let o3 = (raw >> 15u32) & 1u32
+            insn.is_64 = size == 3u8
+            insn.rd = rd       // Rt (old value destination)
+            insn.rn = rn       // Rn (address)
+            insn.rm = rm       // Rs (operand)
+            insn.shift = size
+            if o3 == 0u32 && opc == 0u32 {
+                insn.op = .Ldadd
+                return insn
+            } else if o3 == 1u32 && opc == 0u32 {
+                insn.op = .Swp
+                return insn
+            }
+        }
+        // LSE Compare and Swap: CAS / CASA / CASL / CASAL
+        if (raw & 0x3fa07c00u32) == 0x08a07c00u32 {
+            let size = ((raw >> 30u32) & 0x3u32).to_u8()
+            insn.op = .Cas
+            insn.is_64 = size == 3u8
+            insn.rd = rd       // Rt (new value)
+            insn.rn = rn       // Rn (address)
+            insn.rm = rm       // Rs (expected / old value out)
+            insn.shift = size
+            return insn
+        }
+        // Load/Store Pair: LDP / STP (offset, pre-index, post-index)
+        if (raw & 0x3a000000u32) == 0x28000000u32 && ((raw >> 26u32) & 1u32) == 0u32 {
+            let opc = (raw >> 30u32) & 0x3u32
+            let l_bit = ((raw >> 22u32) & 1u32) != 0u32
+            let mode = (raw >> 23u32) & 0x3u32 // 1=post, 2=signed-off, 3=pre
+            let imm7 = sign_extend(((raw >> 15u32) & 0x7fu32).to_u64(), 7u8)
+            let rt2 = ((raw >> 10u32) & 0x1fu32).to_u8()
+            let is64 = opc == 2u32
+            let scale: i64 = if is64 { 8i64 } else { 4i64 }
+            insn.is_64 = is64
+            insn.rd = rd
+            insn.rn = rn
+            insn.ra = rt2
+            insn.shift = if is64 { 3u8 } else { 2u8 }
+            insn.imm = imm7 * scale
+            insn.op = match (l_bit, mode) {
+                (true, 1u32) => .LdpPost
+                (true, 2u32) => .Ldp
+                (true, 3u32) => .LdpPre
+                (false, 1u32) => .StpPost
+                (false, 2u32) => .Stp
+                (false, 3u32) => .StpPre
+                _ => .Unknown
+            }
+            return insn
+        }
+        // Load/Store Register (unsigned immediate): LDR / STR (B/H/W/X, signed LDRSB/SH/SW, FP S/D)
+        if (raw & 0x3b000000u32) == 0x39000000u32 {
+            let size = ((raw >> 30u32) & 0x3u32).to_u8()
+            let v_bit = ((raw >> 26u32) & 1u32) != 0u32
+            let opc = (raw >> 22u32) & 0x3u32
+            let imm12 = ((raw >> 10u32) & 0xfffu32).to_i64()
+            if !v_bit {
+                if opc == 0u32 || opc == 1u32 {
+                    insn.is_64 = size == 3u8
+                    insn.rd = rd
+                    insn.rn = rn
+                    insn.shift = size
+                    insn.imm = imm12 << size.to_i64()
+                    insn.op = if opc == 1u32 { .LdrUoff } else { .StrUoff }
+                    return insn
+                } else if opc == 2u32 || opc == 3u32 {
+                    // Signed load: LDRSB (size=0), LDRSH (size=1), LDRSW (size=2, opc=2)
+                    insn.is_64 = opc == 2u32
+                    insn.rd = rd
+                    insn.rn = rn
+                    insn.shift = size
+                    insn.imm = imm12 << size.to_i64()
+                    insn.op = .LdrSignedUoff
+                    return insn
+                }
+            } else if (opc == 0u32 || opc == 1u32) && (size == 2u8 || size == 3u8) {
+                // Scalar FP LDR/STR St/Dt, [Xn, #imm]
+                insn.is_64 = size == 3u8
+                insn.rd = rd
+                insn.rn = rn
+                insn.shift = size
+                insn.imm = imm12 << size.to_i64()
+                insn.op = if opc == 1u32 { .LdrFpUoff } else { .StrFpUoff }
+                return insn
+            }
+        }
+        // Load/Store Register (unscaled / pre-index / post-index)
+        if (raw & 0x3b200000u32) == 0x38000000u32 {
+            let size = ((raw >> 30u32) & 0x3u32).to_u8()
+            let v_bit = ((raw >> 26u32) & 1u32) != 0u32
+            let opc = (raw >> 22u32) & 0x3u32
+            let idx_mode = (raw >> 10u32) & 0x3u32 // 0=unscaled(LDUR/STUR), 1=post, 3=pre
+            if !v_bit && (opc == 0u32 || opc == 1u32) {
+                let imm9 = sign_extend(((raw >> 12u32) & 0x1ffu32).to_u64(), 9u8)
+                insn.is_64 = size == 3u8
+                insn.rd = rd
+                insn.rn = rn
+                insn.shift = size
+                insn.imm = imm9
+                insn.op = match (opc == 1u32, idx_mode) {
+                    (true, 0u32) => .LdrUoff
+                    (false, 0u32) => .StrUoff
+                    (true, 1u32) => .LdrPost
+                    (false, 1u32) => .StrPost
+                    (true, 3u32) => .LdrPre
+                    (false, 3u32) => .StrPre
+                    _ => .Unknown
+                }
+                return insn
+            }
+        }
+        // Load/Store Register (register offset): LDR/STR Xt, [Xn, Xm, LSL #0|size]
+        if (raw & 0x3b200c00u32) == 0x38200800u32 {
+            let size = ((raw >> 30u32) & 0x3u32).to_u8()
+            let v_bit = ((raw >> 26u32) & 1u32) != 0u32
+            let opc = (raw >> 22u32) & 0x3u32
+            let s_bit = ((raw >> 12u32) & 1u32) != 0u32
+            if !v_bit && (opc == 0u32 || opc == 1u32) {
+                insn.is_64 = size == 3u8
+                insn.rd = rd
+                insn.rn = rn
+                insn.rm = rm
+                insn.shift = size
+                insn.shift_amt = if s_bit { size } else { 0u8 }
+                insn.op = if opc == 1u32 { .LdrReg } else { .StrReg }
+                return insn
+            }
+        }
+        return insn
+    }
+
+    // 4. Data Processing -- Register (op0 == x101)
+    if (op0 & 0x7u32) == 0x5u32 {
+        let op21 = (raw >> 21u32) & 0x1u32
+        let op24 = (raw >> 24u32) & 0x1u32
+        let op28 = (raw >> 28u32) & 0x1u32
+
+        // Logical (shifted register): AND / ORR / ORN / EOR / ANDS
+        if op28 == 0u32 && op24 == 0u32 {
+            let opc = (raw >> 29u32) & 0x3u32
+            let n_bit = op21 != 0u32
+            let shift_ty = ((raw >> 22u32) & 0x3u32).to_u8()
+            let imm6 = ((raw >> 10u32) & 0x3fu32).to_u8()
+            insn.is_64 = sf
+            insn.rd = rd
+            insn.rn = rn
+            insn.rm = rm
+            insn.shift = shift_ty
+            insn.shift_amt = imm6
+            insn.op = match (opc, n_bit) {
+                (0u32, false) => .AndReg
+                (1u32, false) => .OrrReg
+                (1u32, true) => .OrnReg
+                (2u32, false) => .EorReg
+                (3u32, false) => .AndsReg
+                _ => .Unknown
+            }
+            return insn
+        }
+
+        // Add/subtract (shifted register): ADD / ADDS / SUB / SUBS
+        if op28 == 0u32 && op24 == 1u32 && op21 == 0u32 {
+            let op_sub = ((raw >> 30u32) & 1u32) != 0u32
+            let s_flag = ((raw >> 29u32) & 1u32) != 0u32
+            let shift_ty = ((raw >> 22u32) & 0x3u32).to_u8()
+            let imm6 = ((raw >> 10u32) & 0x3fu32).to_u8()
+            insn.is_64 = sf
+            insn.rd = rd
+            insn.rn = rn
+            insn.rm = rm
+            insn.shift = shift_ty
+            insn.shift_amt = imm6
+            insn.op = if op_sub {
+                if s_flag { .SubsReg } else { .SubReg }
+            } else {
+                if s_flag { .AddsReg } else { .AddReg }
+            }
+            return insn
+        }
+
+        // Data-processing (2 source): UDIV / SDIV / LSLV / LSRV / ASRV / RORV
+        if (raw & 0x5fe00000u32) == 0x1ac00000u32 {
+            let opcode = (raw >> 10u32) & 0x3fu32
+            insn.is_64 = sf
+            insn.rd = rd
+            insn.rn = rn
+            insn.rm = rm
+            insn.op = match opcode {
+                2u32 => .Udiv
+                3u32 => .Sdiv
+                8u32 => .Lslv
+                9u32 => .Lsrv
+                10u32 => .Asrv
+                11u32 => .Rorv
+                _ => .Unknown
+            }
+            return insn
+        }
+
+        // Conditional select: CSEL / CSINC / CSINV / CSNEG
+        if (raw & 0x1fe00800u32) == 0x1a800000u32 {
+            let op_inv = ((raw >> 30u32) & 1u32) != 0u32
+            let o2 = ((raw >> 10u32) & 1u32) != 0u32
+            let cond = ((raw >> 12u32) & 0xfu32).to_u8()
+            insn.is_64 = sf
+            insn.rd = rd
+            insn.rn = rn
+            insn.rm = rm
+            insn.ra = cond
+            insn.op = match (op_inv, o2) {
+                (false, false) => .Csel
+                (false, true) => .Csinc
+                (true, false) => .Csinv
+                (true, true) => .Csneg
+            }
+            return insn
+        }
+
+        // Data-processing (3 source): MADD / MSUB (includes MUL when Ra==31)
+        if (raw & 0x7fe00000u32) == 0x1b000000u32 {
+            let o0 = ((raw >> 15u32) & 1u32) != 0u32
+            let ra = ((raw >> 10u32) & 0x1fu32).to_u8()
+            insn.is_64 = sf
+            insn.rd = rd
+            insn.rn = rn
+            insn.rm = rm
+            insn.ra = ra
+            insn.op = if o0 { .Msub } else { .Madd }
+            return insn
+        }
+    }
+
+    // 5. Data Processing -- Scalar Floating-Point & SIMD (op0 == x111)
+    if (op0 & 0x7u32) == 0x7u32 {
+        let ftype = (raw >> 22u32) & 0x3u32 // 0=f32 (S), 1=f64 (D)
+        let is_f64 = ftype == 1u32
+        // FP 2-source: FMUL, FDIV, FADD, FSUB
+        if (raw & 0x5f200c00u32) == 0x1e200800u32 && (ftype == 0u32 || ftype == 1u32) {
+            let opcode = (raw >> 12u32) & 0xfu32
+            insn.is_64 = is_f64
+            insn.rd = rd
+            insn.rn = rn
+            insn.rm = rm
+            insn.op = match opcode {
+                0u32 => .Fmul
+                1u32 => .Fdiv
+                2u32 => .Fadd
+                3u32 => .Fsub
+                _ => .Unknown
+            }
+            return insn
+        }
+        // FP Compare: FCMP Dn, Dm / FCMP Dn, #0.0
+        if (raw & 0x5f203c00u32) == 0x1e202000u32 && (ftype == 0u32 || ftype == 1u32) {
+            let with_zero = ((raw >> 3u32) & 1u32) != 0u32
+            insn.op = .Fcmp
+            insn.is_64 = is_f64
+            insn.rn = rn
+            insn.rm = rm
+            insn.imm = if with_zero { 1i64 } else { 0i64 }
+            return insn
+        }
+        // FP 1-source: FMOV Dd, Dn
+        if (raw & 0x5f3ffc00u32) == 0x1e204000u32 && (ftype == 0u32 || ftype == 1u32) {
+            insn.op = .FmovReg
+            insn.is_64 = is_f64
+            insn.rd = rd
+            insn.rn = rn
+            return insn
+        }
+        // FP <-> Integer conversion / transfer (SCVTF, FCVTZS, FMOV GP<->FP)
+        if (raw & 0x5f20fc00u32) == 0x1e200000u32 && (ftype == 0u32 || ftype == 1u32) {
+            let rmode = (raw >> 19u32) & 0x3u32
+            let opcode = (raw >> 16u32) & 0x7u32
+            insn.is_64 = is_f64
+            insn.rd = rd
+            insn.rn = rn
+            insn.shift = if sf { 1u8 } else { 0u8 } // integer width flag
+            if rmode == 0u32 && opcode == 2u32 {
+                insn.op = .Scvtf
+                return insn
+            } else if rmode == 3u32 && opcode == 0u32 {
+                insn.op = .Fcvtzs
+                return insn
+            } else if rmode == 0u32 && opcode == 6u32 {
+                insn.op = .FmovFpToGp
+                return insn
+            } else if rmode == 0u32 && opcode == 7u32 {
+                insn.op = .FmovGpToFp
+                return insn
+            }
+        }
+    }
+
+    insn
+}
+
+// Helper: returns true if this instruction ends a basic block.
+@inline(always)
+pub fn DecodedInsn.is_terminator(i: DecodedInsn) -> bool {
+    match i.op {
+        .B | .Bl | .BCond | .Cbz | .Cbnz | .Tbz | .Tbnz | .Br | .Blr | .Ret | .Svc | .Brk | .Unknown => true
+        _ => false
+    }
+}

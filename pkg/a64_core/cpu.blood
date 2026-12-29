@@ -1,0 +1,207 @@
+namespace a64_core
+
+// Top-Byte Ignore mask for Darwin ARM64 pointers (Swift _StringObject / ObjC tagged pointers).
+pub const TBI_MASK: u64 = 0x00ffffffffffffffu64
+
+// Exit reasons written into GuestState.exit_reason by both Tier-0 interpreter and Tier-1 x86-64 JIT.
+pub const EXIT_NONE: u64 = 0u64
+pub const EXIT_HALT: u64 = 1u64
+pub const EXIT_SVC: u64 = 2u64
+pub const EXIT_BRK: u64 = 3u64
+pub const EXIT_INDIRECT: u64 = 4u64
+pub const EXIT_UNIMPL: u64 = 5u64
+pub const EXIT_FAULT: u64 = 6u64
+pub const EXIT_STEP_LIMIT: u64 = 7u64
+
+// Fixed byte offsets into GuestState for the x86-64 JIT emitter (verified by unit tests).
+pub const OFF_X0: i32 = 0i32
+pub const OFF_SP: i32 = 248i32
+pub const OFF_PC: i32 = 256i32
+pub const OFF_NZCV: i32 = 264i32
+pub const OFF_TPIDR_EL0: i32 = 272i32
+pub const OFF_TPIDRRO_EL0: i32 = 280i32
+pub const OFF_EXIT_REASON: i32 = 288i32
+pub const OFF_EXIT_IMM: i32 = 296i32
+pub const OFF_INSN_COUNT: i32 = 304i32
+pub const OFF_MEM_BASE: i32 = 312i32
+pub const OFF_MEM_SIZE: i32 = 320i32
+pub const OFF_TSD: i32 = 328i32
+pub const OFF_V_LO: i32 = 384i32
+pub const OFF_V_HI: i32 = 640i32
+
+// NZCV flag bit positions inside GuestState.nzcv (ARM64 standard bit positions).
+pub const FLAG_N: u64 = 1u64 << 31u64
+pub const FLAG_Z: u64 = 1u64 << 30u64
+pub const FLAG_C: u64 = 1u64 << 29u64
+pub const FLAG_V: u64 = 1u64 << 28u64
+
+// Cache-line aligned, C-ABI compatible ARM64 guest thread state (896 bytes total).
+// Shared directly between Blood Tier-0 interpreter, x86-64 JIT native code, and Darling C bridge.
+@repr(C)
+@align(128)
+@derive(Copy)
+pub struct GuestState {
+    pub x: [u64; 31]
+    pub sp: u64
+    pub pc: u64
+    pub nzcv: u64
+    pub tpidr_el0: u64
+    pub tpidrro_el0: u64
+    pub exit_reason: u64
+    pub exit_imm: u64
+    pub insn_count: u64
+    pub mem_base: u64
+    pub mem_size: u64
+    pub tsd: [u64; 7]
+    pub v_lo: [u64; 32]
+    pub v_hi: [u64; 32]
+}
+
+pub fn GuestState.new() -> GuestState {
+    GuestState {
+        x: [0u64; 31]
+        sp: 0u64
+        pc: 0u64
+        nzcv: 0u64
+        tpidr_el0: 0u64
+        tpidrro_el0: 0u64
+        exit_reason: EXIT_NONE
+        exit_imm: 0u64
+        insn_count: 0u64
+        mem_base: 0u64
+        mem_size: 0u64
+        tsd: [0u64; 7]
+        v_lo: [0u64; 32]
+        v_hi: [0u64; 32]
+    }
+}
+
+@inline(always)
+pub fn tbi_strip(addr: u64) -> u64 {
+    addr & TBI_MASK
+}
+
+@inline(always)
+pub fn GuestState.get_x(s: GuestState, reg: u8) -> u64 {
+    if reg >= 31u8 {
+        0u64
+    } else {
+        s.x[reg.to_u64()]
+    }
+}
+
+@inline(always)
+pub fn GuestState.get_x_or_sp(s: GuestState, reg: u8) -> u64 {
+    if reg == 31u8 {
+        s.sp
+    } else if reg < 31u8 {
+        s.x[reg.to_u64()]
+    } else {
+        0u64
+    }
+}
+
+@inline(always)
+pub fn GuestState.set_x(mut s: GuestState, reg: u8, val: u64) {
+    if reg < 31u8 {
+        s.x[reg.to_u64()] = val
+    }
+}
+
+@inline(always)
+pub fn GuestState.set_x_or_sp(mut s: GuestState, reg: u8, val: u64) {
+    if reg == 31u8 {
+        s.sp = val
+    } else if reg < 31u8 {
+        s.x[reg.to_u64()] = val
+    }
+}
+
+@inline(always)
+pub fn GuestState.get_w(s: GuestState, reg: u8) -> u32 {
+    (s.get_x(reg) & 0xffffffffu64).to_u32()
+}
+
+@inline(always)
+pub fn GuestState.set_w(mut s: GuestState, reg: u8, val: u32) {
+    if reg < 31u8 {
+        s.x[reg.to_u64()] = val.to_u64()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn GuestState.set_flags_add64(mut s: GuestState, lhs: u64, rhs: u64, res: u64) {
+    let n = if (res & 0x8000000000000000u64) != 0u64 { FLAG_N } else { 0u64 }
+    let z = if res == 0u64 { FLAG_Z } else { 0u64 }
+    let c = if res < lhs { FLAG_C } else { 0u64 }
+    let v = if (((lhs ^ rhs) ^ 0xffffffffffffffffu64) & (lhs ^ res) & 0x8000000000000000u64) != 0u64 { FLAG_V } else { 0u64 }
+    s.nzcv = n | z | c | v
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn GuestState.set_flags_sub64(mut s: GuestState, lhs: u64, rhs: u64, res: u64) {
+    let n = if (res & 0x8000000000000000u64) != 0u64 { FLAG_N } else { 0u64 }
+    let z = if res == 0u64 { FLAG_Z } else { 0u64 }
+    let c = if lhs >= rhs { FLAG_C } else { 0u64 }
+    let v = if ((lhs ^ rhs) & (lhs ^ res) & 0x8000000000000000u64) != 0u64 { FLAG_V } else { 0u64 }
+    s.nzcv = n | z | c | v
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn GuestState.set_flags_add32(mut s: GuestState, lhs: u32, rhs: u32, res: u32) {
+    let n = if (res & 0x80000000u32) != 0u32 { FLAG_N } else { 0u64 }
+    let z = if res == 0u32 { FLAG_Z } else { 0u64 }
+    let c = if res < lhs { FLAG_C } else { 0u64 }
+    let v = if (((lhs ^ rhs) ^ 0xffffffffu32) & (lhs ^ res) & 0x80000000u32) != 0u32 { FLAG_V } else { 0u64 }
+    s.nzcv = n | z | c | v
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn GuestState.set_flags_sub32(mut s: GuestState, lhs: u32, rhs: u32, res: u32) {
+    let n = if (res & 0x80000000u32) != 0u32 { FLAG_N } else { 0u64 }
+    let z = if res == 0u32 { FLAG_Z } else { 0u64 }
+    let c = if lhs >= rhs { FLAG_C } else { 0u64 }
+    let v = if ((lhs ^ rhs) & (lhs ^ res) & 0x80000000u32) != 0u32 { FLAG_V } else { 0u64 }
+    s.nzcv = n | z | c | v
+}
+
+@inline(always)
+pub fn GuestState.set_flags_logic(mut s: GuestState, res: u64, is_64: bool) {
+    let neg = if is_64 {
+        (res & 0x8000000000000000u64) != 0u64
+    } else {
+        (res & 0x80000000u64) != 0u64
+    }
+    let zero = if is_64 { res == 0u64 } else { (res & 0xffffffffu64) == 0u64 }
+    let n = if neg { FLAG_N } else { 0u64 }
+    let z = if zero { FLAG_Z } else { 0u64 }
+    s.nzcv = n | z
+}
+
+// Evaluates ARM64 4-bit condition code (0=EQ .. 15=NV).
+@inline(always)
+pub fn GuestState.cond_holds(s: GuestState, cond: u8) -> bool {
+    let n = (s.nzcv & FLAG_N) != 0u64
+    let z = (s.nzcv & FLAG_Z) != 0u64
+    let c = (s.nzcv & FLAG_C) != 0u64
+    let v = (s.nzcv & FLAG_V) != 0u64
+    let base = match cond >> 1u8 {
+        0u8 => z                      // EQ / NE
+        1u8 => c                      // CS / CC
+        2u8 => n                      // MI / PL
+        3u8 => v                      // VS / VC
+        4u8 => c && !z                // HI / LS
+        5u8 => n == v                 // GE / LT
+        6u8 => !z && (n == v)         // GT / LE
+        _ => true                     // AL / NV
+    }
+    if (cond & 1u8) != 0u8 && cond < 14u8 {
+        !base
+    } else {
+        base
+    }
+}

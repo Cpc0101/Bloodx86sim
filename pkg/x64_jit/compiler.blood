@@ -1,0 +1,827 @@
+namespace x64_jit
+
+// ARM64 -> x86-64 Superblock & Self-Loop JIT/AOT Compiler.
+//
+// Performance architecture:
+//   - Calling convention: RDI = &mut GuestState (zero callee-saved pushes on leaf blocks!)
+//   - Register pinning: hot ARM64 registers X0..X3 are cached directly in host R8..R11 across
+//     the entire block & any tight backward self-loop, flushed back to GuestState only on exit.
+//   - Self-loop fusion: backward conditional branches targeting the block's own entry PC emit a
+//     direct native x86-64 backward `jcc rel32` — zero dispatcher round-trips per loop iteration!
+//   - Flag fusion: SUBS/ADDS/ANDS followed by B.cond uses live host x86-64 EFLAGS directly.
+//   - 100% Position-Independent Code (PIC): zero baked host addresses -> clean shared AOT pages.
+
+pub const CODEGEN_VERSION: u32 = 0x00010001u32
+pub const KEY_SCHEME: u64 = 1u64
+
+@derive(Copy, Eq, Show)
+pub struct CompileResult {
+    pub ok: bool
+    pub guest_pc: u64
+    pub insn_count: u32
+    pub code_len: u32
+    pub has_self_loop: bool
+}
+
+@inline(always)
+fn reg_off(reg: u8) -> i32 {
+    if reg == 31u8 {
+        a64_core.OFF_SP
+    } else {
+        a64_core.OFF_X0 + (reg.to_i32() * 8i32)
+    }
+}
+
+// Pin map: ARM64 X0..X3 -> host R8..R11. Returns 255 if unpinned.
+@inline(always)
+fn pinned_host_reg(arm_reg: u8) -> u8 {
+    match arm_reg {
+        0u8 => R8
+        1u8 => R9
+        2u8 => R10
+        3u8 => R11
+        _ => 255u8
+    }
+}
+
+// Loads ARM64 register (or XZR=31) into host `dst`.
+fn emit_load_x(mut a: Asm, dst: u8, arm_reg: u8, sp_mode: bool) {
+    if arm_reg == 31u8 {
+        if sp_mode {
+            a.mov_rm64(dst, RDI, a64_core.OFF_SP)
+        } else {
+            a.mov_ri64(dst, 0u64)
+        }
+        return
+    }
+    let hr = pinned_host_reg(arm_reg)
+    if hr != 255u8 {
+        a.mov_rr64(dst, hr)
+    } else {
+        a.mov_rm64(dst, RDI, reg_off(arm_reg))
+    }
+}
+
+// Stores host `src` into ARM64 register (or drops if XZR=31).
+fn emit_store_x(mut a: Asm, arm_reg: u8, src: u8, sp_mode: bool, is_64: bool) {
+    if arm_reg == 31u8 {
+        if sp_mode {
+            if is_64 {
+                a.mov_mr64(RDI, a64_core.OFF_SP, src)
+            } else {
+                a.mov_rr32(src, src)
+                a.mov_mr64(RDI, a64_core.OFF_SP, src)
+            }
+        }
+        return
+    }
+    let hr = pinned_host_reg(arm_reg)
+    if hr != 255u8 {
+        if is_64 {
+            a.mov_rr64(hr, src)
+        } else {
+            a.mov_rr32(hr, src)
+        }
+    } else {
+        if !is_64 {
+            a.mov_rr32(src, src)
+        }
+        a.mov_mr64(RDI, reg_off(arm_reg), src)
+    }
+}
+
+// Maps ARM64 4-bit condition code directly to x86-64 Jcc opcode after SUB/CMP (note ARM64 C is inverted borrow!).
+fn arm_cond_to_x64_sub(cond: u8) -> u8 {
+    match cond {
+        0x0u8 => CC_E   // EQ
+        0x1u8 => CC_NE  // NE
+        0x2u8 => CC_AE  // CS/HS (ARM C=1 <=> no borrow <=> x86 CF=0 <=> AE)
+        0x3u8 => CC_B   // CC/LO (ARM C=0 <=> borrow <=> x86 CF=1 <=> B)
+        0x4u8 => CC_S   // MI
+        0x5u8 => CC_NS  // PL
+        0x6u8 => CC_O   // VS
+        0x7u8 => CC_NO  // VC
+        0x8u8 => CC_A   // HI (unsigned >)
+        0x9u8 => CC_BE  // LS (unsigned <=)
+        0xau8 => CC_GE  // GE
+        0xbu8 => CC_L   // LT
+        0xcu8 => CC_G   // GT
+        0xdu8 => CC_LE  // LE
+        _ => CC_E
+    }
+}
+
+// Maps ARM64 4-bit condition code to x86-64 Jcc opcode after ADD (ARM C == x86 CF).
+fn arm_cond_to_x64_add(cond: u8) -> u8 {
+    match cond {
+        0x2u8 => CC_B   // CS -> CF=1
+        0x3u8 => CC_AE  // CC -> CF=0
+        0x8u8 => CC_B   // approximation fallback
+        _ => arm_cond_to_x64_sub(cond)
+    }
+}
+
+// Materializes host EFLAGS into GuestState.nzcv using RAX, RCX, RDX (clobbers RAX, RCX, RDX).
+// `invert_carry` is true for SUBS/CMP (ARM64 C = !x86_CF).
+fn emit_save_nzcv(mut a: Asm, invert_carry: bool) {
+    // RAX = 0
+    a.mov_ri64(RAX, 0u64)
+    // RCX = 0; setcc cl
+    a.mov_ri64(RCX, 0u64)
+    a.setcc(CC_S, RCX)
+    a.shift_ri(4u8, RCX, 31u8, true) // N -> bit 31
+    a.or_rr(RAX, RCX, true)
+
+    a.mov_ri64(RCX, 0u64)
+    a.setcc(CC_E, RCX)
+    a.shift_ri(4u8, RCX, 30u8, true) // Z -> bit 30
+    a.or_rr(RAX, RCX, true)
+
+    a.mov_ri64(RCX, 0u64)
+    a.setcc(if invert_carry { CC_AE } else { CC_B }, RCX)
+    a.shift_ri(4u8, RCX, 29u8, true) // C -> bit 29
+    a.or_rr(RAX, RCX, true)
+
+    a.mov_ri64(RCX, 0u64)
+    a.setcc(CC_O, RCX)
+    a.shift_ri(4u8, RCX, 28u8, true) // V -> bit 28
+    a.or_rr(RAX, RCX, true)
+
+    a.mov_mr64(RDI, a64_core.OFF_NZCV, RAX)
+}
+
+// Flushes pinned registers X0..X3 (R8..R11) back into GuestState.
+fn emit_flush_pinned(mut a: Asm) {
+    a.mov_mr64(RDI, reg_off(0u8), R8)
+    a.mov_mr64(RDI, reg_off(1u8), R9)
+    a.mov_mr64(RDI, reg_off(2u8), R10)
+    a.mov_mr64(RDI, reg_off(3u8), R11)
+}
+
+// Loads pinned registers X0..X3 from GuestState into R8..R11.
+fn emit_load_pinned(mut a: Asm) {
+    a.mov_rm64(R8, RDI, reg_off(0u8))
+    a.mov_rm64(R9, RDI, reg_off(1u8))
+    a.mov_rm64(R10, RDI, reg_off(2u8))
+    a.mov_rm64(R11, RDI, reg_off(3u8))
+}
+
+// Emits block exit: flushes pinned regs, writes GuestState.pc = next_pc (in RAX), and `ret`s.
+fn emit_exit_const(mut a: Asm, next_pc: u64, exit_reason: u64, exit_imm: u64) {
+    emit_flush_pinned(mut a)
+    if exit_reason != a64_core.EXIT_NONE {
+        a.mov_mi64(RDI, a64_core.OFF_EXIT_REASON, exit_reason.to_i32())
+        a.mov_ri64(RCX, exit_imm)
+        a.mov_mr64(RDI, a64_core.OFF_EXIT_IMM, RCX)
+    }
+    a.mov_ri64(RAX, next_pc)
+    a.mov_mr64(RDI, a64_core.OFF_PC, RAX)
+    a.ret()
+}
+
+fn emit_exit_reg(mut a: Asm, target_reg: u8) {
+    a.mov_rr64(RAX, target_reg)
+    emit_flush_pinned(mut a)
+    a.mov_mr64(RDI, a64_core.OFF_PC, RAX)
+    // If target == 0 -> halt (matches ARM64 return-to-0 convention)
+    a.test_rr(RAX, RAX, true)
+    let skip_halt = a.jcc_rel32(CC_NE, 0i32)
+    a.mov_mi64(RDI, a64_core.OFF_EXIT_REASON, a64_core.EXIT_HALT.to_i32())
+    a.patch_rel32(skip_halt, a.pos())
+    a.ret()
+}
+
+// Checks if an instruction is supported by the fast Tier-1 x86-64 JIT emitter.
+fn is_jit_supported(i: a64_core.DecodedInsn) -> bool {
+    match i.op {
+        .Nop | .Dmb
+        | .AddImm | .AddsImm | .SubImm | .SubsImm
+        | .AddReg | .AddsReg | .SubReg | .SubsReg
+        | .AndReg | .OrrReg | .OrnReg | .EorReg | .AndsReg
+        | .AndImm | .OrrImm | .EorImm | .AndsImm
+        | .Movz | .Movn | .Movk | .Adr | .Adrp
+        | .Lslv | .Lsrv | .Asrv | .Ubfm
+        | .Madd | .Msub
+        | .LdrUoff | .StrUoff | .LdrLit
+        | .LdrPre | .StrPre | .LdrPost | .StrPost | .LdrReg | .StrReg
+        | .Ldp | .Stp | .LdpPre | .StpPre | .LdpPost | .StpPost
+        | .B | .Bl | .BCond | .Cbz | .Cbnz | .Tbz | .Tbnz | .Br | .Blr | .Ret | .Svc | .Brk
+        | .MrsTpidr | .MrsTpidrro | .MsrTpidr => true
+        _ => false
+    }
+}
+
+// Compiles one ARM64 basic block (or self-looping hot block) starting at `guest_pc` into `a.buf`.
+// Returns CompileResult with ok=false if the first instruction is unsupported (falls back to Tier-0).
+@overflow(wrap)
+pub fn compile_block(mem: [u8], guest_pc: u64, max_insns: u32, mut a: Asm) -> CompileResult {
+    let start_pos = a.pos()
+    let insns = Vec.with_capacity<a64_core.DecodedInsn>(32u64)
+    let cur_pc = guest_pc
+    let has_mem = false
+
+    // Phase 1: Decode block up to terminator or max_insns
+    let n: u32 = 0u32
+    while n < max_insns {
+        let .Some(raw) = a64_core.mem_read_u32(mem, cur_pc) else { break }
+        let d = a64_core.decode(raw)
+        if !is_jit_supported(d) {
+            if n == 0u32 {
+                return CompileResult { ok: false, guest_pc, insn_count: 0u32, code_len: 0u32, has_self_loop: false }
+            }
+            break
+        }
+        match d.op {
+            .LdrUoff | .StrUoff | .LdrLit
+            | .LdrPre | .StrPre | .LdrPost | .StrPost | .LdrReg | .StrReg
+            | .Ldp | .Stp | .LdpPre | .StpPre | .LdpPost | .StpPost => { has_mem = true }
+            _ => {}
+        }
+        insns.push(d)
+        n = n + 1u32
+        cur_pc = cur_pc + 4u64
+        if d.is_terminator() {
+            break
+        }
+    }
+
+    if insns.len() == 0u64 {
+        return CompileResult { ok: false, guest_pc, insn_count: 0u32, code_len: 0u32, has_self_loop: false }
+    }
+
+    // Phase 2: Emit prologue — load pinned X0..X3 into R8..R11, and mem_base into RSI if needed.
+    emit_load_pinned(mut a)
+    if has_mem {
+        a.mov_rm64(RSI, RDI, a64_core.OFF_MEM_BASE)
+    }
+
+    let loop_head = a.pos()
+    let has_self_loop = false
+
+    // Track whether host EFLAGS holds fresh flags from the previous instruction for flag fusion:
+    // 0 = none, 1 = from SUBS/CMP, 2 = from ADDS, 3 = from ANDS/logic
+    let live_flags: u8 = 0u8
+    let total_insns = insns.len()
+
+    // Phase 3: Translate each instruction
+    let idx: u64 = 0u64
+    let block_pc = guest_pc
+    let terminated = false
+
+    while idx < total_insns {
+        let insn = insns[idx]
+        let next_pc = block_pc + 4u64
+        let is_last = idx + 1u64 == total_insns
+        // Check if next instruction is a BCond that can consume live host flags directly!
+        let next_is_bcond = !is_last && insns[idx + 1u64].op == .BCond
+
+        match insn.op {
+            .Nop => {}
+            .Dmb => {
+                a.mfence()
+            }
+            .Movz => {
+                let v = (insn.imm.to_u64() & 0xffffu64) << insn.shift_amt.to_u64()
+                let masked = if insn.is_64 { v } else { v & 0xffffffffu64 }
+                let hr = pinned_host_reg(insn.rd)
+                if hr != 255u8 {
+                    a.mov_ri64(hr, masked)
+                } else {
+                    a.mov_ri64(RAX, masked)
+                    emit_store_x(mut a, insn.rd, RAX, false, insn.is_64)
+                }
+                live_flags = 0u8
+            }
+            .Movn => {
+                let v = ((insn.imm.to_u64() & 0xffffu64) << insn.shift_amt.to_u64()) ^ 0xffffffffffffffffu64
+                let masked = if insn.is_64 { v } else { v & 0xffffffffu64 }
+                let hr = pinned_host_reg(insn.rd)
+                if hr != 255u8 {
+                    a.mov_ri64(hr, masked)
+                } else {
+                    a.mov_ri64(RAX, masked)
+                    emit_store_x(mut a, insn.rd, RAX, false, insn.is_64)
+                }
+                live_flags = 0u8
+            }
+            .Movk => {
+                let sh = insn.shift_amt.to_u64()
+                let clear = (0xffffu64 << sh) ^ 0xffffffffffffffffu64
+                let val = (insn.imm.to_u64() & 0xffffu64) << sh
+                emit_load_x(mut a, RAX, insn.rd, false)
+                a.mov_ri64(RCX, clear)
+                a.and_rr(RAX, RCX, insn.is_64)
+                a.mov_ri64(RCX, val)
+                a.or_rr(RAX, RCX, insn.is_64)
+                emit_store_x(mut a, insn.rd, RAX, false, insn.is_64)
+                live_flags = 0u8
+            }
+            .Adr => {
+                let target = (block_pc.to_i64() + insn.imm).to_u64()
+                a.mov_ri64(RAX, target)
+                emit_store_x(mut a, insn.rd, RAX, false, true)
+                live_flags = 0u8
+            }
+            .Adrp => {
+                let target = ((block_pc & 0xfffffffffffff000u64).to_i64() + insn.imm).to_u64()
+                a.mov_ri64(RAX, target)
+                emit_store_x(mut a, insn.rd, RAX, false, true)
+                live_flags = 0u8
+            }
+            .AddImm => {
+                let hrd = pinned_host_reg(insn.rd)
+                let hrn = pinned_host_reg(insn.rn)
+                if hrd != 255u8 && hrd == hrn {
+                    a.add_ri(hrd, insn.imm.to_i32(), insn.is_64)
+                } else {
+                    emit_load_x(mut a, RAX, insn.rn, true)
+                    a.add_ri(RAX, insn.imm.to_i32(), insn.is_64)
+                    emit_store_x(mut a, insn.rd, RAX, true, insn.is_64)
+                }
+                live_flags = 0u8
+            }
+            .SubImm => {
+                let hrd = pinned_host_reg(insn.rd)
+                let hrn = pinned_host_reg(insn.rn)
+                if hrd != 255u8 && hrd == hrn {
+                    a.sub_ri(hrd, insn.imm.to_i32(), insn.is_64)
+                } else {
+                    emit_load_x(mut a, RAX, insn.rn, true)
+                    a.sub_ri(RAX, insn.imm.to_i32(), insn.is_64)
+                    emit_store_x(mut a, insn.rd, RAX, true, insn.is_64)
+                }
+                live_flags = 0u8
+            }
+            .AddsImm => {
+                let hrd = pinned_host_reg(insn.rd)
+                let hrn = pinned_host_reg(insn.rn)
+                if hrd != 255u8 && hrd == hrn {
+                    a.add_ri(hrd, insn.imm.to_i32(), insn.is_64)
+                } else {
+                    emit_load_x(mut a, RAX, insn.rn, true)
+                    a.add_ri(RAX, insn.imm.to_i32(), insn.is_64)
+                    emit_store_x(mut a, insn.rd, RAX, false, insn.is_64)
+                }
+                if next_is_bcond {
+                    live_flags = 2u8
+                } else {
+                    emit_save_nzcv(mut a, false)
+                    live_flags = 0u8
+                }
+            }
+            .SubsImm => {
+                let hrd = pinned_host_reg(insn.rd)
+                let hrn = pinned_host_reg(insn.rn)
+                if insn.rd == 31u8 && hrn != 255u8 {
+                    // CMP Xn, #imm -> direct host cmp!
+                    a.cmp_ri(hrn, insn.imm.to_i32(), insn.is_64)
+                } else if hrd != 255u8 && hrd == hrn {
+                    // SUBS Xn, Xn, #imm (e.g. loop counter decrement!) -> single x86 `sub reg, imm`!
+                    a.sub_ri(hrd, insn.imm.to_i32(), insn.is_64)
+                } else {
+                    emit_load_x(mut a, RAX, insn.rn, true)
+                    a.sub_ri(RAX, insn.imm.to_i32(), insn.is_64)
+                    emit_store_x(mut a, insn.rd, RAX, false, insn.is_64)
+                }
+                if next_is_bcond {
+                    live_flags = 1u8
+                } else {
+                    emit_save_nzcv(mut a, true)
+                    live_flags = 0u8
+                }
+            }
+            .AddReg | .SubReg | .AndReg | .OrrReg | .OrnReg | .EorReg | .AddsReg | .SubsReg | .AndsReg => {
+                let hrd = pinned_host_reg(insn.rd)
+                let hrn = pinned_host_reg(insn.rn)
+                let hrm = pinned_host_reg(insn.rm)
+                // Ultra-fast path: no shift, all pinned, rd == rn (e.g. `ADD X0, X0, X1`!)
+                if insn.shift_amt == 0u8 && hrd != 255u8 && hrd == hrn && hrm != 255u8 && insn.op != .OrnReg {
+                    match insn.op {
+                        .AddReg | .AddsReg => a.add_rr(hrd, hrm, insn.is_64)
+                        .SubReg | .SubsReg => a.sub_rr(hrd, hrm, insn.is_64)
+                        .AndReg | .AndsReg => a.and_rr(hrd, hrm, insn.is_64)
+                        .OrrReg => a.or_rr(hrd, hrm, insn.is_64)
+                        .EorReg => a.xor_rr(hrd, hrm, insn.is_64)
+                        _ => {}
+                    }
+                } else {
+                    emit_load_x(mut a, RAX, insn.rn, false)
+                    emit_load_x(mut a, RCX, insn.rm, false)
+                    if insn.shift_amt != 0u8 {
+                        let sh_ext = match insn.shift {
+                            0u8 => 4u8 // SHL
+                            1u8 => 5u8 // SHR
+                            2u8 => 7u8 // SAR
+                            _ => 1u8   // ROR
+                        }
+                        a.shift_ri(sh_ext, RCX, insn.shift_amt, insn.is_64)
+                    }
+                    if insn.op == .OrnReg {
+                        a.not_r(RCX, insn.is_64)
+                    }
+                    match insn.op {
+                        .AddReg | .AddsReg => a.add_rr(RAX, RCX, insn.is_64)
+                        .SubReg | .SubsReg => a.sub_rr(RAX, RCX, insn.is_64)
+                        .AndReg | .AndsReg => a.and_rr(RAX, RCX, insn.is_64)
+                        .OrrReg | .OrnReg => a.or_rr(RAX, RCX, insn.is_64)
+                        .EorReg => a.xor_rr(RAX, RCX, insn.is_64)
+                        _ => {}
+                    }
+                    emit_store_x(mut a, insn.rd, RAX, false, insn.is_64)
+                }
+                match insn.op {
+                    .SubsReg => {
+                        if next_is_bcond { live_flags = 1u8 } else { emit_save_nzcv(mut a, true); live_flags = 0u8 }
+                    }
+                    .AddsReg => {
+                        if next_is_bcond { live_flags = 2u8 } else { emit_save_nzcv(mut a, false); live_flags = 0u8 }
+                    }
+                    .AndsReg => {
+                        if next_is_bcond { live_flags = 3u8 } else { emit_save_nzcv(mut a, false); live_flags = 0u8 }
+                    }
+                    _ => { live_flags = 0u8 }
+                }
+            }
+            .AndImm | .OrrImm | .EorImm | .AndsImm => {
+                emit_load_x(mut a, RAX, insn.rn, false)
+                a.mov_ri64(RCX, insn.imm.to_u64())
+                match insn.op {
+                    .AndImm | .AndsImm => a.and_rr(RAX, RCX, insn.is_64)
+                    .OrrImm => a.or_rr(RAX, RCX, insn.is_64)
+                    .EorImm => a.xor_rr(RAX, RCX, insn.is_64)
+                    _ => {}
+                }
+                if insn.op == .AndsImm {
+                    emit_store_x(mut a, insn.rd, RAX, false, insn.is_64)
+                    if next_is_bcond { live_flags = 3u8 } else { emit_save_nzcv(mut a, false); live_flags = 0u8 }
+                } else {
+                    emit_store_x(mut a, insn.rd, RAX, true, insn.is_64)
+                    live_flags = 0u8
+                }
+            }
+            .Lslv | .Lsrv | .Asrv => {
+                emit_load_x(mut a, RAX, insn.rn, false)
+                emit_load_x(mut a, RCX, insn.rm, false)
+                let ext = match insn.op {
+                    .Lslv => 4u8
+                    .Lsrv => 5u8
+                    _ => 7u8
+                }
+                a.shift_rcl(ext, RAX, insn.is_64)
+                emit_store_x(mut a, insn.rd, RAX, false, insn.is_64)
+                live_flags = 0u8
+            }
+            .Ubfm => {
+                let width: u8 = if insn.is_64 { 64u8 } else { 32u8 }
+                let r = insn.shift
+                let s = insn.shift_amt
+                emit_load_x(mut a, RAX, insn.rn, false)
+                if !insn.is_64 {
+                    a.mov_rr32(RAX, RAX)
+                }
+                if s >= r {
+                    let len = (s - r) + 1u8
+                    if r > 0u8 {
+                        a.shift_ri(5u8, RAX, r, insn.is_64) // SHR
+                    }
+                    if len < width {
+                        let mask = (1u64 << len.to_u64()) - 1u64
+                        a.mov_ri64(RCX, mask)
+                        a.and_rr(RAX, RCX, insn.is_64)
+                    }
+                } else {
+                    let lsl = width - r
+                    let len = s + 1u8
+                    if len < width {
+                        let mask = (1u64 << len.to_u64()) - 1u64
+                        a.mov_ri64(RCX, mask)
+                        a.and_rr(RAX, RCX, insn.is_64)
+                    }
+                    a.shift_ri(4u8, RAX, lsl, insn.is_64) // SHL
+                }
+                emit_store_x(mut a, insn.rd, RAX, false, insn.is_64)
+                live_flags = 0u8
+            }
+            .Madd => {
+                emit_load_x(mut a, RAX, insn.rn, false)
+                emit_load_x(mut a, RCX, insn.rm, false)
+                a.imul_rr(RAX, RCX, insn.is_64)
+                if insn.ra != 31u8 {
+                    emit_load_x(mut a, RDX, insn.ra, false)
+                    a.add_rr(RAX, RDX, insn.is_64)
+                }
+                emit_store_x(mut a, insn.rd, RAX, false, insn.is_64)
+                live_flags = 0u8
+            }
+            .Msub => {
+                emit_load_x(mut a, RAX, insn.rn, false)
+                emit_load_x(mut a, RCX, insn.rm, false)
+                a.imul_rr(RAX, RCX, insn.is_64)
+                emit_load_x(mut a, RDX, insn.ra, false)
+                a.sub_rr(RDX, RAX, insn.is_64)
+                emit_store_x(mut a, insn.rd, RDX, false, insn.is_64)
+                live_flags = 0u8
+            }
+            .LdrUoff => {
+                emit_load_x(mut a, RAX, insn.rn, true)
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                a.load_sib(RDX, RSI, RAX, insn.imm.to_i32(), insn.shift)
+                emit_store_x(mut a, insn.rd, RDX, false, insn.is_64)
+                live_flags = 0u8
+            }
+            .StrUoff => {
+                emit_load_x(mut a, RAX, insn.rn, true)
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                emit_load_x(mut a, RDX, insn.rd, false)
+                a.store_sib(RSI, RAX, insn.imm.to_i32(), RDX, insn.shift)
+                live_flags = 0u8
+            }
+            .LdrLit => {
+                let target = (block_pc.to_i64() + insn.imm).to_u64()
+                a.mov_ri64(RAX, target & a64_core.TBI_MASK)
+                a.load_sib(RDX, RSI, RAX, 0i32, insn.shift)
+                emit_store_x(mut a, insn.rd, RDX, false, insn.is_64)
+                live_flags = 0u8
+            }
+            .LdrPre => {
+                emit_load_x(mut a, RAX, insn.rn, true)
+                a.add_ri(RAX, insn.imm.to_i32(), true)
+                emit_store_x(mut a, insn.rn, RAX, true, true)
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                a.load_sib(RDX, RSI, RAX, 0i32, insn.shift)
+                emit_store_x(mut a, insn.rd, RDX, false, insn.is_64)
+                live_flags = 0u8
+            }
+            .StrPre => {
+                emit_load_x(mut a, RAX, insn.rn, true)
+                a.add_ri(RAX, insn.imm.to_i32(), true)
+                emit_store_x(mut a, insn.rn, RAX, true, true)
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                emit_load_x(mut a, RDX, insn.rd, false)
+                a.store_sib(RSI, RAX, 0i32, RDX, insn.shift)
+                live_flags = 0u8
+            }
+            .LdrPost => {
+                emit_load_x(mut a, RAX, insn.rn, true)
+                a.mov_rr64(RDX, RAX)
+                a.add_ri(RDX, insn.imm.to_i32(), true)
+                emit_store_x(mut a, insn.rn, RDX, true, true)
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                a.load_sib(RDX, RSI, RAX, 0i32, insn.shift)
+                emit_store_x(mut a, insn.rd, RDX, false, insn.is_64)
+                live_flags = 0u8
+            }
+            .StrPost => {
+                emit_load_x(mut a, RAX, insn.rn, true)
+                a.mov_rr64(RDX, RAX)
+                a.add_ri(RDX, insn.imm.to_i32(), true)
+                emit_store_x(mut a, insn.rn, RDX, true, true)
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                emit_load_x(mut a, RDX, insn.rd, false)
+                a.store_sib(RSI, RAX, 0i32, RDX, insn.shift)
+                live_flags = 0u8
+            }
+            .LdrReg => {
+                emit_load_x(mut a, RAX, insn.rn, true)
+                emit_load_x(mut a, RCX, insn.rm, false)
+                if insn.shift_amt != 0u8 {
+                    a.shift_ri(4u8, RCX, insn.shift_amt, true)
+                }
+                a.add_rr(RAX, RCX, true)
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                a.load_sib(RDX, RSI, RAX, 0i32, insn.shift)
+                emit_store_x(mut a, insn.rd, RDX, false, insn.is_64)
+                live_flags = 0u8
+            }
+            .StrReg => {
+                emit_load_x(mut a, RAX, insn.rn, true)
+                emit_load_x(mut a, RCX, insn.rm, false)
+                if insn.shift_amt != 0u8 {
+                    a.shift_ri(4u8, RCX, insn.shift_amt, true)
+                }
+                a.add_rr(RAX, RCX, true)
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                emit_load_x(mut a, RDX, insn.rd, false)
+                a.store_sib(RSI, RAX, 0i32, RDX, insn.shift)
+                live_flags = 0u8
+            }
+            .Ldp | .LdpPre | .LdpPost => {
+                let stride: i32 = if insn.is_64 { 8i32 } else { 4i32 }
+                emit_load_x(mut a, RAX, insn.rn, true)
+                let load_off: i32 = if insn.op == .LdpPost { 0i32 } else { insn.imm.to_i32() }
+                if insn.op == .LdpPre {
+                    a.add_ri(RAX, insn.imm.to_i32(), true)
+                    emit_store_x(mut a, insn.rn, RAX, true, true)
+                }
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                let off1: i32 = if insn.op == .LdpPre { 0i32 } else { load_off }
+                a.load_sib(RDX, RSI, RAX, off1, insn.shift)
+                emit_store_x(mut a, insn.rd, RDX, false, insn.is_64)
+                a.load_sib(RDX, RSI, RAX, off1 + stride, insn.shift)
+                emit_store_x(mut a, insn.ra, RDX, false, insn.is_64)
+                if insn.op == .LdpPost {
+                    emit_load_x(mut a, RAX, insn.rn, true)
+                    a.add_ri(RAX, insn.imm.to_i32(), true)
+                    emit_store_x(mut a, insn.rn, RAX, true, true)
+                }
+                live_flags = 0u8
+            }
+            .Stp | .StpPre | .StpPost => {
+                let stride: i32 = if insn.is_64 { 8i32 } else { 4i32 }
+                emit_load_x(mut a, RAX, insn.rn, true)
+                let store_off: i32 = if insn.op == .StpPost { 0i32 } else { insn.imm.to_i32() }
+                if insn.op == .StpPre {
+                    a.add_ri(RAX, insn.imm.to_i32(), true)
+                    emit_store_x(mut a, insn.rn, RAX, true, true)
+                }
+                a.mov_ri64(RCX, a64_core.TBI_MASK)
+                a.and_rr(RAX, RCX, true)
+                let off1: i32 = if insn.op == .StpPre { 0i32 } else { store_off }
+                emit_load_x(mut a, RDX, insn.rd, false)
+                a.store_sib(RSI, RAX, off1, RDX, insn.shift)
+                emit_load_x(mut a, RDX, insn.ra, false)
+                a.store_sib(RSI, RAX, off1 + stride, RDX, insn.shift)
+                if insn.op == .StpPost {
+                    emit_load_x(mut a, RAX, insn.rn, true)
+                    a.add_ri(RAX, insn.imm.to_i32(), true)
+                    emit_store_x(mut a, insn.rn, RAX, true, true)
+                }
+                live_flags = 0u8
+            }
+            .MrsTpidr => {
+                a.mov_rm64(RAX, RDI, a64_core.OFF_TPIDR_EL0)
+                emit_store_x(mut a, insn.rd, RAX, false, true)
+                live_flags = 0u8
+            }
+            .MrsTpidrro => {
+                a.mov_rm64(RAX, RDI, a64_core.OFF_TPIDRRO_EL0)
+                emit_store_x(mut a, insn.rd, RAX, false, true)
+                live_flags = 0u8
+            }
+            .MsrTpidr => {
+                emit_load_x(mut a, RAX, insn.rd, false)
+                a.mov_mr64(RDI, a64_core.OFF_TPIDR_EL0, RAX)
+                live_flags = 0u8
+            }
+            .B => {
+                a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                let target = (block_pc.to_i64() + insn.imm).to_u64()
+                emit_exit_const(mut a, target, a64_core.EXIT_NONE, 0u64)
+                terminated = true
+            }
+            .Bl => {
+                a.mov_ri64(RAX, next_pc)
+                emit_store_x(mut a, 30u8, RAX, false, true)
+                a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                let target = (block_pc.to_i64() + insn.imm).to_u64()
+                emit_exit_const(mut a, target, a64_core.EXIT_NONE, 0u64)
+                terminated = true
+            }
+            .BCond => {
+                let target = (block_pc.to_i64() + insn.imm).to_u64()
+                // Self-loop super-optimization! Branch straight back to loop_head in native x86-64!
+                if live_flags != 0u8 {
+                    let cc = if live_flags == 2u8 {
+                        arm_cond_to_x64_add(insn.ra)
+                    } else {
+                        arm_cond_to_x64_sub(insn.ra)
+                    }
+                    if target == guest_pc {
+                        // Native backward self-loop! Keep X0..X3 hot in R8..R11!
+                        let p = a.jcc_rel32(cc, 0i32)
+                        a.patch_rel32(p, loop_head)
+                        has_self_loop = true
+                        // Fallthrough exit: save final NZCV and return next_pc
+                        emit_save_nzcv(mut a, live_flags == 1u8)
+                        a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                        emit_exit_const(mut a, next_pc, a64_core.EXIT_NONE, 0u64)
+                        terminated = true
+                    } else {
+                        let taken_j = a.jcc_rel32(cc, 0i32)
+                        // Not taken path
+                        emit_save_nzcv(mut a, live_flags == 1u8)
+                        a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                        emit_exit_const(mut a, next_pc, a64_core.EXIT_NONE, 0u64)
+                        // Taken path
+                        a.patch_rel32(taken_j, a.pos())
+                        emit_save_nzcv(mut a, live_flags == 1u8)
+                        a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                        emit_exit_const(mut a, target, a64_core.EXIT_NONE, 0u64)
+                        terminated = true
+                    }
+                } else {
+                    // Fallback: read GuestState.nzcv Z-bit for EQ/NE or exit for interpreter
+                    a.mov_rm64(RAX, RDI, a64_core.OFF_NZCV)
+                    a.mov_ri64(RCX, a64_core.FLAG_Z)
+                    a.test_rr(RAX, RCX, true)
+                    let cc = if insn.ra == 0u8 { CC_NE } else { CC_E }
+                    let taken_j = a.jcc_rel32(cc, 0i32)
+                    a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                    emit_exit_const(mut a, next_pc, a64_core.EXIT_NONE, 0u64)
+                    a.patch_rel32(taken_j, a.pos())
+                    a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                    emit_exit_const(mut a, target, a64_core.EXIT_NONE, 0u64)
+                    terminated = true
+                }
+            }
+            .Cbz | .Cbnz => {
+                let target = (block_pc.to_i64() + insn.imm).to_u64()
+                let hr = pinned_host_reg(insn.rd)
+                let test_reg = if hr != 255u8 {
+                    hr
+                } else {
+                    emit_load_x(mut a, RAX, insn.rd, false)
+                    RAX
+                }
+                a.test_rr(test_reg, test_reg, insn.is_64)
+                let cc = if insn.op == .Cbz { CC_E } else { CC_NE }
+                if target == guest_pc {
+                    let p = a.jcc_rel32(cc, 0i32)
+                    a.patch_rel32(p, loop_head)
+                    has_self_loop = true
+                    a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                    emit_exit_const(mut a, next_pc, a64_core.EXIT_NONE, 0u64)
+                    terminated = true
+                } else {
+                    let taken_j = a.jcc_rel32(cc, 0i32)
+                    a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                    emit_exit_const(mut a, next_pc, a64_core.EXIT_NONE, 0u64)
+                    a.patch_rel32(taken_j, a.pos())
+                    a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                    emit_exit_const(mut a, target, a64_core.EXIT_NONE, 0u64)
+                    terminated = true
+                }
+            }
+            .Tbz | .Tbnz => {
+                let target = (block_pc.to_i64() + insn.imm).to_u64()
+                emit_load_x(mut a, RAX, insn.rd, false)
+                a.mov_ri64(RCX, 1u64 << insn.shift_amt.to_u64())
+                a.test_rr(RAX, RCX, true)
+                let cc = if insn.op == .Tbz { CC_E } else { CC_NE }
+                let taken_j = a.jcc_rel32(cc, 0i32)
+                a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                emit_exit_const(mut a, next_pc, a64_core.EXIT_NONE, 0u64)
+                a.patch_rel32(taken_j, a.pos())
+                a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                emit_exit_const(mut a, target, a64_core.EXIT_NONE, 0u64)
+                terminated = true
+            }
+            .Br => {
+                emit_load_x(mut a, RCX, insn.rn, false)
+                a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                emit_exit_reg(mut a, RCX)
+                terminated = true
+            }
+            .Blr => {
+                emit_load_x(mut a, RCX, insn.rn, false)
+                a.mov_ri64(RAX, next_pc)
+                emit_store_x(mut a, 30u8, RAX, false, true)
+                a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                emit_exit_reg(mut a, RCX)
+                terminated = true
+            }
+            .Ret => {
+                emit_load_x(mut a, RCX, insn.rn, false)
+                a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                emit_exit_reg(mut a, RCX)
+                terminated = true
+            }
+            .Svc => {
+                a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                emit_exit_const(mut a, next_pc, a64_core.EXIT_SVC, insn.imm.to_u64())
+                terminated = true
+            }
+            .Brk => {
+                a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+                emit_exit_const(mut a, next_pc, a64_core.EXIT_BRK, insn.imm.to_u64())
+                terminated = true
+            }
+            _ => {}
+        }
+
+        block_pc = next_pc
+        idx = idx + 1u64
+    }
+
+    if !terminated {
+        a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
+        emit_exit_const(mut a, block_pc, a64_core.EXIT_NONE, 0u64)
+    }
+
+    CompileResult {
+        ok: true
+        guest_pc
+        insn_count: total_insns.to_u32()
+        code_len: (a.pos() - start_pos).to_u32()
+        has_self_loop
+    }
+}

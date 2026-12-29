@@ -1,0 +1,140 @@
+namespace mem_opt
+
+// Per-Device Lock-Free Jetsam Guardian & /proc RSS Parser.
+//
+// Follows x86sim's per-phone isolation rule: reads only this phone's cgroup and processes,
+// takes zero host-wide locks, and sheds memory cleanly in iOS Jetsam priority order.
+
+@derive(Copy, Eq, Show)
+pub enum JetsamBand {
+    SystemDaemon   // 0: launchd_sim, metalhostd, iosurfaced (never kill)
+    SpringBoard    // 1: Home screen / compositor (last resort)
+    ForegroundApp  // 2: Active UI app
+    BackgroundApp  // 3: Backgrounded app
+    SuspendedApp   // 4: Suspended app (first kill candidate)
+    IdleExtension  // 5: Widget/extension (very first kill candidate)
+}
+
+pub fn JetsamBand.rank(b: JetsamBand) -> u8 {
+    match b {
+        .SystemDaemon => 0u8
+        .SpringBoard => 1u8
+        .ForegroundApp => 2u8
+        .BackgroundApp => 3u8
+        .SuspendedApp => 4u8
+        .IdleExtension => 5u8
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SimProc {
+    pub pid: u32
+    pub band: JetsamBand
+    pub rss_bytes: u64
+    pub shared_bytes: u64
+    pub private_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct JetsamLimits {
+    pub soft_trim_bytes: u64    // Start MADV_DONTNEED + file trim
+    pub soft_reap_bytes: u64    // Evict IdleExtension / SuspendedApp
+    pub hard_limit_bytes: u64   // Emergency reap BackgroundApp
+}
+
+pub fn JetsamLimits.for_budget_mb(budget_mb: u64) -> JetsamLimits {
+    let total = budget_mb * 1024u64 * 1024u64
+    JetsamLimits {
+        soft_trim_bytes: (total * 70u64) / 100u64
+        soft_reap_bytes: (total * 85u64) / 100u64
+        hard_limit_bytes: (total * 95u64) / 100u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum JetsamDecision {
+    Ok
+    TrimAll
+    KillPid { pid: u32, band: JetsamBand, private_bytes: u64 }
+}
+
+// Selects the single best Jetsam action given a phone's current cgroup RSS and process list.
+// Never selects SystemDaemon or SpringBoard. Picks highest priority band, breaking ties by largest private RSS.
+pub fn evaluate_jetsam(cgroup_rss: u64, limits: JetsamLimits, procs: [SimProc]) -> JetsamDecision {
+    if cgroup_rss < limits.soft_trim_bytes {
+        return .Ok
+    }
+    if cgroup_rss < limits.soft_reap_bytes {
+        return .TrimAll
+    }
+    let min_kill_rank: u8 = if cgroup_rss >= limits.hard_limit_bytes {
+        3u8 // BackgroundApp and above
+    } else {
+        4u8 // SuspendedApp and IdleExtension only
+    }
+
+    let found = false
+    let best_pid: u32 = 0u32
+    let best_band = JetsamBand.SystemDaemon
+    let best_rank: u8 = 0u8
+    let best_priv: u64 = 0u64
+
+    for p in procs {
+        let r = p.band.rank()
+        if r >= min_kill_rank {
+            if !found || r > best_rank || (r == best_rank && p.private_bytes > best_priv) {
+                found = true
+                best_pid = p.pid
+                best_band = p.band
+                best_rank = r
+                best_priv = p.private_bytes
+            }
+        }
+    }
+
+    if found {
+        .KillPid { pid: best_pid, band: best_band, private_bytes: best_priv }
+    } else {
+        .TrimAll
+    }
+}
+
+// Zero-alloc parser for Linux `/proc/<pid>/statm` ("size resident shared text lib data dt").
+// Returns (rss_bytes, shared_bytes, private_bytes).
+pub fn parse_proc_statm(line: str, page_bytes: u64) -> Option<(u64, u64, u64)> {
+    let bs: [u8] = line
+    let field: u64 = 0u64
+    let cur: u64 = 0u64
+    let in_num = false
+    let resident: u64 = 0u64
+    let shared: u64 = 0u64
+
+    for i in 0..bs.len {
+        let ch = bs[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            cur = cur * 10u64 + (ch - 48u8).to_u64()
+            in_num = true
+        } else if in_num {
+            if field == 1u64 {
+                resident = cur
+            } else if field == 2u64 {
+                shared = cur
+                break
+            }
+            field = field + 1u64
+            cur = 0u64
+            in_num = false
+        }
+    }
+    if in_num && field == 2u64 {
+        shared = cur
+        field = 3u64
+    }
+    if field < 2u64 {
+        return .None
+    }
+    let rss_b = resident * page_bytes
+    let sh_b = shared * page_bytes
+    let priv_b = if rss_b >= sh_b { rss_b - sh_b } else { 0u64 }
+    .Some((rss_b, sh_b, priv_b))
+}

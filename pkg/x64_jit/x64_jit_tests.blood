@@ -1,0 +1,168 @@
+namespace x64_jit
+
+fn enc_movz64(rd: u32, imm16: u32, hw: u32) -> u32 {
+    0xd2800000u32 | ((hw & 3u32) << 21u32) | ((imm16 & 0xffffu32) << 5u32) | (rd & 31u32)
+}
+
+fn enc_add_reg64(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8b000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+fn enc_subs_imm64(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0xf1000000u32 | ((imm12 & 0xfffu32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+fn enc_b_cond(cond: u32, insn_off: i32) -> u32 {
+    let imm19 = (insn_off.to_u32()) & 0x7ffffu32
+    0x54000000u32 | (imm19 << 5u32) | (cond & 0xfu32)
+}
+
+fn enc_ret() -> u32 {
+    0xd65f03c0u32
+}
+
+test "JIT compiles and NATIVELY executes ARM64 sum(1..=100000) self-loop on x86-64 CPU" {
+    // Program:
+    //   0x00: MOVZ X0, #0        (acc = 0)
+    //   0x04: MOVZ X1, #50000    (n = 50000)
+    //   0x08: ADD  X1, X1, X1    (n = 100000)
+    // loop (0x0c):
+    //   0x0c: ADD  X0, X0, X1    (acc += n)
+    //   0x10: SUBS X1, X1, #1    (n -= 1, sets flags)
+    //   0x14: B.NE -8            (self-loop back to 0x0c!)
+    //   0x18: RET                (X30 == 0 -> halt)
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    mem.put_u32_le(0u64, enc_movz64(0u32, 0u32, 0u32))
+    mem.put_u32_le(4u64, enc_movz64(1u32, 50000u32, 0u32))
+    mem.put_u32_le(8u64, enc_add_reg64(1u32, 1u32, 1u32))
+    mem.put_u32_le(12u64, enc_add_reg64(0u32, 0u32, 1u32))
+    mem.put_u32_le(16u64, enc_subs_imm64(1u32, 1u32, 1u32))
+    mem.put_u32_le(20u64, enc_b_cond(1u32, -2i32))
+    mem.put_u32_le(24u64, enc_ret())
+
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            // threshold = 0 -> JIT immediately on first encounter
+            let eng = JitEngine.create(1024u64 * 1024u64, 12u32, 0u32)?
+            let st = a64_core.GuestState.new()
+            let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 1000u64)?
+
+            assert st.exit_reason == a64_core.EXIT_HALT
+            // sum(1..=100000) = 100000 * 100001 / 2 = 5000050000
+            assert st.get_x(0u8) == 5000050000u64
+            assert st.get_x(1u8) == 0u64
+            assert eng.stats.self_loops_compiled >= 1u64
+            assert eng.stats.jit_compiles >= 2u64
+
+            // Test idle memory trim!
+            let freed = eng.trim_idle()
+            assert freed >= 65536u64
+            eng.destroy()
+        }
+    }
+}
+
+test "AOT .baot image builds, reloads position-independently, and executes natively with 0 JIT compiles" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    // 0x00: MOVZ X0, #1000
+    // 0x04: ADD  X0, X0, #234  -> 0x9103a800
+    // 0x08: RET
+    mem.put_u32_le(0u64, enc_movz64(0u32, 1000u32, 0u32))
+    mem.put_u32_le(4u64, 0x9103a800u32)
+    mem.put_u32_le(8u64, enc_ret())
+
+    let key = compute_cache_key(0xabcdu64, 0x1234u64, 0u64)
+    let builder = AotBuilder.new(key, 0x1111u64, 0x2222u64)
+    assert builder.add_block(mem.view_of(), 0u64, 64u32)
+    let image = builder.finish()
+
+    let hdr = parse_aot_header(image.view_of(), key)?
+    assert hdr.block_count == 1u64
+    let entry = aot_lookup_index(image.view_of(), hdr, 0u64)
+    assert entry.is_some()
+
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            let eng = JitEngine.create(256u64 * 1024u64, 10u32, 2u32)?
+            let loaded = eng.load_aot(image.view_of(), key)?
+            assert loaded == 1u64
+
+            let st = a64_core.GuestState.new()
+            let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 100u64)?
+            assert st.exit_reason == a64_core.EXIT_HALT
+            assert st.get_x(0u8) == 1234u64
+            assert eng.stats.jit_compiles == 0u64
+            assert eng.stats.aot_hits == 1u64
+            eng.destroy()
+        }
+    }
+}
+
+test "Tiered execution interprets cold blocks and promotes hot blocks" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    // 0x00: ADD X0, X0, #7 (0x91001c00)
+    // 0x04: RET
+    mem.put_u32_le(0u64, 0x91001c00u32)
+    mem.put_u32_le(4u64, enc_ret())
+
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            // jit_threshold = 2: first 2 calls run in Tier-0 interp, 3rd compiles to JIT!
+            let eng = JitEngine.create(256u64 * 1024u64, 10u32, 2u32)?
+            let st = a64_core.GuestState.new()
+
+            for _i in 0..5u64 {
+                st.pc = 0u64
+                let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 10u64)?
+            }
+            assert st.get_x(0u8) == 35u64
+            assert eng.stats.interp_blocks == 2u64
+            assert eng.stats.jit_compiles == 1u64
+            assert eng.stats.jit_hits == 3u64
+            eng.destroy()
+        }
+    }
+}
+
+test "file-backed MAP_SHARED .baot executes natively from Linux page cache with 0 JIT compiles" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    // 0x00: MOVZ X0, #500
+    // 0x04: UBFM X0, X0, #63, #62 (LSL X0, X0, #1 -> 1000) -> 0xd37ff800
+    // 0x08: RET
+    mem.put_u32_le(0u64, enc_movz64(0u32, 500u32, 0u32))
+    mem.put_u32_le(4u64, 0xd37ff800u32)
+    mem.put_u32_le(8u64, enc_ret())
+
+    let key = compute_cache_key(0x5555u64, 0x9999u64, 0u64)
+    let builder = AotBuilder.new(key, 0xaaaa1111u64, 0xbbbb2222u64)
+    assert builder.add_block(mem.view_of(), 0u64, 64u32)
+    let image = builder.finish()
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodx86_aot_")?
+        let path = std.path.join(tmp.path(), "shared.baot")
+        defer { let _ = try { tmp.close()? } catch { _ => {} } }
+        std.sys.Fs.write(path, image.into_vec())?
+
+        provide { std.Unsafe } {
+            provide { LinuxVm, JitExec } {
+                let eng = JitEngine.create(256u64 * 1024u64, 10u32, 2u32)?
+                let loaded = eng.load_aot_file(path, key)?
+                assert loaded == 1u64
+
+                let st = a64_core.GuestState.new()
+                let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 100u64)?
+                assert st.exit_reason == a64_core.EXIT_HALT
+                assert st.get_x(0u8) == 1000u64
+                assert eng.stats.jit_compiles == 0u64
+                assert eng.stats.aot_hits == 1u64
+
+                // Trim drops clean file-backed AOT pages too!
+                let freed = eng.trim_idle()
+                assert freed > 0u64
+                eng.destroy()
+            }
+        }
+    }
+}
+

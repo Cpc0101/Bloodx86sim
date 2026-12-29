@@ -1,0 +1,66 @@
+namespace sim_ctl
+
+test "parse x86sim.env config and placement table" {
+    let cfg = SimConfig.default()
+    let env_text = "# Bloodx86sim config\nX86SIM_SCRATCH=/var/tmp/bx86\nX86SIM_A64_INTERP=3\nX86SIM_A64_SLAB_MB=32\nX86SIM_DEVICE_BUDGET_MB=512\nX86SIM_KSM=1\n"
+    parse_env_config(env_text, mut cfg)
+    assert cfg.scratch_dir == "/var/tmp/bx86"
+    assert cfg.jit_threshold == 3u32
+    assert cfg.code_slab_mb == 32u64
+    assert cfg.per_device_budget_mb == 512u64
+    assert cfg.ksm_enabled
+
+    let pt = parse_placement_table("# fixed addresses\n0x1c0004000 /usr/lib/dyld_sim\n0x1c0080000 /System/Library/CoreServices/SpringBoard.app/SpringBoard\n")
+    assert pt.entries.len() == 2u64
+    assert pt.entries[0u64].fixed_addr == 0x1c0004000u64
+    assert pt.hash != 0u64
+}
+
+test "AOT hot-block planner prioritizes resident boot code over transient apps" {
+    let cands = Vec.new<BlockCandidate>()
+    // Transient app block seen by 2 apps
+    cands.push(BlockCandidate { guest_pc: 0x1000u64, est_code_bytes: 128u32, program_hits: 2u32, resident_hits: 0u32, live_recent: false })
+    // SpringBoard resident block (weighted x4 -> score 42 vs 20)
+    cands.push(BlockCandidate { guest_pc: 0x2000u64, est_code_bytes: 128u32, program_hits: 0u32, resident_hits: 1u32, live_recent: true })
+    // Another transient block
+    cands.push(BlockCandidate { guest_pc: 0x3000u64, est_code_bytes: 128u32, program_hits: 1u32, resident_hits: 0u32, live_recent: false })
+
+    // Budget only fits 1 block (128 bytes) -> SpringBoard (0x2000) MUST win!
+    let (selected, summary) = plan_hot_blocks(mut cands, 128u64)
+    assert summary.selected_count == 1u64
+    assert selected[0u64].guest_pc == 0x2000u64
+}
+
+test "Darling and metal2vulkan backend plan isolates per-phone state" {
+    let cfg = SimConfig.default()
+    let dev = make_device_instance(cfg, "SIM-001", "iPhone17,1", "24B8117", 1u32)
+    let plan = build_backend_plan(cfg, dev)
+    assert plan.env_pairs.len() == 8u64
+    assert builtin_models().len() == 6u64
+}
+
+test "execute real ARM64 Darwin Mach-O with XNU svc #0x80 write + exit on x86-64 JIT" {
+    let macho = build_demo_darwin_macho()
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { x64_jit.LinuxVm, x64_jit.JitExec } {
+                let (res, out) = run_macho_bytes(macho.view_of(), 0u32, false)?
+                assert res.exit_code == 0i32
+                assert res.syscalls_handled == 2u64
+                assert res.jit_compiles >= 1u64
+                let text = out.to_str()?
+                assert text == "Hello from ARM64 Mach-O on Bloodx86sim!\n"
+            }
+        }
+    }
+}
+
+test "read live Linux /proc/self/statm memory breakdown" {
+    provide { std.sys.Host } {
+        let m = read_linux_proc_mem("self")
+        assert m.is_some()
+        let .Some(pm) = m else { return }
+        assert pm.rss_bytes > 0u64
+    }
+}
+

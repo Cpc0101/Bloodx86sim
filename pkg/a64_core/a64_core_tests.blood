@@ -1,0 +1,169 @@
+namespace a64_core
+
+// Helper: encodes ARM64 instructions for clean, self-documenting tests.
+fn enc_movz64(rd: u32, imm16: u32, hw: u32) -> u32 {
+    0xd2800000u32 | ((hw & 3u32) << 21u32) | ((imm16 & 0xffffu32) << 5u32) | (rd & 31u32)
+}
+
+fn enc_add_imm64(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0x91000000u32 | ((imm12 & 0xfffu32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+fn enc_subs_imm64(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0xf1000000u32 | ((imm12 & 0xfffu32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+fn enc_add_reg64(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8b000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+fn enc_b_cond(cond: u32, insn_off: i32) -> u32 {
+    let imm19 = (insn_off.to_u32()) & 0x7ffffu32
+    0x54000000u32 | (imm19 << 5u32) | (cond & 0xfu32)
+}
+
+fn enc_ret() -> u32 {
+    0xd65f03c0u32
+}
+
+fn enc_svc(imm16: u32) -> u32 {
+    0xd4000001u32 | ((imm16 & 0xffffu32) << 5u32)
+}
+
+test "decode common ARM64 instructions" {
+    let d1 = decode(enc_movz64(0u32, 42u32, 0u32))
+    assert d1.op == .Movz
+    assert d1.is_64
+    assert d1.rd == 0u8
+    assert d1.imm == 42i64
+
+    let d2 = decode(enc_subs_imm64(1u32, 1u32, 1u32))
+    assert d2.op == .SubsImm
+    assert d2.rd == 1u8
+    assert d2.rn == 1u8
+    assert d2.imm == 1i64
+
+    let d3 = decode(enc_b_cond(1u32, -2i32)) // B.NE -8 bytes
+    assert d3.op == .BCond
+    assert d3.ra == 1u8
+    assert d3.imm == -8i64
+
+    let d4 = decode(enc_ret())
+    assert d4.op == .Ret
+    assert d4.rn == 30u8
+
+    let d5 = decode(enc_svc(0x80u32))
+    assert d5.op == .Svc
+    assert d5.imm == 0x80i64
+}
+
+test "Tier-0 interpreter runs sum(1..=100) with zero heap allocs" {
+    // Program:
+    //   0x00: MOVZ X0, #0        (acc = 0)
+    //   0x04: MOVZ X1, #100      (i = 100)
+    // loop (0x08):
+    //   0x08: ADD  X0, X0, X1    (acc += i)
+    //   0x0c: SUBS X1, X1, #1    (i -= 1, set NZCV)
+    //   0x10: B.NE -8            (goto 0x08)
+    //   0x14: RET                (X30 == 0 -> halt)
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    mem.put_u32_le(0u64, enc_movz64(0u32, 0u32, 0u32))
+    mem.put_u32_le(4u64, enc_movz64(1u32, 100u32, 0u32))
+    mem.put_u32_le(8u64, enc_add_reg64(0u32, 0u32, 1u32))
+    mem.put_u32_le(12u64, enc_subs_imm64(1u32, 1u32, 1u32))
+    mem.put_u32_le(16u64, enc_b_cond(1u32, -2i32))
+    mem.put_u32_le(20u64, enc_ret())
+
+    let st = GuestState.new()
+    let alloc_before = std.perf.heap_allocs()
+    let steps = interp_run(mut st, mut mem.slice_mut(0u64, 4096u64), 10000u64)
+    let alloc_after = std.perf.heap_allocs()
+
+    assert alloc_after == alloc_before
+    assert st.exit_reason == EXIT_HALT
+    assert st.get_x(0u8) == 5050u64
+    assert st.get_x(1u8) == 0u64
+    assert steps == 303u64
+}
+
+test "TBI top-byte-ignore pointer dereference & stack LDP/STP" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    // STP X0, X1, [SP, #-16]! -> 0xa9bf07e0
+    // LDP X2, X3, [SP], #16   -> 0xa8c10fe2
+    // RET                     -> 0xd65f03c0
+    mem.put_u32_le(0u64, 0xa9bf07e0u32)
+    mem.put_u32_le(4u64, 0xa8c10fe2u32)
+    mem.put_u32_le(8u64, enc_ret())
+
+    let st = GuestState.new()
+    // Put a Swift/ObjC tag byte (0xab) in top byte of SP!
+    st.sp = 0xab00000000000800u64
+    st.set_x(0u8, 0x1122334455667788u64)
+    st.set_x(1u8, 0xdeadbeefcafebabeu64)
+
+    let _ = interp_run(mut st, mut mem.slice_mut(0u64, 4096u64), 100u64)
+    assert st.exit_reason == EXIT_HALT
+    assert st.get_x(2u8) == 0x1122334455667788u64
+    assert st.get_x(3u8) == 0xdeadbeefcafebabeu64
+    assert st.sp == 0xab00000000000800u64
+}
+
+test "parse and load minimal ARM64 Mach-O executable" {
+    let code = std.bytes.Bytes.new()
+    code.push_u32_le(enc_movz64(0u32, 1337u32, 0u32))
+    code.push_u32_le(enc_add_imm64(0u32, 0u32, 42u32))
+    code.push_u32_le(enc_ret())
+
+    let macho_bytes = build_minimal_arm64_macho(code.view_of(), 0x123456789abcdef0u64, 0xfedcba9876543210u64)
+    let img = parse_macho64(macho_bytes.view_of())?
+    assert img.has_uuid
+    assert img.uuid_lo == 0x123456789abcdef0u64
+    assert img.uuid_hi == 0xfedcba9876543210u64
+    assert img.has_entry
+    assert img.segments.len() == 1u64
+
+    let mem = std.bytes.Bytes.zeroed(8192u64)
+    let entry_pc = load_macho_into(img, macho_bytes.view_of(), mut mem.slice_mut(0u64, 8192u64), 0x1000u64)?
+    let st = GuestState.new()
+    st.pc = entry_pc
+    let _ = interp_run(mut st, mut mem.slice_mut(0u64, 8192u64), 100u64)
+    assert st.exit_reason == EXIT_HALT
+    assert st.get_x(0u8) == 1379u64
+}
+
+test "scalar FP (SCVTF/FADD/FMUL/FCVTZS) and LSE atomics (LDADD/CAS) and LDR literal" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    // 0x00: SCVTF D0, X0   (0x9e620000) -> 10.0
+    // 0x04: SCVTF D1, X1   (0x9e620021) -> 5.0
+    // 0x08: FADD  D2, D0, D1 (0x1e612802) -> 15.0
+    // 0x0c: FMUL  D2, D2, D1 (0x1e610842) -> 75.0
+    // 0x10: FCVTZS X2, D2  (0x9e780042) -> 75
+    // 0x14: LDADD X3, X4, [X5] (0xf82300a4) -> X4=old([X5]), [X5]+=X3
+    // 0x18: LDR   X6, #8   (0x58000046) -> loads u64 at 0x20
+    // 0x1c: RET
+    // 0x20: 0x0123456789abcdef
+    mem.put_u32_le(0u64, 0x9e620000u32)
+    mem.put_u32_le(4u64, 0x9e620021u32)
+    mem.put_u32_le(8u64, 0x1e612802u32)
+    mem.put_u32_le(12u64, 0x1e610842u32)
+    mem.put_u32_le(16u64, 0x9e780042u32)
+    mem.put_u32_le(20u64, 0xf82300a4u32)
+    mem.put_u32_le(24u64, 0x58000046u32)
+    mem.put_u32_le(28u64, enc_ret())
+    mem.put_u64_le(32u64, 0x0123456789abcdefu64)
+    mem.put_u64_le(256u64, 100u64) // atomic cell at 0x100
+
+    let st = GuestState.new()
+    st.set_x(0u8, 10u64)
+    st.set_x(1u8, 5u64)
+    st.set_x(3u8, 7u64)
+    st.set_x(5u8, 256u64)
+
+    let _ = interp_run(mut st, mut mem.slice_mut(0u64, 4096u64), 100u64)
+    assert st.exit_reason == EXIT_HALT
+    assert st.get_x(2u8) == 75u64
+    assert st.get_x(4u8) == 100u64
+    assert (mem_read_u64(mem.view_of(), 256u64) ?? 0u64) == 107u64
+    assert st.get_x(6u8) == 0x0123456789abcdefu64
+}
+
