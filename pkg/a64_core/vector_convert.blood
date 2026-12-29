@@ -1,0 +1,44 @@
+namespace a64_core
+
+// FCVTN2/FCVTXN2/BFCVTN2 preserve Vd[63:0]. FCVTL2 reads the upper half
+// of Vn. Both directions allow Vd to alias Vn.
+fn vector_convert(mut st: GuestState, i: DecodedInsn, mut local: CpuLocal) -> bool {
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let u = (i.raw & 0x20000000u32) != 0u32
+    let out = LaneResult { lo: 0u64, hi: 0u64 }
+    if i.ra >= 30u8 {
+        let width = 32u8 << i.shift
+        let bits = width.to_u64()
+        let mode = if u { fp_rmode(local) } else { 3u8 }
+        let bound = if i.ra == 30u8 { 32u8 } else { 64u8 }
+        for j in 0..vector_count(i, bits) {
+            let a = vlane(st, i.rn, bits, j)
+            out.put(j, bits, fp_round_lane(a, width, mode, true, bound, mut local))
+        }
+        out.store(mut st, i.rd)
+        return true
+    }
+    let narrow = i.ra == 22u8
+    let small = if i.shift == 1u8 { 32u8 } else { 16u8 }
+    let src = if narrow { small * 2u8 } else { small }
+    let dst = if narrow { small } else { small * 2u8 }
+    let count = if scalar { 1u64 } else { 64u64 / small.to_u64() }
+    let base = if !narrow && i.is_64 { count } else { 0u64 }
+    let mode = if u { 5u8 } else { fp_rmode(local) }
+    for j in 0..count {
+        let a = vlane(st, i.rn, src.to_u64(), base + j)
+        let v = if i.shift == 2u8 { fp_bfloat(a, mut local) }
+            else { fp_convert_mode(a, src, dst, mode, mut local) }
+        out.put(j, dst.to_u64(), v)
+    }
+    if narrow && !scalar && i.is_64 { st.v_hi[i.rd.to_u64()] = out.lo }
+    else { out.store(mut st, i.rd) }
+    true
+}
+
+fn fp_recip_exponent(a: u64, w: u8) -> u64 {
+    let exp = a & fp_inf(w)
+    let result = if exp == 0u64 { fp_inf(w) - (1u64 << fp_fraction(w)) }
+        else { exp ^ fp_inf(w) }
+    (a & fp_sign(w)) | result
+}

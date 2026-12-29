@@ -1,0 +1,226 @@
+namespace a64_core
+
+// Reciprocal estimates use the midpoint of the quantized significand
+// interval. Keeping the exponent separate avoids host overflow for
+// binary64 subnormals. The architectural result has eight fraction bits.
+@overflow(wrap)
+fn fp_estimate(a: u64, w: u8, rsqrt: bool, mut local: CpuLocal) -> u64 {
+    let sign = fp_sign(w)
+    let abs = a & (sign - 1u64)
+    let inf = fp_inf(w)
+    if abs > inf { return fp_nan3(a, 0u64, 0u64, w, mut local) }
+    if abs == 0u64 {
+        local.fpsr = local.fpsr | FP_DZC
+        return inf | (a & sign)
+    }
+    if rsqrt && (a & sign) != 0u64 { return fp_invalid(w, mut local) }
+    if abs == inf { return a & sign }
+    let v = fp_unpack(a, w)
+    let top = v.hi >> 54u64
+    let estimate = 0.0
+    if rsqrt {
+        let scale = if (v.exp & 1i64) == 0i64 { 1024.0 } else { 512.0 }
+        estimate = std.f64.round(256.0 * std.f64.sqrt(scale / (top | 1u64).to_f64()))
+        v.exp = v.exp >> 1i64
+    } else {
+        estimate = std.f64.round(262144.0 / (top * 2u64 + 1u64).to_f64())
+    }
+    v.hi = estimate.to_u64() << 54u64
+    v.exp = -v.exp - 1i64
+    fp_finish(v, w, mut local)
+}
+
+@inline(always)
+fn fp_product_invalid(a: u64, b: u64, w: u8) -> bool {
+    let mask = fp_sign(w) - 1u64
+    let inf = fp_inf(w)
+    ((a & mask) == 0u64 && (b & mask) == inf) || ((b & mask) == 0u64 && (a & mask) == inf)
+}
+
+// The reciprocal-square-root step halves the exact fused result before
+// rounding. An ordinary multiply-add followed by a shift would overflow
+// prematurely for finite products just outside the destination range.
+@overflow(wrap)
+fn fp_mac_scaled(a: u64, b: u64, c: u64, w: u8, halve: bool, mut local: CpuLocal) -> u64 {
+    if fp_product_invalid(a, b, w) && (!fp_nan(c, w) || (c & fp_quiet(w)) != 0u64) {
+        return fp_invalid(w, mut local)
+    }
+    let nan = fp_nan3(c, a, b, w, mut local)
+    if nan != 0u64 { return nan }
+    let sign = fp_sign(w)
+    let mask = sign - 1u64
+    let inf = fp_inf(w)
+    if (a & mask) == inf || (b & mask) == inf {
+        let result = inf | ((a ^ b) & sign)
+        if c == (result ^ sign) { return fp_invalid(w, mut local) }
+        return result
+    }
+    if (c & mask) == inf { return c }
+    let product = fp_product_wide(fp_unpack(a, w), fp_unpack(b, w))
+    let sum = fp_add_wide(product, fp_unpack(c, w), fp_rmode(local))
+    if halve { sum.exp = sum.exp - 1i64 }
+    fp_finish(sum, w, mut local)
+}
+
+fn fp_mac(left: u64, right: u64, addend: u64, w: u8, mut local: CpuLocal) -> u64 {
+    let a = fp_input(left, w, mut local)
+    let b = fp_input(right, w, mut local)
+    let c = fp_input(addend, w, mut local)
+    fp_mac_scaled(a, b, c, w, false, mut local)
+}
+
+@overflow(wrap)
+fn fp_binary_lane(left: u64, right: u64, c: u64, w: u8, op: u8, u: bool, alt: bool, mut local: CpuLocal) -> u64 {
+    let sign = fp_sign(w)
+    let mask = sign - 1u64
+    let inf = fp_inf(w)
+    if op == 0u8 || op == 6u8 { return fp_minmax(left, right, w, alt, op == 0u8, mut local) }
+    if op == 1u8 { return fp_mac(if alt { left ^ sign } else { left }, right, c, w, mut local) }
+    let a = fp_input(left, w, mut local)
+    let b = fp_input(right, w, mut local)
+    if op == 4u8 || op == 5u8 {
+        if fp_nan(a, w) || fp_nan(b, w) {
+            if u { local.fpsr = local.fpsr | FP_IOC }
+            let _ = fp_nan3(a, b, 0u64, w, mut local)
+            return 0u64
+        }
+        let x = fp_read(if op == 5u8 { a & mask } else { a }, w)
+        let y = fp_read(if op == 5u8 { b & mask } else { b }, w)
+        let cond = if !u { x == y } else if alt { x > y } else { x >= y }
+        return if cond { lane_mask(w.to_u64()) } else { 0u64 }
+    }
+    if op == 7u8 && !u {
+        if fp_product_invalid(a, b, w) {
+            return fp_imm(if alt { 0x78u64 } else { 0u64 }, w)
+        }
+        let addend = fp_imm(if alt { 8u64 } else { 0u64 }, w)
+        return fp_mac_scaled(a ^ sign, b, addend, w, alt, mut local)
+    }
+    let diff = op == 2u8 && alt && u
+    let nan = fp_nan3(a, b, 0u64, w, mut local)
+    if nan != 0u64 { return if diff { nan & mask } else { nan } }
+    let x = a & mask
+    let y = b & mask
+    let negative = (a ^ b) & sign
+    if op == 2u8 {
+        let addend = if alt { b ^ sign } else { b }
+        let result = if x == inf && a == (addend ^ sign) { fp_invalid(w, mut local) }
+            else if x == inf { a } else if y == inf { addend }
+            else {
+                let sum = fp_add_wide(fp_unpack(a, w), fp_unpack(addend, w), fp_rmode(local))
+                fp_finish(sum, w, mut local)
+            }
+        return if diff { result & mask } else { result }
+    }
+    if op == 3u8 {
+        if fp_product_invalid(a, b, w) {
+            return if u { fp_invalid(w, mut local) } else { fp_imm(0u64, w) | negative }
+        }
+        if x == inf || y == inf { return inf | negative }
+        return fp_finish(fp_product_wide(fp_unpack(a, w), fp_unpack(b, w)), w, mut local)
+    }
+    if (x == inf && y == inf) || (x == 0u64 && y == 0u64) { return fp_invalid(w, mut local) }
+    if x == inf { return inf | negative }
+    if y == 0u64 {
+        local.fpsr = local.fpsr | FP_DZC
+        return inf | negative
+    }
+    if x == 0u64 || y == inf { return negative }
+    fp_finish(fp_quotient_wide(fp_unpack(a, w), fp_unpack(b, w)), w, mut local)
+}
+
+@overflow(wrap)
+fn fp_unary_lane(input: u64, w: u8, op: u8, u: bool, alt: bool, one: bool, mut local: CpuLocal) -> u64 {
+    let sign = fp_sign(w)
+    if !one && op == 15u8 { return if u { input ^ sign } else { input & (sign - 1u64) } }
+    if one && op == 13u8 && !alt { return fp_from_int(input, w, u, 0u8, w, mut local) }
+    let a = fp_input(input, w, mut local)
+    let x = fp_read(a, w)
+    if !one {
+        if fp_nan(a, w) {
+            if op != 13u8 || u || (a & fp_quiet(w)) == 0u64 { local.fpsr = local.fpsr | FP_IOC }
+            return 0u64
+        }
+        let cond = if op == 12u8 { if u { x >= 0.0 } else { x > 0.0 } }
+            else if op == 13u8 { if u { x <= 0.0 } else { x == 0.0 } }
+            else { x < 0.0 }
+        return if cond { lane_mask(w.to_u64()) } else { 0u64 }
+    }
+    if op == 13u8 { return fp_estimate(a, w, u, mut local) }
+    if op >= 10u8 && op <= 12u8 {
+        let mode = if op == 12u8 { 4u8 } else if op == 10u8 {
+            if alt { 1u8 } else { 0u8 }
+        } else { if alt { 3u8 } else { 2u8 } }
+        return fp_to_int(x, w, u, mode, mut local)
+    }
+    if fp_nan(a, w) { return fp_nan3(a, 0u64, 0u64, w, mut local) }
+    if op == 15u8 {
+        if !u { return fp_recip_exponent(a, w) }
+        return fp_root(a, w, mut local)
+    }
+    let mode = if u { if op == 8u8 { 4u8 } else { fp_rmode(local) } }
+        else if op == 8u8 { if alt { 1u8 } else { 0u8 } }
+        else { if alt { 3u8 } else { 2u8 } }
+    fp_round_lane(a, w, mode, u && op == 9u8 && !alt, 0u8, mut local)
+}
+
+fn vector_fp(mut st: GuestState, i: DecodedInsn, mut local: CpuLocal) -> bool {
+    let n = i.rn.to_u64()
+    let m = i.rm.to_u64()
+    let d = i.rd.to_u64()
+    let w = i.shift
+    let bits = w.to_u64()
+    let op = i.ra
+    let indexed = (i.raw & 0x1000000u32) != 0u32
+    let ubit = (i.raw & 0x20000000u32) != 0u32
+    let u = if indexed { op == 3u8 && !ubit } else { ubit }
+    let alt = if indexed { (i.raw & 0x4000u32) != 0u32 } else { (i.raw & 0x800000u32) != 0u32 }
+    let one = (i.raw & 0x10000u32) != 0u32
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let count = if i.is_64 { 128u64 / bits } else { 64u64 / bits }
+    let lanes = if scalar { 1u64 } else { count }
+    let lo = 0u64
+    let hi = 0u64
+    if i.op == .NeonFpReduce {
+        // Across-lane extrema use a balanced pairwise tree. In particular
+        // the order matters when two subtrees both contain NaNs.
+        let values: [u64; 8] = [0u64; 8]
+        let len = if scalar { 2u64 } else { lanes }
+        for j in 0..len { values[j] = lane_bits(st.v_lo[n], st.v_hi[n], bits, j) }
+        while len > 1u64 {
+            len = len / 2u64
+            for j in 0..len {
+                let x = values[2u64 * j]
+                let y = values[2u64 * j + 1u64]
+                values[j] = if op == 13u8 { fp_binary_lane(x, y, 0u64, w, 2u8, false, false, mut local) }
+                    else { fp_minmax(x, y, w, alt, op == 12u8, mut local) }
+            }
+        }
+        st.v_lo[d] = values[0]
+        st.v_hi[d] = 0u64
+        return true
+    }
+    let pair = i.op == .NeonFp && u && (op == 0u8 || op == 6u8 || (op == 2u8 && !alt))
+    if i.op == .NeonFp {
+        if (op == 1u8 && u) || (op == 3u8 && alt) || (op == 4u8 && !u && alt)
+            || (op == 5u8 && !u) || (op == 7u8 && alt && u) || (pair && scalar) { return false }
+    } else if one && (op == 14u8 || (op == 15u8 && (!alt || scalar == u))
+        || (op == 12u8 && alt) || (op == 8u8 && alt && u)) { return false }
+    for j in 0..lanes {
+        let r = if pair && j >= lanes / 2u64 { m } else { n }
+        let ix = if pair { (j * 2u64) % lanes } else { j }
+        let a = lane_bits(st.v_lo[r], st.v_hi[r], bits, ix)
+        let value = if i.op == .NeonFpUnary { fp_unary_lane(a, w, op, u, alt, one, mut local) }
+        else {
+            let b = if pair { lane_bits(st.v_lo[r], st.v_hi[r], bits, ix + 1u64) }
+                else { lane_bits(st.v_lo[m], st.v_hi[m], bits, if indexed { i.shift_amt.to_u64() } else { j }) }
+            let c = lane_bits(st.v_lo[d], st.v_hi[d], bits, j)
+            fp_binary_lane(a, b, c, w, op, u, alt, mut local)
+        }
+        let result = (value & lane_mask(bits)) << ((j * bits) & 63u64)
+        if j * bits < 64u64 { lo = lo | result } else { hi = hi | result }
+    }
+    st.v_lo[d] = lo
+    st.v_hi[d] = hi
+    true
+}

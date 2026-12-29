@@ -1,0 +1,214 @@
+namespace bloodx86sim
+
+fn backend_command() -> std.sys.Command needs { std.sys.Env } {
+    std.sys.command(std.sys.Env.var("BLOODX86SIM_BACKEND") ?? "x86sim")
+}
+
+fn cli_args(start: u64) -> Vec<str> needs { std.sys.Env } {
+    let args = Vec.new<str>()
+    let next = start
+    while true {
+        let .Some(arg) = std.sys.Env.arg(next) else { break }
+        args.push(arg)
+        next = next + 1u64
+    }
+    args
+}
+
+fn arg_at(args: Vec<str>, index: u64) -> str {
+    args.get_cloned(index) ?? ""
+}
+
+fn append_args(mut cmd: std.sys.Command, args: Vec<str>, start: u64) {
+    if start >= args.len() { return }
+    for i in start..args.len() { cmd.args.push(args[i].clone()) }
+}
+
+fn command_exit(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + number
+        .Unknown => 1u8
+    }
+}
+
+fn control_error(message: str, code: u8) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln("bloodx86sim: ${message}")
+    std.sys.Process.exit(code)
+}
+
+// Inherit all streams. In particular, MCP uses both stdin and stdout for
+// JSON-RPC, and recordings and pasteboard commands can carry binary data.
+fn execute(cmd: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Inherit
+            stdout: .Inherit
+            stderr: .Inherit
+            own_group: false
+            reset_sigpipe: true
+        })?
+        command_exit(child.wait()?)
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Cannot run ${cmd.program}. Check the executable path and permissions.")
+            127u8
+        }
+    }
+}
+
+// A final handoff keeps the caller's PID, terminal, signal delivery and
+// binary streams. In particular stopping a server or recorder by PID must
+// not leave a background child that is still serving or encoding.
+fn dispatch(cmd: std.sys.Command) needs { std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(path) = std.sys.which(cmd.program, .BinaryOnly) else {
+        control_error("cannot locate executable ${cmd.program}", 127u8)
+        return
+    }
+    let argv = Vec.new<str>()
+    argv.push(cmd.program.clone())
+    for item in cmd.args { argv.push(item.clone()) }
+    try {
+        std.sys.exec_replace(path, argv, std.sys.Env.snapshot())?
+    } catch {
+        _ => { control_error("cannot run ${cmd.program}. Check the executable path and permissions.", 127u8) }
+    }
+}
+
+fn run_command(move cmd: std.sys.Command, start: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    append_args(mut cmd, cli_args(start), 0u64)
+    std.sys.Process.exit(execute(cmd))
+}
+
+// Capture only finite machine-readable queries. Preserve a failing
+// backend's diagnostics and status instead of presenting an empty catalog.
+fn capture_query(move cmd: std.sys.Command) -> str needs { std.sys.Process, std.sys.Stdio } {
+    cmd.stderr = .Inherit
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        _ => {
+            control_error("cannot run ${cmd.program}. Check the executable path and permissions.", 127u8)
+            return ""
+        }
+    }
+    let code = command_exit(output.status)
+    if code != 0u8 {
+        let _ = try { std.sys.Stdio.write_out(output.stdout)? } catch { _ => {} }
+        std.sys.Process.exit(code)
+    }
+    output.stdout
+}
+
+fn control_subcommand(sub: str) -> bool {
+    match sub {
+        "simctl" | "upstream" | "mcp" | "serve" | "hub" | "dev" | "devapp"
+        | "runtime" | "firmware" | "test" | "xctest" | "ax" | "inspect" | "net"
+        | "tool" | "xcodebuild" | "xcrun" | "xcresulttool" | "xccov" | "device"
+        | "start" | "stop" | "restart" | "pause" | "resume" | "recover" | "wait"
+        | "limits" | "saved" | "env" | "flow" | "walk" | "gpu" | "translator"
+        | "debug" | "profile" | "logs" | "ps" | "capture" | "record" | "compare"
+        | "snapshot" | "screenshot" | "tap" | "swipe" | "type" | "key" | "press"
+        | "install" | "uninstall" | "launch" | "terminate" | "listapps" | "spawn"
+        | "audio" | "motion" | "camera" | "bluetooth" | "nfc" | "haptics"
+        | "clock" | "arkit" | "documents" | "biometric" | "location" | "privacy"
+        | "app-state" | "appinfo" | "appswitcher" | "ax-action" | "ax-inspect" | "ax-audit"
+        | "bgtask" | "button" | "crown" | "diagnose" | "drag" | "erase" | "clone" | "expect"
+        | "fidelity" | "fill" | "find" | "fps" | "gamepad" | "get_app_container" | "getenv"
+        | "icloud_sync" | "install_app_data" | "io" | "keyboard" | "keychain" | "log" | "logverbose"
+        | "monitor" | "pair" | "unpair" | "pair_activate" | "pair_set" | "pbcopy" | "pbpaste"
+        | "pbsync" | "pidof" | "pointer" | "push" | "scroll" | "scroll-to" | "set-value" | "shake"
+        | "status_bar" | "trackpad" | "ui" | "upgrade" | "wait-for" | "long-press" | "openurl"
+        | "addmedia" | "timezone" | "locale" | "orientation" | "rotate" | "memwarn" | "home" | "lock"
+        | "open" | "view" | "account" | "ctl" | "version" | "--version" | "--phone" => true
+        _ => false
+    }
+}
+
+fn backend(sub: str) needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let action = std.sys.Env.arg(1u64) ?? ""
+    if sub == "simctl" || (sub == "xcrun" && action == "simctl") {
+        simctl(cli_args(if sub == "simctl" { 1u64 } else { 2u64 }))
+        return
+    }
+    if sub == "xccov" || (sub == "xcrun" && action == "xccov") {
+        if local_xccov(cli_args(if sub == "xccov" { 1u64 } else { 2u64 })) { return }
+    }
+    if (sub == "test" || sub == "xctest") && cli_args(1u64).contains("--minimum-coverage") {
+        gated_test(cli_args(1u64))
+        return
+    }
+    if sub == "ax" {
+        accessibility(cli_args(1u64))
+        return
+    }
+    let cmd = backend_command()
+    let start = 1u64
+    if sub == "upstream" {
+        if action == "" { cmd.args.push("--help") }
+    } else if sub == "xcrun" || sub == "xcodebuild" || sub == "xccov" {
+        cmd.args.push("tool")
+        if sub == "xccov" { cmd.args.push("xcrun") }
+        cmd.args.push(sub.clone())
+    } else if sub == "runtime" && action == "installed" {
+        if std.sys.Env.arg(2u64) is .Some(_) {
+            simctl(cli_args(0u64))
+            return
+        }
+        cmd.args.push("device")
+        cmd.args.push("runtimes")
+        start = 2u64
+    } else {
+        cmd.args.push(match sub {
+            "xctest" => "test"
+            "hub" => "serve"
+            _ => sub.clone()
+        })
+        if action == "booted" && (sub == "test" || sub == "xctest" || sub == "net" || sub == "inspect" || sub == "--phone") {
+            cmd.args.push(resolve_device(action))
+            start = 2u64
+        }
+    }
+    append_args(mut cmd, cli_args(start), 0u64)
+    dispatch(cmd)
+}
+
+fn ax_verb(action: str) -> str {
+    match action {
+        "snapshot" | "find" | "tap" | "long-press" | "type" | "fill" | "drag"
+        | "set-value" | "key" | "scroll" | "scroll-to" | "swipe" | "wait-for"
+        | "expect" | "app-state" | "press" | "open" | "keyboard" => action.clone()
+        "inspect" | "ax-inspect" => "ax-inspect"
+        "action" | "ax-action" => "ax-action"
+        "audit" | "ax-audit" => "ax-audit"
+        _ => ""
+    }
+}
+
+fn accessibility(args: Vec<str>) needs { std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let first = arg_at(args, 0u64)
+    if first == "help" || first == "-h" || first == "--help" {
+        write_line("ax [--phone DEVICE | DEVICE] [snapshot|inspect|audit|action|find|tap|long-press|type|fill|drag|set-value|key|scroll|scroll-to|swipe|wait-for|expect|app-state|press|open|keyboard] [ARGS...]")
+        return
+    }
+    let cmd = backend_command()
+    let index = 0u64
+    if first == "--phone" || (first != "" && !first.starts_with("-") && ax_verb(first) == "") {
+        index = if first == "--phone" { 2u64 } else { 1u64 }
+        let device = arg_at(args, index - 1u64)
+        if device == "" || device.starts_with("-") { control_error("ax requires a device after --phone", 2u8) }
+        cmd.args.push("--phone")
+        cmd.args.push(resolve_device(device))
+    }
+    let verb = arg_at(args, index)
+    if verb == "" || verb.starts_with("-") {
+        cmd.args.push("snapshot")
+    } else {
+        let action = ax_verb(verb)
+        if action == "" { control_error("unknown ax command ${verb}", 2u8) }
+        cmd.args.push(action)
+        index = index + 1u64
+    }
+    append_args(mut cmd, args, index)
+    dispatch(cmd)
+}

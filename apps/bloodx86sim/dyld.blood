@@ -1,0 +1,122 @@
+namespace bloodx86sim
+
+fn list_dyld(data: [u8]) needs { std.sys.Stdio } fails { a64_core.MachOError } {
+    let header = a64_core.parse_dyld_cache_header(data)?
+    for i in 0..header.images_count.to_u64() {
+        let (addr, path) = a64_core.dyld_image(data, header, i.to_u32())?
+        let offset = a64_core.dyld_file_offset(data, header, addr)?
+        match offset {
+            .Some(n) => write_line("${addr}\t${n}\t${path}")
+            .None => write_line("${addr}\t-\t${path}")
+        }
+    }
+}
+
+fn cmd_dyld(path: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let ok = try {
+        let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        let valid = try {
+            list_dyld(file.view_of())?
+            true
+        } catch { _ => false }
+        file.close()?
+        valid
+    } catch { _ => false }
+    if !ok {
+        write_line("cannot map or parse dyld cache")
+        std.sys.Process.exit(1u8)
+    }
+}
+
+// Worker for tools/dyld_aot.py. Keep bounded memory even for large __TEXT
+// segments. Unsupported words are gaps for the runtime interpreter.
+fn cmd_shard() needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let input = std.sys.Env.arg(2u64) ?? ""
+    let offset = std.num.parse_u64(std.sys.Env.arg(3u64) ?? "") ?? 0xffffffffffffffffu64
+    let size = std.num.parse_u64(std.sys.Env.arg(4u64) ?? "") ?? 0u64
+    let pc = std.num.parse_u64(std.sys.Env.arg(5u64) ?? "") ?? 0u64
+    let key = std.num.parse_u64(std.sys.Env.arg(6u64) ?? "") ?? 0u64
+    let output = std.sys.Env.arg(7u64) ?? ""
+    let mode = std.sys.Env.arg(8u64) ?? "all"
+    let plan = std.sys.Env.arg(9u64) ?? ""
+    if input == "" || output == "" || output == input || key == 0u64 || size == 0u64 || size > 262144u64 ||
+        (mode != "all" && mode != "hot") || (mode == "hot" && plan == "") ||
+        pc > 0xffffffffffffffffu64 - size || (size | pc | offset) % 4u64 != 0u64 {
+        write_line("aot shard CACHE OFFSET SIZE PC KEY OUTPUT")
+        std.sys.Process.exit(2u8)
+        return
+    }
+    try {
+        let targets = if plan == "" { Vec.new<u8>() } else { std.sys.Fs.read(plan)? }
+        let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(input))?
+        let buf = file.view_of()
+        if offset > buf.len || size > buf.len - offset {
+            file.close()?
+            std.sys.Process.exit(2u8)
+            return
+        }
+        let bytes = buf[offset..(offset + size)]
+        let builder = x64_jit.AotBuilder.new(key, pc, size)
+        let cursor = 0u64
+        let skipped = 0u64
+        // First compile observed entry points. They may be in the middle
+        // of a linear decode from a different branch.
+        let seen = std.Map.new<u64, u32>()
+        if plan != "" {
+            if targets.len() > size * 2u64 || targets.len() % 8u64 != 0u64 {
+                file.close()?
+                std.sys.Process.exit(2u8)
+                return
+            }
+            for i in 0..(targets.len() / 8u64) {
+                let target = a64_core.mem_read_u64(targets, i * 8u64) ?? size
+                if target >= size || (target & 3u64) != 0u64 || (seen.get(target) ?? 0xffffffffu32) != 0xffffffffu32 {
+                    file.close()?
+                    std.sys.Process.exit(2u8)
+                    return
+                }
+                let n = builder.add_at(bytes, target, pc + target, 64u32)
+                let _ = seen.insert(target, n)
+                if n == 0u32 && mode == "hot" { skipped = skipped + 1u64 }
+            }
+        }
+        while mode == "all" && cursor < size {
+            let already = seen.get(cursor) ?? 0xffffffffu32
+            let n = if already != 0xffffffffu32 { already } else {
+                builder.add_at(bytes, cursor, pc + cursor, 64u32)
+            }
+            if n == 0u32 {
+                skipped = skipped + 1u64
+                cursor = cursor + 4u64
+            } else {
+                cursor = cursor + n.to_u64() * 4u64
+            }
+        }
+        file.close()?
+        let image = builder.finish()
+        std.sys.Fs.write_atomic(output, image.view_of())?
+        write_line("${skipped}")
+    } catch {
+        _ => {
+            write_line("failed to compile cache shard")
+            std.sys.Process.exit(1u8)
+        }
+    }
+}
+
+// Keep the Python orchestration next to the installed binary. The worker
+// locates this same CLI and delegates each bounded translation to Blood.
+fn cmd_catalog_worker() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let script = try {
+        std.path.join(std.path.parent(std.sys.Fs.read_link("/proc/self/exe")?)?, "dyld_aot.py")
+    } catch {
+        _ => {
+            write_line("cannot locate dyld_aot.py next to bloodx86sim")
+            std.sys.Process.exit(127u8)
+            return
+        }
+    }
+    let cmd = std.sys.command("python3")
+    cmd.args.push(script)
+    run_command(move cmd, 2u64)
+}

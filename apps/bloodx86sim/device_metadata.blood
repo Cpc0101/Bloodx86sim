@@ -1,0 +1,125 @@
+namespace bloodx86sim
+
+fn device_metadata(dir: str) -> str needs { std.sys.Fs } {
+    if !dir.starts_with("/") { return "" }
+    let file = std.path.join(dir, "sim.env")
+    try {
+        if std.sys.Fs.stat(dir)?.kind != .Dir || std.sys.Fs.stat(file)?.kind != .File { return "" }
+        std.sys.Fs.read_text(file)?
+    } catch { _ => "" }
+}
+
+fn metadata_field(metadata: str, key: str) -> str {
+    let prefix = "${key}="
+    for line in metadata.lines() {
+        if line.starts_with(prefix) {
+            let value = line[prefix.len()..line.len()].clone()
+            return value.trim()
+        }
+    }
+    ""
+}
+
+fn backend_devices() -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cmd = backend_command()
+    cmd.args.push("device")
+    cmd.args.push("list")
+    cmd.args.push("--json")
+    catalog_rows(backend_json(cmd), "phones")
+}
+
+// xcrun's catalog deliberately omits unavailable devices. Keep those
+// profiles visible, preserving the canonical rows for installed devices.
+fn all_devices(catalog: std.json.Value) -> Map<str, Vec<std.json.Value>> needs {
+    std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs
+} {
+    let devices = catalog_devices(catalog)
+    let known = Set.new<str>()
+    let paths = Set.new<str>()
+    for key in devices.keys_view() {
+        let .Some(rows) = devices.get_view(key) else { continue }
+        for row in rows {
+            let _ = known.insert(sim_ctl.json_string(row, "udid"))
+            let _ = paths.insert(sim_ctl.json_string(row, "dataPath"))
+        }
+    }
+    for phone in backend_devices() {
+        if sim_ctl.json_string(phone, "kind") != "simulator" { continue }
+        let dir = sim_ctl.json_string(phone, "path")
+        let data = std.path.join(dir, "data")
+        if paths.contains(data) { continue }
+        let metadata = device_metadata(dir)
+        let udid = metadata_field(metadata, "SIMULATOR_UDID")
+        if udid == "" || udid.starts_with("-") || !known.insert(udid.clone()) { continue }
+        let os = sim_ctl.json_string(phone, "os")
+        let label = if os.contains("/") || os == "" { "Unavailable" } else { os.replace(".", "-").replace(" ", "-") }
+        let runtime = "com.apple.CoreSimulator.SimRuntime.${label}"
+        let state = match sim_ctl.json_string(phone, "state") {
+            "running" | "unresponsive" => "Booted"
+            "starting" => "Booting"
+            "stopping" => "Shutting Down"
+            "off" => "Shutdown"
+            _ => "Unavailable"
+        }
+        let device_type = metadata_field(metadata, "SIMULATOR_DEVICE_TYPE_IDENTIFIER")
+        let reason = sim_ctl.json_string(phone, "unavailable")
+        // An absent availability flag in an unknown schema cannot justify
+        // selecting a profile for a later "delete unavailable" operation.
+        let .Some(installed) = (phone.get("installed") ?? std.json.Value.Null).as_bool() else { continue }
+        let row = std.json.object()
+        row.push("name", .Str(sim_ctl.json_string(phone, "name")))
+        row.push("state", .Str(state))
+        row.push("udid", .Str(udid))
+        row.push("dataPath", .Str(data))
+        row.push("logPath", .Str(std.path.join(dir, "data/var/log")))
+        row.push("deviceTypeIdentifier", .Str(if device_type != "" { device_type } else {
+            sim_ctl.type_identifier(sim_ctl.json_string(phone, "model"))
+        }))
+        row.push("isAvailable", .Bool(installed && reason == ""))
+        if reason != "" || !installed {
+            row.push("availabilityError", .Str(if reason != "" { reason } else { "runtime not installed" }))
+        }
+        let entries = devices.remove(runtime) ?? Vec.new<std.json.Value>()
+        entries.push(row.finish())
+        devices.insert(runtime, move entries)
+    }
+    devices
+}
+
+// x86Sim keeps the display name in <device>/name. Use its resolver and
+// current set before updating that one file. The UDID, folder, data and
+// pairing records must remain stable through a rename.
+fn rename_device(device: str, requested: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let name = requested.trim()
+    if name == "" || name.len() > 255u64 || name.starts_with("-") || name.contains("/") {
+        control_error("invalid device display name", 2u8)
+    }
+    for code in requested.chars() {
+        if code < 32u32 || code == 127u32 { control_error("invalid control character in device name", 2u8) }
+    }
+    let cmd = backend_command()
+    cmd.args.push("device")
+    cmd.args.push("path")
+    cmd.args.push(device.clone())
+    let dir = capture_query(move cmd).trim()
+    let confirmed = false
+    for row in backend_devices() {
+        let path = sim_ctl.json_string(row, "path")
+        if path == dir && sim_ctl.json_string(row, "kind") == "simulator" { confirmed = true }
+        if path != dir && sim_ctl.json_string(row, "name") == name {
+            control_error("a device already has that name", 1u8)
+        }
+    }
+    if !confirmed || metadata_field(device_metadata(dir), "SIMULATOR_UDID") == "" {
+        control_error("cannot confirm the selected simulator's identity", 1u8)
+        return
+    }
+    let path = std.path.join(dir, "name")
+    try {
+        if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind != .File {
+            control_error("expected a regular file for the device name", 1u8)
+            return
+        }
+        std.sys.Fs.write_atomic(path, "${name}\n")?
+    } catch { _ => { control_error("cannot write device display name", 1u8) } }
+}

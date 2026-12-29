@@ -1,0 +1,70 @@
+namespace a64_core
+
+test "structure transfers validate the complete range before changing state" {
+    let st = GuestState.new()
+    let mem = std.bytes.Bytes.zeroed(8192u64)
+    let pages = [7u8, 0u8]
+    let base = 0xab00000000000fe0u64
+    st.x[1] = base
+    st.v_lo[31] = 0xffffffffffffffffu64
+    st.v_hi[0] = 12345u64
+    mem.put_u32_le(0u64, 0x4c9f003fu32) // ST4 {V31.16B, V0..V2.16B}, [X1], #64
+    let stored = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 1u64, pages)
+    assert stored == 0u64
+    assert st.exit_reason == EXIT_FAULT
+    assert st.exit_imm == 4064u64
+    assert st.x[1] == base
+    assert st.pc == 0u64
+    assert (mem_read_u64(mem.view_of(), 4064u64) ?? 1u64) == 0u64
+
+    mem.put_u32_le(0u64, 0x4cdf003fu32) // LD4, same list and writeback
+    let loaded = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 1u64, pages)
+    assert loaded == 0u64
+    assert st.v_lo[31] == 0xffffffffffffffffu64
+    assert st.v_hi[0] == 12345u64
+    assert st.x[1] == base
+
+    st.exit_reason = EXIT_NONE
+    pages[1] = READ
+    mem.put_u64_le(4064u64, 0x0807060504030201u64)
+    let ok = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 1u64, pages)
+    assert ok == 1u64
+    assert st.pc == 4u64
+    assert st.x[1] == base + 64u64
+    assert st.v_lo[31] == 0x501u64
+    assert st.v_lo[0] == 0x602u64
+    assert st.v_hi[0] == 0u64
+}
+
+test "single lane and replicate use one element per register at end of memory" {
+    let st = GuestState.new()
+    let mem = std.bytes.Bytes.zeroed(64u64)
+    mem.put_u32_le(0u64, 0x0dff903fu32) // LD2 {V31.S, V0.S}[1], [X1], #8
+    mem.put_u32_le(4u64, 0x4dffc83fu32) // LD2R {V31.4S, V0.4S}, [X1], #8
+    mem.put_u64_le(56u64, 0x12345678fedcba98u64)
+    st.v_lo[31] = 0xffffffffffffffffu64
+    st.v_hi[0] = 12345u64
+    st.x[1] = 56u64
+    let step = interp_block(mut st, mut mem.slice_mut(0u64, 64u64), 1u64)
+    assert step == 1u64
+    assert st.v_lo[31] == 0xfedcba98ffffffffu64
+    assert st.v_lo[0] == 0x1234567800000000u64
+    assert st.v_hi[0] == 12345u64
+    assert st.x[1] == 64u64
+    st.x[1] = 56u64
+    let repl = interp_block(mut st, mut mem.slice_mut(0u64, 64u64), 1u64)
+    assert repl == 1u64
+    assert st.v_lo[31] == 0xfedcba98fedcba98u64
+    assert st.v_hi[31] == st.v_lo[31]
+    assert st.v_lo[0] == 0x1234567812345678u64
+    assert st.v_hi[0] == st.v_lo[0]
+    assert st.x[1] == 64u64
+}
+
+test "unallocated Advanced SIMD structure encodings" {
+    assert decode(0x0c407c20u32).op == .NeonStructure // LD1 {V0.1D}
+    assert decode(0x0c400c20u32).op == .Unknown // LD4 with Q=0 and size=3
+    assert decode(0x0c417020u32).op == .Unknown // no post-index with Rm != 0
+    assert decode(0x0d00c020u32).op == .Unknown // replicate store
+    assert decode(0x0d405420u32).op == .Unknown // reserved size bits
+}

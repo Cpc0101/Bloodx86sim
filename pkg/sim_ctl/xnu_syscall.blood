@@ -190,7 +190,19 @@ pub fn run_macho_bytes(
     macho_raw: [u8]
     jit_threshold: u32
     live_stdio: bool
-) -> (MachORunResult, std.bytes.Bytes) needs { std.sys.Stdio, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } fails { a64_core.MachOError, x64_jit.SlabError } {
+) -> (MachORunResult, std.bytes.Bytes) needs { std.sys.Stdio, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } fails { a64_core.MachOError, x64_jit.SlabError, x64_jit.AotError } {
+    let trace = std.bytes.Bytes.with_capacity(0u64)
+    run_macho_cached(macho_raw, jit_threshold, live_stdio, "", false, mut trace)?
+}
+
+pub fn run_macho_cached(
+    macho_raw: [u8]
+    jit_threshold: u32
+    live_stdio: bool
+    cache_path: str
+    profile: bool
+    mut trace: std.bytes.Bytes
+) -> (MachORunResult, std.bytes.Bytes) needs { std.sys.Stdio, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } fails { a64_core.MachOError, x64_jit.SlabError, x64_jit.AotError } {
     let img = a64_core.parse_macho64(macho_raw)?
     let mem_size: u64 = 2u64 * 1024u64 * 1024u64 // 2 MiB flat guest address space (stack + code + mmap heap)
     let guest_mem = std.bytes.Bytes.zeroed(mem_size)
@@ -198,17 +210,40 @@ pub fn run_macho_bytes(
     let entry_pc = a64_core.load_macho_into(img, macho_raw, mut guest_mem.slice_mut(0u64, mem_size), load_base)?
 
     let eng = x64_jit.JitEngine.create(1024u64 * 1024u64, 12u32, jit_threshold)?
+    if profile {
+        trace.push_u64_le(macho_key(macho_raw))
+    }
+    if cache_path.len() != 0u64 {
+        try {
+            let _ = eng.load_aot_file(cache_path, macho_key(macho_raw))?
+        } catch {
+            err => {
+                eng.destroy()
+                fail err
+            }
+        }
+    }
     let st = a64_core.GuestState.new()
     st.pc = entry_pc
     st.sp = mem_size - 4096u64
     let env = XnuEnv.new(0x100000u64, mem_size - 65536u64, live_stdio)
 
-    let exit_code: i32 = 0i32
+    let exit_code: i32 = -1i32
     let total_blocks: u64 = 0u64
     let rounds: u64 = 0u64
     while rounds < 10000u64 {
         rounds = rounds + 1u64
-        let ran = eng.run(mut st, mut guest_mem.slice_mut(0u64, mem_size), 0u64, 10000u64)?
+        // Sample individual dispatches while profiling. Bound the trace to
+        // 1 MiB and retain the same 10,000-block execution budget per round.
+        let ran = 0u64
+        while ran < 10000u64 {
+            let sample = profile && trace.len() < 1048576u64
+            if sample { trace.push_u64_le(st.pc) }
+            let limit = if sample { 1u64 } else { 10000u64 - ran }
+            let n = eng.run(mut st, mut guest_mem.slice_mut(0u64, mem_size), 0u64, limit)?
+            ran = ran + n
+            if n == 0u64 || st.exit_reason != a64_core.EXIT_NONE { break }
+        }
         total_blocks = total_blocks + ran
         if st.exit_reason == a64_core.EXIT_SVC {
             match handle_xnu_syscall(mut env, mut st, mut guest_mem.slice_mut(0u64, mem_size)) {

@@ -1,0 +1,104 @@
+namespace a64_core
+
+@inline(always)
+@overflow(wrap)
+pub fn extend_reg(value: u64, option: u8) -> u64 {
+    let bits = 8u8 << (option & 3u8)
+    if option >= 4u8 { sign_extend(value, bits).to_u64() }
+    else { value & (0xffffffffffffffffu64 >> (64u8 - bits).to_u64()) }
+}
+
+// High half of the full 128-bit product, using 32-bit limbs. For signed
+// operands, correct the unsigned product by the two sign-extension terms.
+@overflow(wrap)
+fn mul_high(x: u64, y: u64, signed: bool) -> u64 {
+    let xl = x & 0xffffffffu64
+    let yl = y & 0xffffffffu64
+    let xh = x >> 32u64
+    let yh = y >> 32u64
+    let middle = xh * yl + ((xl * yl) >> 32u64)
+    let carry = ((middle & 0xffffffffu64) + xl * yh) >> 32u64
+    let high = xh * yh + (middle >> 32u64) + carry
+    if signed && x >> 63u64 != 0u64 { high = high - y }
+    if signed && y >> 63u64 != 0u64 { high = high - x }
+    high
+}
+
+// Implements AddWithCarry for both ADC and SBC and their ordinary
+// two-operand aliases. Subtraction inverts the second operand.
+@overflow(wrap)
+fn alu(mut st: GuestState, x: u64, y: u64, sub: bool, carry: bool, flags: bool, wide: bool) -> u64 {
+    let mask = if wide { 0xffffffffffffffffu64 } else { 0xffffffffu64 }
+    let sign = (mask >> 1u64) + 1u64
+    let a = x & mask
+    let b = if sub { (y & mask) ^ mask } else { y & mask }
+    let result = (a + b + (if carry { 1u64 } else { 0u64 })) & mask
+    if flags {
+        st.set_flags_logic(result, wide)
+        if result < a || (result == a && carry) { st.nzcv = st.nzcv | FLAG_C }
+        if ((a ^ result) & (b ^ result) & sign) != 0u64 { st.nzcv = st.nzcv | FLAG_V }
+    }
+    result
+}
+
+@overflow(wrap)
+fn integer_op(mut st: GuestState, i: DecodedInsn) {
+    let x = st.get_x(i.rn)
+    let y = st.get_x(i.rm)
+    let width = if i.is_64 { 64u64 } else { 32u64 }
+    let mask = 0xffffffffffffffffu64 >> (64u64 - width)
+    let value = 0u64
+    match i.op {
+        .BicReg | .BicsReg | .EonReg => {
+            let other = apply_shift(y, i.shift, i.shift_amt, i.is_64) ^ mask
+            value = if i.op == .EonReg { x ^ other } else { x & other }
+            if i.op == .BicsReg { st.set_flags_logic(value & mask, i.is_64) }
+        }
+        .Adc | .Adcs | .Sbc | .Sbcs => {
+            let carry = (st.nzcv & FLAG_C) != 0u64
+            value = alu(mut st, x, y, i.op == .Sbc || i.op == .Sbcs, carry, i.op == .Adcs || i.op == .Sbcs, i.is_64)
+        }
+        .AddExt | .AddsExt | .SubExt | .SubsExt => {
+            let left = st.get_x_or_sp(i.rn)
+            let right = extend_reg(y, i.shift) << i.shift_amt.to_u64()
+            let flags = i.op == .AddsExt || i.op == .SubsExt
+            let sub = i.op == .SubExt || i.op == .SubsExt
+            value = alu(mut st, left, right, sub, sub, flags, i.is_64)
+            if !flags {
+                st.set_x_or_sp(i.rd, value)
+                return
+            }
+        }
+        .Ccmp | .Ccmn => {
+            if st.cond_holds(i.ra) {
+                let other = if i.shift != 0u8 { i.rm.to_u64() } else { y }
+                let sub = i.op == .Ccmp
+                let _ = alu(mut st, x, other, sub, sub, true, i.is_64)
+            } else {
+                st.nzcv = i.imm.to_u64()
+            }
+            return
+        }
+        .Bfm => {
+            let r = i.shift.to_u64()
+            let s = i.shift_amt.to_u64()
+            let dest = if r > s { width - r } else { 0u64 }
+            let shift = if r > s { 0u64 } else { r }
+            let field = (0xffffffffffffffffu64 >> (63u64 - s + shift)) << dest
+            value = (st.get_x(i.rd) & (mask ^ field)) | (((x >> shift) << dest) & field)
+        }
+        .Extr => {
+            let n = i.shift_amt.to_u64()
+            value = if n == 0u64 { y } else { ((y & mask) >> n) | (x << (width - n)) }
+        }
+        .Smaddl | .Smsubl | .Umaddl | .Umsubl => {
+            let ext = if i.op == .Smaddl || i.op == .Smsubl { 6u8 } else { 2u8 }
+            let product = extend_reg(x, ext) * extend_reg(y, ext)
+            let addend = st.get_x(i.ra)
+            value = if i.op == .Smsubl || i.op == .Umsubl { addend - product } else { addend + product }
+        }
+        .Smulh | .Umulh => { value = mul_high(x, y, i.op == .Smulh) }
+        _ => {}
+    }
+    st.set_x(i.rd, value & mask)
+}

@@ -14,6 +14,10 @@ test "parse x86sim.env config and placement table" {
     assert pt.entries.len() == 2u64
     assert pt.entries[0u64].fixed_addr == 0x1c0004000u64
     assert pt.hash != 0u64
+    let current = parse_placement_table("2ac000000 38000 228256 1791622280 Applications/My  Demo.app/My Demo\n0x10000000000000000 overflow\n")
+    assert current.entries.len() == 1u64
+    assert current.entries[0u64].fixed_addr == 0x2ac000000u64
+    assert current.entries[0u64].path == "Applications/My  Demo.app/My Demo"
 }
 
 test "AOT hot-block planner prioritizes resident boot code over transient apps" {

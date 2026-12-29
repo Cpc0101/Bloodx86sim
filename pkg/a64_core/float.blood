@@ -1,0 +1,288 @@
+namespace a64_core
+
+@inline(always)
+fn fp_read(raw: u64, width: u8) -> f64 {
+    if width == 64u8 { std.f64.from_bits(raw) }
+    else if width == 32u8 { std.f32.from_bits((raw & 0xffffffffu64).to_u32()).to_f64() }
+    else { std.f16.from_bits((raw & 65535u64).to_u16()).to_f64() }
+}
+
+@inline(always)
+fn fp_default_nan(width: u8) -> u64 {
+    if width == 64u8 { 0x7ff8000000000000u64 }
+    else if width == 32u8 { 0x7fc00000u64 }
+    else { 0x7e00u64 }
+}
+
+@inline(always)
+fn fp_quiet(width: u8) -> u64 {
+    if width == 64u8 { 0x8000000000000u64 }
+    else if width == 32u8 { 0x400000u64 }
+    else { 0x200u64 }
+}
+
+fn fp_nan(raw: u64, width: u8) -> bool {
+    let value = raw & lane_mask(width.to_u64() - 1u64)
+    value > (fp_default_nan(width) ^ fp_quiet(width))
+}
+
+// Return zero when no NaN wins. Signalling inputs have priority and are
+// quieted. The sign and payload of a selected quiet NaN are preserved.
+fn fp_nan3(a: u64, b: u64, c: u64, width: u8, mut local: CpuLocal) -> u64 {
+    let quiet = fp_quiet(width)
+    let bits = [a, b, c]
+    let first = 0u64
+    for x in bits {
+        if !fp_nan(x, width) { continue }
+        if first == 0u64 { first = x }
+        if (x & quiet) == 0u64 {
+            local.fpsr = local.fpsr | 1u32
+            first = x | quiet
+            break
+        }
+    }
+    if first != 0u64 && (local.fpcr & 0x02000000u32) != 0u32 { fp_default_nan(width) }
+    else { first & lane_mask(width.to_u64()) }
+}
+
+@inline(always)
+fn fp_rmode(local: CpuLocal) -> u8 {
+    ((local.fpcr >> 22u32) & 3u32).to_u8()
+}
+
+fn fp_round(x: f64, mode: u8) -> f64 {
+    match mode {
+        0u8 => std.f64.round_ties_even(x)
+        1u8 => std.f64.ceil(x)
+        2u8 => std.f64.floor(x)
+        3u8 => std.f64.trunc(x)
+        _ => std.f64.round(x)
+    }
+}
+
+fn fp_compare(left: u64, right: u64, w: u8, signal: bool, mut local: CpuLocal) -> u64 {
+    let a = fp_input(left, w, mut local)
+    let b = fp_input(right, w, mut local)
+    if fp_nan(a, w) || fp_nan(b, w) {
+        if signal { local.fpsr = local.fpsr | FP_IOC }
+        let _ = fp_nan3(a, b, 0u64, w, mut local)
+        return FLAG_C | FLAG_V
+    }
+    let x = fp_read(a, w)
+    let y = fp_read(b, w)
+    if x < y { FLAG_N } else if x == y { FLAG_Z | FLAG_C } else { FLAG_C }
+}
+
+fn fp_minmax(left: u64, right: u64, width: u8, minimum: bool, number: bool, mut local: CpuLocal) -> u64 {
+    let a = fp_input(left, width, mut local)
+    let b = fp_input(right, width, mut local)
+    let quiet = fp_quiet(width)
+    if number {
+        if fp_nan(a, width) && (a & quiet) != 0u64 && !fp_nan(b, width) { return b }
+        if fp_nan(b, width) && (b & quiet) != 0u64 && !fp_nan(a, width) { return a }
+    }
+    let nan = fp_nan3(a, b, 0u64, width, mut local)
+    if nan != 0u64 { return nan }
+    let x = fp_read(a, width)
+    let y = fp_read(b, width)
+    if x == y { return if minimum { a | b } else { a & b } }
+    if (x < y) == minimum { a } else { b }
+}
+
+// Expand the eight-bit immediate as sign, a complemented/repeated exponent
+// bit, two exponent bits and four high fraction bits.
+fn fp_imm(imm: u64, width: u8) -> u64 {
+    let w = width.to_u64()
+    let fraction = if w == 16u64 { 10u64 } else if w == 32u64 { 23u64 } else { 52u64 }
+    let e = (imm >> 6u64) & 1u64
+    let exponent = if e == 1u64 { lane_mask(w - 2u64 - fraction) & 0xfffffffffffffffcu64 }
+        else { 1u64 << (w - 2u64 - fraction) }
+    ((imm >> 7u64) << (w - 1u64)) | (exponent << fraction) | ((imm & 63u64) << (fraction - 4u64))
+}
+
+@overflow(wrap)
+fn fp_to_int(x: f64, bits: u8, unsigned: bool, mode: u8, mut local: CpuLocal) -> u64 {
+    if std.f64.is_nan(x) {
+        local.fpsr = local.fpsr | FP_IOC
+        return 0u64
+    }
+    let rounded = fp_round(x, mode)
+    let mask = lane_mask(bits.to_u64())
+    let high = if unsigned { mask } else { mask >> 1u64 }
+    let low = if unsigned { 0u64 } else { high + 1u64 }
+    let limit = if unsigned && bits == 64u8 { 18446744073709551616.0 }
+        else { (high + 1u64).to_f64() }
+    if rounded >= limit || rounded < -low.to_f64() {
+        local.fpsr = local.fpsr | FP_IOC
+        return if rounded >= limit { high } else { low }
+    }
+    if rounded != x { local.fpsr = local.fpsr | FP_IXC }
+    if unsigned { rounded.to_u64() } else { rounded.to_i64().to_u64() & mask }
+}
+
+@inline(always)
+fn fp_fraction(w: u8) -> u64 {
+    if w == 64u8 { 52u64 } else if w == 32u8 { 23u64 } else { 10u64 }
+}
+
+fn fp_convert_mode(input: u64, src: u8, dst: u8, mode: u8, mut local: CpuLocal) -> u64 {
+    let a = if src == 16u8 { input } else { fp_input(input, src, mut local) }
+    let alt = (local.fpcr & 0x04000000u32) != 0u32
+    let other = (a & (fp_sign(src) - 1u64)) >= fp_inf(src)
+    if !other || (src == 16u8 && alt) {
+        return fp_encode(fp_unpack(a, src), dst, fp_fraction(dst), mode, true, mut local)
+    }
+    let sign = (a >> (src.to_u64() - 1u64)) << (dst.to_u64() - 1u64)
+    if dst == 16u8 && alt {
+        local.fpsr = local.fpsr | FP_IOC
+        return if fp_nan(a, src) { sign } else { sign | 0x7fffu64 }
+    }
+    if !fp_nan(a, src) { return sign | fp_inf(dst) }
+    let nan = fp_nan3(a, 0u64, 0u64, src, mut local)
+    let nan_sign = (nan >> (src.to_u64() - 1u64)) << (dst.to_u64() - 1u64)
+    let payload = (nan & lane_mask(fp_fraction(src))) << (64u64 - fp_fraction(src))
+    nan_sign | fp_default_nan(dst) | (payload >> (64u64 - fp_fraction(dst)))
+}
+
+fn fp_convert(a: u64, src: u8, dst: u8, mut local: CpuLocal) -> u64 {
+    fp_convert_mode(a, src, dst, fp_rmode(local), mut local)
+}
+
+fn fp_bfloat(input: u64, mut local: CpuLocal) -> u64 {
+    let a = fp_input(input, 32u8, mut local)
+    if fp_nan(a, 32u8) { return fp_nan3(a, 0u64, 0u64, 32u8, mut local) >> 16u64 }
+    if (a & 0x7fffffffu64) == fp_inf(32u8) { return a >> 16u64 }
+    fp_encode(fp_unpack(a, 32u8), 16u8, 7u64, fp_rmode(local), true, mut local)
+}
+
+fn fp_round_lane(input: u64, w: u8, mode: u8, exact: bool, bound: u8, mut local: CpuLocal) -> u64 {
+    let a = fp_input(input, w, mut local)
+    if bound == 0u8 && fp_nan(a, w) { return fp_nan3(a, 0u64, 0u64, w, mut local) }
+    let x = fp_read(a, w)
+    let number = fp_round(x, mode)
+    if bound != 0u8 {
+        let limit = fp_sign(bound).to_f64()
+        if std.f64.is_nan(x) || number < -limit || number >= limit {
+            local.fpsr = local.fpsr | FP_IOC
+            return fp_finish(fp_unpack(std.f64.to_bits(-limit), 64u8), w, mut local)
+        }
+    }
+    if exact && x != number { local.fpsr = local.fpsr | FP_IXC }
+    if x == number { return a }
+    if number == 0.0 { return a & fp_sign(w) }
+    fp_finish(fp_unpack(std.f64.to_bits(number), 64u8), w, mut local)
+}
+
+// FJCVTZS returns the low word of the integral part. Z indicates an
+// exact signed 32-bit result and distinguishes negative zero from zero.
+@overflow(wrap)
+fn fp_javascript(mut st: GuestState, i: DecodedInsn, mut local: CpuLocal) {
+    let a = fp_input(st.v_lo[i.rn.to_u64()], 64u8, mut local)
+    let x = fp_read(a, 64u8)
+    let val = 0u64
+    let exact = false
+    if std.f64.is_nan(x) || x >= 2147483648.0 || x <= -2147483649.0 {
+        local.fpsr = local.fpsr | FP_IOC
+        let v = fp_unpack(a, 64u8)
+        if v.exp < 84i64 {
+            val = if v.exp >= 62i64 { v.hi << (v.exp - 62i64).to_u64() }
+                else { v.hi >> (62i64 - v.exp).to_u64() }
+            if v.negative { val = 0u64 - val }
+        }
+    } else {
+        let rounded = std.f64.trunc(x)
+        val = rounded.to_i64().to_u64()
+        exact = x == rounded && a != fp_sign(64u8) && a == st.v_lo[i.rn.to_u64()]
+        if rounded != x { local.fpsr = local.fpsr | FP_IXC }
+    }
+    st.set_x(i.rd, val & 0xffffffffu64)
+    st.nzcv = if exact { FLAG_Z } else { 0u64 }
+}
+
+@inline(always)
+fn fp_scale(x: f64, amount: u8, down: bool) -> f64 {
+    let exp = if down { 1023u64 - amount.to_u64() } else { 1023u64 + amount.to_u64() }
+    x * std.f64.from_bits(exp << 52u64)
+}
+
+@overflow(wrap)
+fn scalar_fp(mut st: GuestState, i: DecodedInsn, mut local: CpuLocal) -> bool {
+    let w = i.shift
+    let sign = 1u64 << (w - 1u8).to_u64()
+    let mask = lane_mask(w.to_u64())
+    let a = st.v_lo[i.rn.to_u64()] & mask
+    let b = st.v_lo[i.rm.to_u64()] & mask
+    let raw = i.raw
+    let bits = 0u64
+    if (raw & 0xff000000u32) == 0x1f000000u32 {
+        let c = st.v_lo[i.ra.to_u64()] & mask
+        let neg = (raw & 0x200000u32) != 0u32
+        let sub = (raw & 0x8000u32) != 0u32
+        let left = if neg != sub { a ^ sign } else { a }
+        let addend = if neg { c ^ sign } else { c }
+        bits = fp_mac(left, b, addend, w, mut local)
+    } else if (raw & 0x5f201fe0u32) == 0x1e201000u32 {
+        bits = fp_imm(((raw >> 13u32) & 255u32).to_u64(), w)
+    } else if (raw & 0x5f200c00u32) == 0x1e200c00u32 {
+        bits = if st.cond_holds(((raw >> 12u32) & 15u32).to_u8()) { a } else { b }
+    } else if (raw & 0x5f200c00u32) == 0x1e200400u32 {
+        st.nzcv = if st.cond_holds(((raw >> 12u32) & 15u32).to_u8()) {
+            fp_compare(a, b, w, (raw & 16u32) != 0u32, mut local)
+        } else { ((raw & 15u32) << 28u32).to_u64() }
+        return true
+    } else if (raw & 0x5f203c00u32) == 0x1e202000u32 {
+        st.nzcv = fp_compare(a, if (raw & 8u32) != 0u32 { 0u64 } else { b }, w,
+            (raw & 16u32) != 0u32, mut local)
+        return true
+    } else if (raw & 0x5f207c00u32) == 0x1e204000u32 {
+        let op = ((raw >> 15u32) & 63u32).to_u8()
+        bits = match op {
+            0u8 => a
+            1u8 => a & (sign - 1u64)
+            2u8 => a ^ sign
+            3u8 => fp_unary_lane(a, w, 15u8, true, true, true, mut local)
+            4u8 => fp_convert(a, w, 32u8, mut local)
+            5u8 => fp_convert(a, w, 64u8, mut local)
+            6u8 => fp_bfloat(a, mut local)
+            7u8 => fp_convert(a, w, 16u8, mut local)
+            8u8 | 9u8 | 10u8 | 11u8 | 12u8 | 14u8 | 15u8 => {
+                let mode = if op >= 14u8 { fp_rmode(local) } else { op - 8u8 }
+                fp_round_lane(a, w, mode, op == 14u8, 0u8, mut local)
+            }
+            16u8 | 17u8 | 18u8 | 19u8 => {
+                let mode = if (op & 1u8) == 0u8 { 3u8 } else { fp_rmode(local) }
+                fp_round_lane(a, w, mode, true, if op < 18u8 { 32u8 } else { 64u8 }, mut local)
+            }
+            _ => return false
+        }
+    } else if (raw & 0x5f200c00u32) == 0x1e200800u32 {
+        let op = (raw >> 12u32) & 15u32
+        if op >= 4u32 && op < 8u32 {
+            bits = fp_minmax(a, b, w, (op & 1u32) != 0u32, op >= 6u32, mut local)
+        } else {
+            if op > 8u32 { return false }
+            let kind = if op == 1u32 { 7u8 } else if op == 2u32 || op == 3u32 { 2u8 } else { 3u8 }
+            bits = fp_binary_lane(a, b, 0u64, w, kind, kind != 2u8, op == 3u32, mut local)
+            if op == 8u32 { bits = bits ^ sign }
+        }
+    } else {
+        let code = ((raw >> 16u32) & 31u32).to_u8()
+        let intwidth = if i.is_64 { 64u8 } else { 32u8 }
+        let val = st.get_x(i.rn) & lane_mask(intwidth.to_u64())
+        let unsigned = (code & 1u8) != 0u8
+        if code == 30u8 { fp_javascript(mut st, i, mut local); return true }
+        if code == 6u8 { st.set_x(i.rd, a); return true }
+        if code == 7u8 { bits = val & mask }
+        else if code == 2u8 || code == 3u8 {
+            bits = fp_from_int(val, intwidth, unsigned, i.shift_amt, w, mut local)
+        } else if (code & 6u8) == 0u8 || code == 4u8 || code == 5u8 {
+            let mode = if code == 4u8 || code == 5u8 { 4u8 } else { code >> 3u8 }
+            let x = fp_read(fp_input(a, w, mut local), w)
+            st.set_x(i.rd, fp_to_int(fp_scale(x, i.shift_amt, false), intwidth, unsigned, mode, mut local))
+            return true
+        } else { return false }
+    }
+    st.v_lo[i.rd.to_u64()] = bits
+    st.v_hi[i.rd.to_u64()] = 0u64
+    true
+}

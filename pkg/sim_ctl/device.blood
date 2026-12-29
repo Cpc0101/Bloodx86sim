@@ -1,9 +1,8 @@
 namespace sim_ctl
 
-// Device Profile Catalog & Darling / metal2vulkan (mtlvk) Backend Bridge.
-//
-// Keeps per-phone state strictly isolated (own Darling prefix, own mtlvk Unix socket,
-// own systemd scope / cgroup, shared read-only .baot AOT image).
+// The profile planner describes optional per-device resource settings.
+// The actual boot goes through the configured x86Sim installation. It
+// chooses the runtime, Darling prefix and shared GPU helper for the user.
 
 @derive(Copy, Eq, Show)
 pub enum DeviceFamily {
@@ -40,8 +39,7 @@ pub struct DeviceInstance {
 
 @derive(Eq, Show)
 pub struct BackendPlan {
-    pub darling_cmd: str
-    pub mtlvk_cmd: str
+    pub launch: LaunchPlan
     pub env_pairs: Vec<(str, str)>
 }
 
@@ -88,11 +86,8 @@ pub fn build_backend_plan(cfg: SimConfig, dev: DeviceInstance) -> BackendPlan {
     envs.push(("X86SIM_KSM", if cfg.ksm_enabled { "1" } else { "0" }))
     envs.push(("BLOODX86_DEVICE_BUDGET_MB", "${dev.budget_mb}"))
 
-    let darling_cmd = "darling shell /usr/libexec/bloodx86_simhost --udid ${dev.udid} --model ${dev.model_id}"
-    let mtlvk_cmd = "${cfg.mtlvk_bin} --socket ${dev.mtlvk_socket} --device ${dev.udid}"
     BackendPlan {
-        darling_cmd
-        mtlvk_cmd
+        launch: launch_plan("x86sim", dev.udid)
         env_pairs: move envs
     }
 }

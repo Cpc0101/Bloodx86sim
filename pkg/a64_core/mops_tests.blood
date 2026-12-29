@@ -1,0 +1,122 @@
+namespace a64_core
+
+test "MOPS CPYF resumes a faulting main phase at the next uncommitted page" {
+    let mem = std.bytes.Bytes.zeroed(36864u64)
+    let pages = [EXEC, READ, READ, READ, READ, WRITE, WRITE, READ, WRITE]
+    let st = GuestState.new()
+    let local = CpuLocal.new()
+    local.width = 8u64
+    st.x[0] = 0xab00000000005000u64
+    st.x[1] = 0xcd00000000001000u64
+    st.x[2] = 12325u64
+    st.nzcv = FLAG_C | FLAG_N
+    mem.put_u32_le(0u64, 0x19010440u32) // CPYFP
+    mem.put_u32_le(4u64, 0x19410440u32) // CPYFM
+    mem.put_u32_le(8u64, 0x19810440u32) // CPYFE
+    for j in 0..1541u64 { mem.put_u64_le(4096u64 + 8u64 * j, j + 100u64) }
+    let pre = interp_context(mut st, mut mem.slice_mut(0u64, 36864u64), 1u64, pages, mut local)
+    assert pre == 1u64
+    assert st.x[0] == 0xab00000000008025u64
+    assert st.x[1] == 0xcd00000000004025u64
+    assert st.x[2].to_i64() == -8229i64
+    assert st.nzcv == 0u64
+    assert local.width == 0u64
+    let main = interp_context(mut st, mut mem.slice_mut(0u64, 36864u64), 1u64, pages, mut local)
+    assert main == 0u64
+    assert st.exit_reason == EXIT_FAULT
+    assert st.exit_imm == 28672u64
+    assert st.pc == 4u64
+    assert st.insn_count == 1u64
+    assert st.x[2].to_i64() == -4133i64
+    assert (mem_read_u64(mem.view_of(), 24576u64) ?? 0u64) == 612u64
+    assert (mem_read_u64(mem.view_of(), 28672u64) ?? 1u64) == 0u64
+    mem.put_u64_le(8192u64, 0u64) // a retry must not copy this page again
+    pages[7] = WRITE
+    st.exit_reason = EXIT_NONE
+    let resumed = interp_context(mut st, mut mem.slice_mut(0u64, 36864u64), 1u64, pages, mut local)
+    assert resumed == 1u64
+    assert st.x[2].to_i64() == -37i64
+    assert (mem_read_u64(mem.view_of(), 32768u64) ?? 1u64) == 0u64
+    let end = interp_context(mut st, mut mem.slice_mut(0u64, 36864u64), 1u64, pages, mut local)
+    assert end == 1u64
+    assert st.x[2] == 0u64
+    assert st.insn_count == 3u64
+    for j in 0..1541u64 {
+        assert (mem_read_u64(mem.view_of(), 20480u64 + 8u64 * j) ?? 0u64) == j + 100u64
+    }
+}
+
+test "MOPS CPY overlap copies backward across page boundaries" {
+    let mem = std.bytes.Bytes.zeroed(12288u64)
+    let st = GuestState.new()
+    st.x[0] = 4112u64
+    st.x[1] = 4096u64
+    st.x[2] = 5000u64
+    mem.put_u32_le(0u64, 0x1d010440u32) // CPYP
+    mem.put_u32_le(4u64, 0x1d410440u32) // CPYM
+    mem.put_u32_le(8u64, 0x1d810440u32) // CPYE
+    for j in 0..625u64 { mem.put_u64_le(4096u64 + 8u64 * j, 1000u64 + j) }
+    let pre = interp_block(mut st, mut mem.slice_mut(0u64, 12288u64), 1u64)
+    assert pre == 1u64
+    assert st.x[2] == 4096u64
+    let main = interp_block(mut st, mut mem.slice_mut(0u64, 12288u64), 1u64)
+    assert main == 1u64
+    assert st.x[2] == 4080u64
+    let end = interp_block(mut st, mut mem.slice_mut(0u64, 12288u64), 1u64)
+    assert end == 1u64
+    assert st.x[0] == 4112u64
+    assert st.x[1] == 4096u64
+    assert st.x[2] == 0u64
+    for j in 0..625u64 {
+        assert (mem_read_u64(mem.view_of(), 4112u64 + 8u64 * j) ?? 0u64) == j + 1000u64
+    }
+}
+
+test "MOPS SET checks permissions, flags, length and operand restrictions" {
+    let mem = std.bytes.Bytes.zeroed(8192u64)
+    let pages = [EXEC, READ]
+    let st = GuestState.new()
+    st.x[0] = 4096u64
+    st.x[1] = 0xabcdu64
+    st.x[2] = 17u64
+    st.nzcv = FLAG_C
+    mem.put_u32_le(0u64, 0x19c10440u32) // SETP
+    mem.put_u32_le(4u64, 0x19c14440u32) // SETM
+    mem.put_u32_le(8u64, 0x19c18440u32) // SETE
+    let denied = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 1u64, pages)
+    assert denied == 0u64
+    assert st.exit_imm == 4096u64
+    assert st.pc == 0u64
+    assert st.nzcv == FLAG_C
+    assert st.x[0] == 4096u64
+    assert st.x[2] == 17u64
+    pages[1] = WRITE
+    st.exit_reason = EXIT_NONE
+    let ran = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 3u64, pages)
+    assert ran == 3u64
+    assert st.x[0] == 4113u64
+    assert st.x[1] == 0xabcdu64
+    assert st.x[2] == 0u64
+    assert st.nzcv == 0u64
+    assert (mem_read_u64(mem.view_of(), 4096u64) ?? 0u64) == 0xcdcdcdcdcdcdcdcdu64
+    assert (mem_read_u64(mem.view_of(), 4112u64) ?? 0u64) == 0xcdu64
+    st.pc = 4u64
+    st.nzcv = FLAG_C
+    let bad = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 1u64, pages)
+    assert bad == 1u64
+    assert st.exit_reason == EXIT_UNIMPL
+    assert st.exit_imm == 0x19c14440u64
+    assert st.pc == 4u64
+    st.exit_reason = EXIT_NONE
+    st.pc = 0u64
+    st.x[0] = 4096u64
+    st.x[2] = 0xffffffffffffffffu64
+    let clamped = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 1u64, pages)
+    assert clamped == 1u64
+    assert st.x[0] == 0x8000000000000fffu64
+    assert st.x[2] == 0x8000000000001001u64
+    for word in [0x19010400u32, 0x1901045fu32, 0x191f0440u32, 0x190107e0u32, 0x19c00440u32,
+                 0x19c20440u32, 0x19c107e0u32, 0x19c1c440u32, 0x1dc10440u32] {
+        assert decode(word).op == .Unknown
+    }
+}

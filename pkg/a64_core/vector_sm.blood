@@ -1,0 +1,79 @@
+namespace a64_core
+
+// The four-byte substitution in SM4E and SM4EKEY. Each word of the table
+// contains eight consecutive values from the SM4 substitution table.
+fn sm4_substitute(x: u32) -> u32 {
+    let table: [u64; 32] = [
+        0xb73de1ccfee990d6u64, 0x052cfb28c214b616u64, 0xc304be2a769a672bu64, 0x99068649261344aau64,
+        0x7a98ef91f450429cu64, 0x62accfed430b5433u64, 0x95e808c9a91cb3e4u64, 0xa63f8f75fa94df80u64,
+        0xba1773f3fca70747u64, 0xa84f85e6193c5983u64, 0x8bda6471b2816b68u64, 0x359d56704b0febf8u64,
+        0xa2d158635e0e241eu64, 0x877821013b7c2225u64, 0x5227d39f574600d4u64, 0x9ec8c4a0e702364cu64,
+        0xb538c740d28abfeau64, 0xa11561f9cef2f7a3u64, 0x551a349ba45daee0u64, 0xe3b18cf5303293adu64,
+        0x60ca66822ee2f61du64, 0x6f4e530dab2329c0u64, 0x2f8efdde4537dbd5u64, 0x515b6c6d726aff03u64,
+        0x7fbcddbb92af1b8du64, 0xd85a101f415cd911u64, 0xbd7bcda58831c10au64, 0xb0b4e5b812d0742du64,
+        0x7e77960c4a976989u64, 0x84c66ec509f1b965u64, 0x204ddc3aec7df018u64, 0x4839cbd73e5fee79u64
+    ]
+    let result = 0u32
+    for j in 0..4u64 {
+        let shift = 8u32 * j.to_u32()
+        let index = ((x >> shift) & 255u32).to_u64()
+        let b = (table[index >> 3u64] >> ((index & 7u64) * 8u64)) & 255u64
+        result = result | (b.to_u32() << shift)
+    }
+    result
+}
+
+fn sm3_permute(x: u32) -> u32 {
+    x ^ rotr32(x, 17u32) ^ rotr32(x, 9u32)
+}
+
+@overflow(wrap)
+fn vector_sm(mut st: GuestState, i: DecodedInsn) -> bool {
+    let d = words32(st, i.rd)
+    let n = words32(st, i.rn)
+    let m = words32(st, i.rm)
+    let out = [0u32; 4]
+    let op = i.shift
+    if op == 0u8 {
+        let a = words32(st, i.ra)
+        out[3] = rotr32(rotr32(n[3], 20u32) + m[3] + a[3], 25u32)
+    } else if op <= 4u8 {
+        let f = if op == 2u8 { majority32(d[3], d[2], d[1]) }
+            else if op == 4u8 { choose32(d[3], d[2], d[1]) }
+            else { d[3] ^ d[2] ^ d[1] }
+        let t = d[0] + m[i.shift_amt.to_u64()] + f
+        if op <= 2u8 {
+            t = t + (n[3] ^ rotr32(d[3], 20u32))
+            out = [d[1], rotr32(d[2], 23u32), d[3], t]
+        } else {
+            t = t + n[3]
+            out = [d[1], rotr32(d[2], 13u32), d[3], t ^ rotr32(t, 23u32) ^ rotr32(t, 15u32)]
+        }
+    } else if op == 5u8 {
+        // Lane 3 depends on the new first word. SM3PARTW2 adds the
+        // contribution from the portion not available to SM3PARTW1.
+        for j in 0..4u64 {
+            let x = if j == 3u64 { out[0] } else { m[j + 1u64] }
+            out[j] = sm3_permute(d[j] ^ n[j] ^ rotr32(x, 17u32))
+        }
+    } else if op == 6u8 {
+        for j in 0..4u64 { out[j] = d[j] ^ n[j] ^ rotr32(m[j], 25u32) }
+        out[3] = out[3] ^ sm3_permute(rotr32(out[0] ^ d[0], 17u32))
+    } else {
+        let key = op == 7u8
+        let src = if key { m } else { n }
+        out = if key { n } else { d }
+        for j in 0..4u64 {
+            let word = sm4_substitute(out[1] ^ out[2] ^ out[3] ^ src[j])
+            let v = out[0] ^ word
+            if key { v = v ^ rotr32(word, 19u32) ^ rotr32(word, 9u32) }
+            else {
+                v = v ^ rotr32(word, 30u32) ^ rotr32(word, 22u32) ^
+                    rotr32(word, 14u32) ^ rotr32(word, 8u32)
+            }
+            out = [out[1], out[2], out[3], v]
+        }
+    }
+    store32(mut st, i.rd, out)
+    true
+}

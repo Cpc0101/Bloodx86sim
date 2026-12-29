@@ -1,0 +1,185 @@
+namespace x64_jit
+
+// SSE2 covers ordinary arithmetic. The block prologue guards every
+// optional FMA3 instruction using the current CPU's ChainContext.
+fn packed_supported(i: a64_core.DecodedInsn) -> bool {
+    if (i.raw & 0x11000000u32) != 0u32 || i.shift == 16u8 { return false }
+    let u = (i.raw & 0x20000000u32) != 0u32
+    // FDIV.2S would set IOC on both unused 0/0 lanes of DIVPS.
+    if u && i.ra == 7u8 && !i.is_64 { return false }
+    let alt = (i.raw & 0x800000u32) != 0u32
+    ((!u && (i.ra == 1u8 || i.ra == 2u8)) || (u && !alt && (i.ra == 3u8 || i.ra == 7u8)))
+}
+
+fn load_fp(mut a: Asm, xmm: u8, reg: u8, single: bool, high: bool) {
+    let off = reg.to_i32() * 8i32
+    if single { a.movss_xm(xmm, RDI, a64_core.OFF_V_LO + off) }
+    else { a.movsd_xm(xmm, RDI, a64_core.OFF_V_LO + off) }
+    if high { a.movhpd_xm(xmm, RDI, a64_core.OFF_V_HI + off) }
+}
+
+fn emit_ucomi(mut a: Asm, x: u8, y: u8, double: bool) {
+    if double { a.buf.push_byte(0x66u8) }
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0x2eu8)
+    a.buf.push_byte(modrm(3u8, x, y))
+}
+
+fn emit_fp_compare(mut a: Asm, i: a64_core.DecodedInsn) {
+    load_fp(mut a, XMM0, i.rn, !i.is_64, false)
+    if i.imm != 0i64 { a.simd_rr(0xefu8, XMM1, XMM1) }
+    else { load_fp(mut a, XMM1, i.rm, !i.is_64, false) }
+    if (i.raw & 16u32) != 0u32 {
+        if i.is_64 { a.buf.push_byte(0x66u8) }
+        a.buf.push_byte(0x0fu8)
+        a.buf.push_byte(0x2fu8) // FCMPE signals on every NaN, like COMIS{S,D}
+        a.buf.push_byte(0xc1u8)
+    } else {
+        emit_ucomi(mut a, XMM0, XMM1, i.is_64)
+    }
+    // UCOMI sets ZF, CF and PF together on unordered comparisons.
+    // The last conditional move must therefore take precedence.
+    a.mov_ri64(RAX, a64_core.FLAG_C)
+    a.mov_ri64(RCX, a64_core.FLAG_N)
+    a.cmovcc_rr(CC_B, RAX, RCX, false)
+    a.mov_ri64(RCX, a64_core.FLAG_Z | a64_core.FLAG_C)
+    a.cmovcc_rr(CC_E, RAX, RCX, false)
+    a.mov_ri64(RCX, a64_core.FLAG_C | a64_core.FLAG_V)
+    a.cmovcc_rr(10u8, RAX, RCX, false)
+    a.mov_mr64(RDI, a64_core.OFF_NZCV, RAX)
+}
+
+fn emit_fma231(mut a: Asm, scalar: bool, double: bool, neg_product: bool, neg_addend: bool) {
+    // xmm2 = (+/- xmm0 * xmm1) +/- xmm2. VEX.128.66.0F38.W{0,1}
+    a.buf.push_byte(0xc4u8)
+    a.buf.push_byte(0xe2u8)
+    a.buf.push_byte(if double { 0xf9u8 } else { 0x79u8 })
+    let opcode = 0xb8u8 | (if scalar { 1u8 } else { 0u8 })
+        | (if neg_addend { 2u8 } else { 0u8 }) | (if neg_product { 4u8 } else { 0u8 })
+    a.buf.push_byte(opcode)
+    a.buf.push_byte(0xd1u8)
+}
+
+// SSE and ARM select different NaN payloads in some cases. Re-enter the
+// precise interpreter at the offending instruction before writing its
+// destination, accounting for any preceding fused loop iterations.
+fn emit_exception_guard(mut a: Asm, result: u8, packed: bool, double: bool, check_tiny: bool,
+    pc: u64, idx: u64, fused_len: u64) {
+    // ARM tests for tininess before rounding, while SSE may signal only
+    // inexact on a result rounded up to the smallest normal. Check the
+    // high word of every lane without introducing new FP exceptions.
+    let tiny = 0u64
+    if check_tiny {
+        a.simd_rr(0x6fu8, XMM3, result)
+        a.simd_rr(0xfeu8, XMM3, XMM3) // PADDD strips the sign by doubling
+        a.mov_ri64(RAX, if double { 0x00200000u64 } else { 0x01000000u64 })
+        a.simd_rr(0x6eu8, 4u8, RAX) // MOVD xmm4, eax
+        a.simd_rr(0x70u8, 4u8, 4u8) // PSHUFD xmm4, xmm4, 0
+        a.buf.push_byte(0u8)
+        a.simd_rr(0x76u8, XMM3, 4u8) // PCMPEQD
+        a.buf.push_byte(0x0fu8)
+        a.buf.push_byte(0x50u8)
+        a.buf.push_byte(0xc3u8) // MOVMSKPS eax, xmm3
+        a.and_ri(RAX, if double { 10i32 } else { 15i32 }, false)
+        tiny = a.jcc_rel32(CC_NE, 0i32)
+    }
+    let ordered = 0u64
+    if packed {
+        a.simd_rr(0x6fu8, XMM3, result) // MOVDQA
+        if double { a.buf.push_byte(0x66u8) }
+        a.buf.push_byte(0x0fu8)
+        a.buf.push_byte(0xc2u8)
+        a.buf.push_byte(0xdbu8) // CMPUNORDPS/PD xmm3,xmm3
+        a.buf.push_byte(3u8)
+        a.buf.push_byte(0x0fu8)
+        a.buf.push_byte(0x50u8)
+        a.buf.push_byte(0xc3u8) // MOVMSKPS eax,xmm3
+        a.test_rr(RAX, RAX, false)
+        ordered = a.jcc_rel32(CC_E, 0i32)
+    } else {
+        emit_ucomi(mut a, result, result, double)
+        ordered = a.jcc_rel32(11u8, 0i32)
+    }
+    if tiny != 0u64 { a.patch_rel32(tiny, a.pos()) }
+    if fused_len != 0u64 {
+        a.mov_ri64(RAX, FUSED_BATCH)
+        a.sub_rr(RAX, RSI, true)
+        a.mov_ri64(RCX, fused_len)
+        a.imul_rr(RAX, RCX, true)
+        a.mov_rm64(RCX, RDI, a64_core.OFF_INSN_COUNT)
+        a.add_rr(RAX, RCX, true)
+        a.mov_mr64(RDI, a64_core.OFF_INSN_COUNT, RAX)
+    }
+    if idx != 0u64 { a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, idx.to_i32()) }
+    emit_exit_const(mut a, pc, NEEDS_GUEST_MEMORY, 0u64)
+    a.patch_rel32(ordered, a.pos())
+}
+
+fn emit_fp_math(mut a: Asm, i: a64_core.DecodedInsn, pc: u64, idx: u64, fused_len: u64) {
+    let packed = i.op == .NeonFp
+    let fma = i.op == .ScalarFp || (packed && i.ra == 1u8)
+    let double = if packed || fma { i.shift == 64u8 } else { i.is_64 }
+    let high = packed && i.is_64
+    let single = !packed && !double
+    let alt = (i.raw & 0x800000u32) != 0u32
+    load_fp(mut a, XMM0, i.rn, single, high)
+    load_fp(mut a, XMM1, i.rm, single, high)
+    let result = XMM0
+    if fma {
+        load_fp(mut a, XMM2, if packed { i.rd } else { i.ra }, single, high)
+        let negate = !packed && (i.raw & 0x200000u32) != 0u32
+        let sub = if packed { alt } else { (i.raw & 0x8000u32) != 0u32 }
+        emit_fma231(mut a, !packed, double, sub != negate, negate)
+        result = XMM2
+    } else {
+        let opcode = if i.op == .Fadd || (packed && i.ra == 2u8 && !alt) { 0x58u8 }
+            else if i.op == .Fsub || (packed && i.ra == 2u8) { 0x5cu8 }
+            else if i.op == .Fmul || (packed && i.ra == 3u8) { 0x59u8 }
+            else { 0x5eu8 }
+        if !packed { a.fp_rr(opcode, XMM0, XMM1, double) }
+        else {
+            if double { a.buf.push_byte(0x66u8) }
+            a.buf.push_byte(0x0fu8)
+            a.buf.push_byte(opcode)
+            a.buf.push_byte(0xc1u8)
+        }
+    }
+    let check_tiny = fma || i.op == .Fmul || i.op == .Fdiv || (packed && (i.ra == 3u8 || i.ra == 7u8))
+    emit_exception_guard(mut a, result, packed, double, check_tiny, pc, idx, fused_len)
+    let lo = a64_core.OFF_V_LO + i.rd.to_i32() * 8i32
+    let hi = a64_core.OFF_V_HI + i.rd.to_i32() * 8i32
+    if single {
+        a.mov_mi64(RDI, lo, 0i32)
+        a.movss_mx(RDI, lo, result)
+    } else { a.movsd_mx(RDI, lo, result) }
+    if high { a.movhpd_mx(RDI, hi, result) }
+    else { a.mov_mi64(RDI, hi, 0i32) }
+}
+
+// A native chain may cross several FP blocks. Save the caller's complete
+// MXCSR, use ARM's default rounding/denormal mode and collect only the
+// guest's cumulative exceptions. Every side exit runs the same epilogue.
+fn mxcsr_op(mut a: Asm, store: bool, offset: i32) {
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0xaeu8)
+    emit_mem_disp(mut a, if store { 3u8 } else { 2u8 }, RSI, offset)
+}
+
+fn emit_fp_enter(mut a: Asm) {
+    if !a.floating { return }
+    mxcsr_op(mut a, true, 72i32)
+    mxcsr_op(mut a, false, 76i32)
+}
+
+fn emit_fp_leave(mut a: Asm) {
+    if !a.floating { return }
+    mxcsr_op(mut a, true, 84i32)
+    mxcsr_op(mut a, false, 72i32)
+    a.mov_rm32(RDX, RSI, 84i32)
+    a.buf.push_byte(0x09u8) // OR [RSI+80], EDX
+    emit_mem_disp(mut a, RDX, RSI, 80i32)
+}
+
+fn mxcsr_flags(bits: u32) -> u32 {
+    (bits & 1u32) | ((bits >> 1u32) & 30u32)
+}

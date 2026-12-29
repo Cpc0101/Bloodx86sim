@@ -1,0 +1,117 @@
+namespace bloodx86sim
+
+// Scope names are local to this application. Never accept systemctl patterns.
+fn scope_id_ok(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len == 0u64 || bytes.len > 96u64 { return false }
+    for b in bytes {
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+fn systemctl() -> std.sys.Command {
+    let cmd = std.sys.command("systemctl")
+    cmd.args.push("--user")
+    cmd.args.push("--no-pager")
+    cmd
+}
+
+fn scope_stats(unit: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let dir = if unit == "" {
+        sim_ctl.own_cgroup() ?? ""
+    } else {
+        let cmd = systemctl()
+        cmd.args.push("show")
+        cmd.args.push("--property=ControlGroup")
+        cmd.args.push("--value")
+        cmd.args.push(unit.clone())
+        let group = capture_query(move cmd).trim()
+        if !group.ends_with("/${unit}") { control_error("scope has no active cgroup", 1u8) }
+        sim_ctl.cgroup_directory(group) ?? ""
+    }
+    if dir == "" { control_error("no unified cgroup v2 path", 1u8) }
+    let fields = sim_ctl.cgroup_stats(dir)
+    if fields.is_empty() { control_error("cannot read ${dir}", 1u8) }
+    fields.insert("path", .Str(dir))
+    write_line(std.json.encode(fields))
+}
+
+fn scope_usage() needs { std.sys.Stdio } {
+    write_line("scope run ID MEMORY_MiB PROGRAM [ARGS...] | scope limit ID MEMORY_MiB")
+    write_line("scope list | scope status|pause|resume|stop ID | scope stats [ID]")
+}
+
+fn cmd_scope() needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let args = cli_args(1u64)
+    let action = arg_at(args, 0u64)
+    let name = arg_at(args, 1u64)
+    if action == "--help" || action == "help" || action == "-h" {
+        scope_usage()
+        return
+    }
+    if action == "stats" && args.len() == 1u64 {
+        scope_stats("")
+        return
+    }
+    if action == "list" && args.len() == 1u64 {
+        let cmd = systemctl()
+        cmd.args.push("list-units")
+        cmd.args.push("--type=scope")
+        cmd.args.push("--all")
+        cmd.args.push("bloodx86sim-*.scope")
+        dispatch(cmd)
+        return
+    }
+    if !scope_id_ok(name) { control_error("expected a scope ID containing only letters, numbers, '-' or '_'", 2u8) }
+    let unit = "bloodx86sim-${name}.scope"
+    if action == "run" || action == "limit" {
+        let mb = std.num.parse_u64(arg_at(args, 2u64)) ?? 0u64
+        if mb == 0u64 || mb > 1048576u64 { control_error("invalid memory limit in MiB", 2u8) }
+        if action == "run" && arg_at(args, 3u64) != "" {
+            let cmd = std.sys.command("systemd-run")
+            cmd.args.push("--user")
+            cmd.args.push("--scope")
+            cmd.args.push("--collect")
+            cmd.args.push("--unit=${unit}")
+            cmd.args.push("--property=MemoryMax=${mb}M")
+            cmd.args.push("--property=MemorySwapMax=0")
+            cmd.args.push("--")
+            append_args(mut cmd, args, 3u64)
+            dispatch(cmd)
+            return
+        }
+        if action == "limit" && args.len() == 3u64 {
+            let cmd = systemctl()
+            cmd.args.push("set-property")
+            cmd.args.push("--runtime")
+            cmd.args.push(unit)
+            cmd.args.push("MemoryMax=${mb}M")
+            cmd.args.push("MemorySwapMax=0")
+            dispatch(cmd)
+            return
+        }
+    } else if args.len() == 2u64 {
+        let cmd = systemctl()
+        if action == "status" {
+            cmd.args.push("show")
+            cmd.args.push("--property=ActiveState,SubState,FreezerState,ControlGroup,MemoryCurrent,MemoryPeak,MemoryMax,MemorySwapCurrent,MemorySwapMax,TasksCurrent,CPUUsageNSec")
+        } else if action == "stats" {
+            scope_stats(unit)
+            return
+        } else if action == "stop" || action == "pause" || action == "resume" {
+            cmd.args.push(if action == "pause" { "freeze" } else if action == "resume" { "thaw" } else { "stop" })
+        } else {
+            control_error("unknown scope command ${action}", 2u8)
+            return
+        }
+        cmd.args.push(unit)
+        dispatch(cmd)
+        return
+    }
+    scope_usage()
+    std.sys.Process.exit(2u8)
+}

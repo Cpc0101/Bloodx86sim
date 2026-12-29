@@ -80,15 +80,19 @@ pub fn AotBuilder.new(key_hash: u64, uuid_lo: u64, uuid_hi: u64) -> AotBuilder {
 
 // Compiles a single guest PC block directly into the AOT builder's PIC code buffer.
 pub fn AotBuilder.add_block(mut b: AotBuilder, mem: [u8], guest_pc: u64, max_insns: u32) -> bool {
+    b.add_at(mem, guest_pc, guest_pc, max_insns) != 0u32
+}
+
+pub fn AotBuilder.add_at(mut b: AotBuilder, mem: [u8], offset: u64, guest_pc: u64, max_insns: u32) -> u32 {
     // Align each AOT block to 16 bytes for optimal host I-cache fetch
     while (b.code.len() & 15u64) != 0u64 {
         b.code.push_byte(0x90u8)
     }
     let off = b.code.len().to_u32()
     let tmp = Asm.with_capacity(256u64)
-    let res = compile_block(mem, guest_pc, max_insns, mut tmp)
+    let res = compile_block_at(mem, offset, guest_pc, max_insns, mut tmp)
     if !res.ok {
-        return false
+        return 0u32
     }
     b.code.push_bytes(tmp.buf.view_of())
     b.entries.push(AotBlockEntry {
@@ -96,7 +100,7 @@ pub fn AotBuilder.add_block(mut b: AotBuilder, mem: [u8], guest_pc: u64, max_ins
         code_off: off
         code_len: res.code_len
     })
-    true
+    res.insn_count
 }
 
 // Serializes the AOT image into a compact, binary-searchable .baot buffer.
@@ -152,8 +156,20 @@ pub fn parse_aot_header(data: [u8], expected_key: u64) -> AotHeader fails { AotE
     let block_count = a64_core.mem_read_u64(data, 40u64) ?? 0u64
     let code_offset = a64_core.mem_read_u64(data, 48u64) ?? 0u64
     let code_size = a64_core.mem_read_u64(data, 56u64) ?? 0u64
-    if code_offset + code_size > data.len {
+    if !valid_layout(data.len, code_offset, code_size, block_count) {
         fail .Truncated
+    }
+    let prev = 0u64
+    for i in 0..block_count {
+        let pos = BAOT_HEADER_SIZE + i * 16u64
+        let pc = a64_core.mem_read_u64(data, pos) ?? 0u64
+        if pc % 4u64 != 0u64 || (i > 0u64 && pc <= prev) { fail .Truncated }
+        prev = pc
+        let offset = (a64_core.mem_read_u32(data, pos + 8u64) ?? 0u32).to_u64()
+        let size = (a64_core.mem_read_u32(data, pos + 12u64) ?? 0u32).to_u64()
+        if size == 0u64 || offset + size > code_size || offset % 16u64 != 0u64 {
+            fail .Truncated
+        }
     }
     AotHeader {
         codegen_ver: ver
@@ -258,9 +274,25 @@ pub fn SharedAotMapping.open(path: str, expected_key: u64) -> SharedAotMapping n
         let _ = LinuxVm.munmap(base, std.ffi.CSize.from_u64(file_len))
         fail .KeyMismatch
     }
-    if code_offset + code_size > file_len {
+    if !valid_layout(file_len, code_offset, code_size, block_count) {
         let _ = LinuxVm.munmap(base, std.ffi.CSize.from_u64(file_len))
         fail .Truncated
+    }
+    let prev = 0u64
+    for i in 0..block_count {
+        let pos = BAOT_HEADER_SIZE + i * 16u64
+        let pc = read_mapped_u64(base, pos)
+        if pc % 4u64 != 0u64 || (i > 0u64 && pc <= prev) {
+            let _ = LinuxVm.munmap(base, std.ffi.CSize.from_u64(file_len))
+            fail .Truncated
+        }
+        prev = pc
+        let offset = (read_mapped_u32(base, pos + 8u64)).to_u64()
+        let size = (read_mapped_u32(base, pos + 12u64)).to_u64()
+        if size == 0u64 || offset + size > code_size || offset % 16u64 != 0u64 {
+            let _ = LinuxVm.munmap(base, std.ffi.CSize.from_u64(file_len))
+            fail .Truncated
+        }
     }
 
     SharedAotMapping {
@@ -310,5 +342,39 @@ pub fn SharedAotMapping.destroy(mut m: SharedAotMapping) needs { LinuxVm } {
         m.base = 0u64
         m.file_len = 0u64
     }
+}
+
+
+// Use subtraction after checking the upper bound so corrupt lengths cannot wrap.
+fn valid_layout(len: u64, offset: u64, size: u64, count: u64) -> bool {
+    offset >= BAOT_HEADER_SIZE && offset <= len && offset % 16u64 == 0u64 &&
+        size <= len - offset && count <= (offset - BAOT_HEADER_SIZE) / 16u64
+}
+
+// Demand refill after an idle trim or a hash collision. Only index pages
+// along the search path are touched, not every block in the shared cache.
+pub fn SharedAotMapping.lookup(m: SharedAotMapping, pc: u64) -> u64 needs { std.Unsafe } {
+    let lo = 0u64
+    let hi = m.header.block_count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let pos = BAOT_HEADER_SIZE + mid * 16u64
+        let tag = read_mapped_u64(m.base, pos)
+        if tag == pc {
+            return m.base + m.header.code_offset + read_mapped_u32(m.base, pos + 8u64).to_u64()
+        }
+        if tag < pc { lo = mid + 1u64 } else { hi = mid }
+    }
+    0u64
+}
+
+// Include placement, image contents and the current code generator.
+@overflow(wrap)
+pub fn macho_cache_key(raw: [u8], base: u64) -> u64 {
+    let hash = 0xcbf29ce484222325u64
+    for b in raw {
+        hash = (hash ^ b.to_u64()) * 0x100000001b3u64
+    }
+    compute_cache_key(0x78383673696du64, hash, base) | 1u64
 }
 

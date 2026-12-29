@@ -1,12 +1,7 @@
 namespace sim_ctl
 
-// Real Linux Darling + metal2vulkan Launcher & Low-RAM Multi-Device Guardian Daemon.
-//
-// Manages up to 48+ concurrent iOS simulators from a single sub-2 MiB Blood process:
-//   - Polls live Linux `/proc/<pid>/statm` per device without taking host-wide locks.
-//   - Drives mem_opt.AdaptiveTrimmer (burst >=64 MiB + exponential backoff) & per-device Jetsam.
-//   - Prepares isolated per-device state dirs and builds real `std.sys.Command` launches for
-//     `mtlvk` (Metal-on-Vulkan GPU server) and `darling` (Darwin syscall container).
+// Read-only monitoring of registered Linux process trees. For enforcement
+// restricted to a newly launched child tree, see supervisor.blood.
 
 @derive(Copy, Eq, Show)
 pub enum GuardianEvent {
@@ -20,6 +15,8 @@ pub struct WatchedDevice {
     pub device_id: u32
     pub slot_idx: u64
     pub root_pid: u32
+    pub start_ticks: u64
+    pub gone: bool
     pub budget_mb: u64
     pub trimmer: mem_opt.AdaptiveTrimmer
 }
@@ -40,11 +37,16 @@ pub fn GuardianDaemon.new(host_ram_bytes: u64, shared_aot_bytes: u64, per_device
 
 // Registers a live simulator root PID into the SoA memory pool and attaches an AdaptiveTrimmer.
 pub fn GuardianDaemon.register_pid(mut d: GuardianDaemon, device_id: u32, pid: u32, budget_mb: u64, now_ms: u64) -> bool {
+    for watched in d.watched {
+        if watched.root_pid == pid || watched.device_id == device_id { return false }
+    }
     let .Some(slot_idx) = d.pool.admit(device_id, now_ms) else { return false }
     d.watched.push(WatchedDevice {
         device_id
         slot_idx
         root_pid: pid
+        start_ticks: 0u64
+        gone: false
         budget_mb
         trimmer: mem_opt.AdaptiveTrimmer.new(mem_opt.TrimPolicy.default())
     })
@@ -56,24 +58,26 @@ pub fn GuardianDaemon.tick(mut d: GuardianDaemon, now_ms: u64) -> Vec<GuardianEv
     d.ticks = d.ticks + 1u64
     let events = Vec.with_capacity<GuardianEvent>(d.watched.len())
 
+    let table = process_table()
     for w in mut d.watched {
         let pid_str = if w.root_pid == 0u32 { "self" } else { "${w.root_pid}" }
-        let .Some(pm) = read_linux_proc_mem(pid_str) else {
+        let .Some(root) = process_identity(pid_str) else {
+            w.gone = true
+            d.pool.release(w.slot_idx)
+            events.push(.ProcessGone { device_id: w.device_id, pid: w.root_pid })
+            continue
+        }
+        let pm = process_tree(root, table, true)
+        if (w.start_ticks != 0u64 && w.start_ticks != root.start_ticks) || pm.processes.is_empty() {
+            w.gone = true
+            d.pool.release(w.slot_idx)
             events.push(.ProcessGone { device_id: w.device_id, pid: w.root_pid })
             continue
         }
         d.pool.update_rss(w.slot_idx, pm.private_bytes, .Running, now_ms)
         let limits = mem_opt.JetsamLimits.for_budget_mb(w.budget_mb)
-        let procs = [
-            mem_opt.SimProc {
-                pid: w.root_pid
-                band: .BackgroundApp
-                rss_bytes: pm.rss_bytes
-                shared_bytes: pm.shared_bytes
-                private_bytes: pm.private_bytes
-            }
-        ]
-        match mem_opt.evaluate_jetsam(pm.private_bytes, limits, procs) {
+        w.start_ticks = root.start_ticks
+        match mem_opt.evaluate_jetsam(pm.private_bytes, limits, pm.processes) {
             .KillPid { pid, private_bytes, .. } => {
                 events.push(.TriggerJetsamKill {
                     device_id: w.device_id
@@ -113,62 +117,6 @@ pub fn GuardianDaemon.tick(mut d: GuardianDaemon, now_ms: u64) -> Vec<GuardianEv
             }
         }
     }
+    d.watched.retain() { w => !w.gone }
     events
-}
-
-// Prepares the isolated state directory and constructs real std.sys.Command objects for mtlvk & darling.
-pub fn prepare_backend_commands(cfg: SimConfig, dev: DeviceInstance) -> (std.sys.Command, std.sys.Command) {
-    let mtlvk_cmd = std.sys.command(cfg.mtlvk_bin.clone())
-    mtlvk_cmd.args.push("--socket")
-    mtlvk_cmd.args.push(dev.mtlvk_socket.clone())
-    mtlvk_cmd.args.push("--device")
-    mtlvk_cmd.args.push(dev.udid.clone())
-
-    let darling_cmd = std.sys.command("darling")
-    darling_cmd.args.push("shell")
-    darling_cmd.args.push("/usr/libexec/bloodx86_simhost")
-    darling_cmd.args.push("--udid")
-    darling_cmd.args.push(dev.udid.clone())
-    darling_cmd.args.push("--model")
-    darling_cmd.args.push(dev.model_id.clone())
-
-    (move mtlvk_cmd, move darling_cmd)
-}
-
-@derive(Eq, Show)
-pub struct ExecBootOutcome {
-    pub launched: bool
-    pub state_dir_created: bool
-    pub detail: str
-}
-
-// Attempts a real Linux boot of `mtlvk` + `darling` when host backends are present.
-pub fn exec_boot_device(cfg: SimConfig, dev: DeviceInstance) -> ExecBootOutcome needs { std.sys.Fs, std.sys.Process } {
-    let dir_ok = try {
-        std.sys.Fs.make_dir_all(dev.state_dir.clone())?
-        true
-    } catch {
-        _ => false
-    }
-    let readiness = check_boot_readiness(cfg, dev)
-    if !readiness.ready {
-        return ExecBootOutcome {
-            launched: false
-            state_dir_created: dir_ok
-            detail: readiness.message
-        }
-    }
-
-    let (_mtlvk_cmd, darling_cmd) = prepare_backend_commands(cfg, dev)
-    let run_ok = try {
-        let _ = std.sys.Process.run(darling_cmd)?
-        true
-    } catch {
-        _ => false
-    }
-    if run_ok {
-        ExecBootOutcome { launched: true, state_dir_created: dir_ok, detail: "Darling simulator process launched cleanly." }
-    } else {
-        ExecBootOutcome { launched: false, state_dir_created: dir_ok, detail: "Darling exited with non-zero status; check prefix and runtime image." }
-    }
 }

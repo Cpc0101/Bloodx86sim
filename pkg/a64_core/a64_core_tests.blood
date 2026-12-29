@@ -122,11 +122,11 @@ test "parse and load minimal ARM64 Mach-O executable" {
     assert img.has_entry
     assert img.segments.len() == 1u64
 
-    let mem = std.bytes.Bytes.zeroed(8192u64)
-    let entry_pc = load_macho_into(img, macho_bytes.view_of(), mut mem.slice_mut(0u64, 8192u64), 0x1000u64)?
+    let mem = std.bytes.Bytes.zeroed(20480u64)
+    let entry_pc = load_macho_into(img, macho_bytes.view_of(), mut mem.slice_mut(0u64, 20480u64), 0x1000u64)?
     let st = GuestState.new()
     st.pc = entry_pc
-    let _ = interp_run(mut st, mut mem.slice_mut(0u64, 8192u64), 100u64)
+    let _ = interp_run(mut st, mut mem.slice_mut(0u64, 20480u64), 100u64)
     assert st.exit_reason == EXIT_HALT
     assert st.get_x(0u8) == 1379u64
 }

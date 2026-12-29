@@ -160,6 +160,12 @@ test "file-backed MAP_SHARED .baot executes natively from Linux page cache with 
                 // Trim drops clean file-backed AOT pages too!
                 let freed = eng.trim_idle()
                 assert freed > 0u64
+                let again = a64_core.GuestState.new()
+                let _ = eng.run(mut again, mut mem.slice_mut(0u64, 4096u64), 0u64, 100u64)?
+                assert again.get_x(0u8) == 1000u64
+                assert eng.stats.aot_hits == 2u64 && eng.stats.interp_blocks == 0u64
+                assert eng.load_aot_file(path, key)? == 1u64
+                assert eng.aot_loaded_blocks == 1u64
                 eng.destroy()
             }
         }
@@ -318,3 +324,272 @@ test "native x86-64 _objc_msgSend inline cache probe handles HIT, MISS, and nil 
 }
 
 
+
+test "NEON lane arithmetic and signed comparisons agree across interpreter and SSE2 with Rd=Rn" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    let initial = a64_core.GuestState.new()
+    initial.v_lo[0u64] = 0x8000ffff7fffffffu64
+    initial.v_hi[0u64] = 0xffffffffffffffffu64
+    initial.v_lo[1u64] = 0x8000000100000001u64
+    initial.v_hi[1u64] = 1u64
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            // Clang AArch64 encodings for V0, V0, V1. Expected halves use
+            // lane-wise modular arithmetic and all-ones comparison masks.
+            let cases = [
+                (0x4e218400u32, 0x0000ff007fffff00u64, 0xffffffffffffff00u64), // ADD 8
+                (0x4e618400u32, 0x000000007fff0000u64, 0xffffffffffff0000u64), // ADD 16
+                (0x4ea18400u32, 0x0001000080000000u64, 0xffffffff00000000u64), // ADD 32
+                (0x4ee18400u32, 0x0001000080000000u64, 0x0000000000000000u64), // ADD 64
+                (0x6e218400u32, 0x0000fffe7ffffffeu64, 0xfffffffffffffffeu64), // SUB 8
+                (0x6e618400u32, 0x0000fffe7ffffffeu64, 0xfffffffffffffffeu64), // SUB 16
+                (0x6ea18400u32, 0x0000fffe7ffffffeu64, 0xfffffffffffffffeu64), // SUB 32
+                (0x6ee18400u32, 0x0000fffe7ffffffeu64, 0xfffffffffffffffeu64), // SUB 64
+                (0x6e218c00u32, 0xffff000000000000u64, 0x0000000000000000u64), // CMEQ 8
+                (0x6e618c00u32, 0xffff000000000000u64, 0x0000000000000000u64), // CMEQ 16
+                (0x6ea18c00u32, 0x0000000000000000u64, 0x0000000000000000u64), // CMEQ 32
+                (0x4e213400u32, 0x00000000ff000000u64, 0x0000000000000000u64), // CMGT 8
+                (0x4e613400u32, 0x00000000ffff0000u64, 0x0000000000000000u64), // CMGT 16
+                (0x4ea13400u32, 0xffffffffffffffffu64, 0x0000000000000000u64), // CMGT 32
+                (0x4e619c00u32, 0x0000ffff0000ffffu64, 0x000000000000ffffu64), // MUL 16
+            ]
+            for item in cases {
+                let (raw, lo, hi) = item
+                mem.put_u32_le(0u64, raw)
+                mem.put_u32_le(4u64, enc_ret())
+                let cpu = initial
+                assert a64_core.step_insn(mut cpu, mut mem.slice_mut(0u64, 4096u64), a64_core.decode(raw))
+                assert cpu.v_lo[0u64] == lo && cpu.v_hi[0u64] == hi
+                let st = initial
+                let eng = JitEngine.create(65536u64, 10u32, 0u32)?
+                let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 8u64)?
+                assert eng.stats.interp_blocks == 0u64 && eng.stats.jit_compiles == 1u64
+                assert st.exit_reason == a64_core.EXIT_HALT
+                assert st.v_lo[0u64] == lo && st.v_hi[0u64] == hi
+                eng.destroy()
+            }
+        }
+    }
+}
+
+test "Unmapped native RAM falls back before any JIT side effect on miss and hit" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    mem.put_u32_le(0u64, 0x91000400u32) // ADD X0, X0, #1
+    mem.put_u32_le(4u64, 0xf9000020u32) // STR X0, [X1]
+    mem.put_u32_le(8u64, 0xf9400022u32) // LDR X2, [X1]
+    mem.put_u32_le(12u64, enc_ret())
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            let eng = JitEngine.create(65536u64, 10u32, 0u32)?
+            let st = a64_core.GuestState.new()
+            st.set_x(1u8, 256u64)
+            for i in 1u64..3u64 {
+                st.pc = 0u64
+                let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 8u64)?
+                assert st.get_x(2u8) == i
+                assert st.exit_reason == a64_core.EXIT_HALT
+            }
+            assert eng.stats.interp_blocks == 2u64 && eng.stats.jit_compiles == 1u64
+            eng.destroy()
+        }
+    }
+}
+
+test "PIC block chaining honors dispatch tags, block limits and trim" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    mem.put_u32_le(0u64, 0x91000400u32) // ADD X0, X0, #1
+    mem.put_u32_le(4u64, 0x14000001u32) // B +4
+    mem.put_u32_le(8u64, 0x17fffffeu32) // B -8
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            let eng = JitEngine.create(65536u64, 8u32, 0u32)?
+            let st = a64_core.GuestState.new()
+            let n = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 10001u64)?
+            assert n == 10001u64
+            assert st.pc == 8u64 && st.get_x(0u8) == 5001u64
+            assert eng.stats.chained_blocks == 9999u64
+            assert eng.stats.jit_hits == n
+            assert eng.stats.jit_compiles == 2u64
+            let _ = eng.trim_idle()
+            let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 1u64)?
+            assert st.pc == 0u64 && eng.stats.jit_compiles == 3u64
+            eng.destroy()
+        }
+    }
+}
+
+test "ARM64 unary integer operations on W and X registers, BSR zero and sign edge cases" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    let cases = [
+        (0xdac00020u32, 1u64, 0x8000000000000000u64),
+        (0x5ac00020u32, 0xffff000000000001u64, 0x80000000u64),
+        (0xdac00420u32, 0x0123456789abcdefu64, 0x23016745ab89efcdu64),
+        (0x5ac00420u32, 0x0123456789abcdefu64, 0xab89efcdu64),
+        (0xdac00820u32, 0x0123456789abcdefu64, 0x67452301efcdab89u64),
+        (0x5ac00820u32, 0x0123456789abcdefu64, 0xefcdab89u64),
+        (0xdac00c20u32, 0x0123456789abcdefu64, 0xefcdab8967452301u64),
+        (0xdac01020u32, 0u64, 64u64),
+        (0x5ac01020u32, 0xffffffff00000000u64, 32u64),
+        (0xdac01020u32, 8u64, 60u64),
+        (0xdac01420u32, 0xffffffffffffffffu64, 63u64),
+        (0x5ac01420u32, 0xfffffffeu64, 30u64),
+        (0xdac01420u32, 0x8000000000000000u64, 0u64),
+        (0x9ac22c20u32, 1u64, 0x8000000000000000u64),
+        (0x1ac22c20u32, 1u64, 0x80000000u64),
+    ]
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            let eng = JitEngine.create(65536u64, 10u32, 0u32)?
+            let pc = 0u64
+            for item in cases {
+                let (raw, src, expected) = item
+                mem.put_u32_le(pc, raw)
+                mem.put_u32_le(pc + 4u64, enc_ret())
+                let st = a64_core.GuestState.new()
+                st.pc = pc
+                st.set_x(1u8, src)
+                st.set_x(2u8, 1u64)
+                let ref_cpu = st
+                assert a64_core.step_insn(mut ref_cpu, mut mem.slice_mut(0u64, 4096u64), a64_core.decode(raw))
+                assert ref_cpu.get_x(0u8) == expected
+                let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 2u64)?
+                assert st.exit_reason == a64_core.EXIT_HALT
+                assert st.get_x(0u8) == expected
+                pc = pc + 8u64
+            }
+            assert eng.stats.interp_blocks == 0u64
+            eng.destroy()
+        }
+    }
+}
+
+test "NEON masks use original destination, Q=0 clears all high lanes" {
+    let cases = [
+        (0x0e621c20u32, 0x41u64), // BIC
+        (0x0ee21c20u32, 0xd7u64), // ORN
+        (0x2e621c20u32, 0x35u64), // BSL
+        (0x2ea21c20u32, 0x17u64), // BIT
+        (0x2ee21c20u32, 0x4du64), // BIF
+        (0x2e628420u32, 0x19u64), // SUB .4H
+    ]
+    assert a64_core.decode(0x0ee28420u32).op == .Unknown
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            let eng = JitEngine.create(65536u64, 10u32, 0u32)?
+            let pc = 0u64
+            for item in cases {
+                let (word, byte) = item
+                let expected = byte * 0x0101010101010101u64
+                for q in 0..2u32 {
+                    let raw = word | (q << 30u32)
+                    mem.put_u32_le(pc, raw)
+                    mem.put_u32_le(pc + 4u64, enc_ret())
+                    let st = a64_core.GuestState.new()
+                    st.pc = pc
+                    st.v_lo[0u64] = 0x0f0f0f0f0f0f0f0fu64
+                    st.v_lo[1u64] = 0x5555555555555555u64
+                    st.v_lo[2u64] = 0x3c3c3c3c3c3c3c3cu64
+                    for i in 0..3u64 { st.v_hi[i] = st.v_lo[i] }
+                    let cpu = st
+                    assert a64_core.step_insn(mut cpu, mut mem.slice_mut(0u64, 4096u64), a64_core.decode(raw))
+                    assert cpu.v_lo[0u64] == expected && cpu.v_hi[0u64] == expected * q.to_u64()
+                    let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 2u64)?
+                    assert st.v_lo[0u64] == cpu.v_lo[0u64] && st.v_hi[0u64] == cpu.v_hi[0u64]
+                    pc = pc + 8u64
+                }
+            }
+            assert eng.stats.interp_blocks == 0u64
+            eng.destroy()
+        }
+    }
+}
+
+test "bounded fused loops preserve exact counts and resume state" {
+    let mem = std.bytes.Bytes.zeroed(64u64)
+    mem.put_u32_le(0u64, enc_subs_imm64(1u32, 1u32, 1u32))
+    mem.put_u32_le(4u64, enc_b_cond(1u32, -1i32))
+    mem.put_u32_le(8u64, enc_ret())
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            let eng = JitEngine.create(65536u64, 8u32, 0u32)?
+            let st = a64_core.GuestState.new()
+            st.set_x(1u8, FUSED_BATCH + 5u64)
+            assert eng.run(mut st, mut mem.slice_mut(0u64, 64u64), 0u64, 1u64)? == 1u64
+            assert st.pc == 0u64 && st.get_x(1u8) == 5u64
+            assert st.nzcv == a64_core.FLAG_C
+            assert st.insn_count == FUSED_BATCH * 2u64
+            let _ = eng.run(mut st, mut mem.slice_mut(0u64, 64u64), 0u64, 2u64)?
+            assert st.nzcv == (a64_core.FLAG_C | a64_core.FLAG_Z)
+            assert st.exit_reason == a64_core.EXIT_HALT && st.insn_count == FUSED_BATCH * 2u64 + 11u64
+            eng.destroy()
+        }
+    }
+}
+
+test "native fused and saved NZCV agree with AArch64 for all B.cond predicates" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            let eng = JitEngine.create(1048576u64, 10u32, 0u32)?
+            for kind in 0..4u64 {
+                for cond in 0..16u64 {
+                    let off = (kind * 16u64 + cond) * 16u64
+                    let raw = match kind {
+                        0u64 => 0xd503201fu32 // nop (existing NZCV)
+                        1u64 => 0xab010002u32 // adds x2,x0,x1
+                        2u64 => 0xeb010002u32 // subs x2,x0,x1
+                        _ => 0xea010002u32   // ands x2,x0,x1
+                    }
+                    mem.put_u32_le(off, raw)
+                    mem.put_u32_le(off + 4u64, enc_b_cond(cond.to_u32(), 2i32))
+                    for val in 0..16u64 {
+                        let st = a64_core.GuestState.new()
+                        st.pc = off
+                        st.nzcv = val << 28u64
+                        let cases = [0u64, 1u64, 0x7fffffffffffffffu64, 0xffffffffffffffffu64]
+                        st.set_x(0u8, cases[val >> 2u64])
+                        st.set_x(1u8, cases[val & 3u64])
+                        let expected = st
+                        let _ = a64_core.interp_block(mut expected, mut mem.slice_mut(0u64, 4096u64), 2u64)
+                        let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 1u64)?
+                        assert st.pc == expected.pc
+                        assert st.nzcv == expected.nzcv
+                    }
+                }
+            }
+            assert eng.stats.interp_blocks == 0u64
+            eng.destroy()
+        }
+    }
+}
+
+test "thread-local exclusive monitor survives block exits, observes interference and CLREX" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    mem.put_u32_le(0u64, 0xc85ffe81u32) // LDAXR X1, [X20]
+    mem.put_u32_le(4u64, 0x14000001u32) // B +4
+    mem.put_u32_le(8u64, 0xc803fe81u32) // STLXR W3, X1, [X20]
+    mem.put_u32_le(12u64, enc_ret())
+    mem.put_u32_le(16u64, 0xd5033f5fu32) // CLREX
+    mem.put_u32_le(20u64, 0x17fffffdu32) // B -12
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            let eng = JitEngine.create(65536u64, 8u32, 0u32)?
+            for mode in 0..3u64 {
+                let st = a64_core.GuestState.new()
+                st.set_x(20u8, 512u64)
+                mem.put_u64_le(512u64, 7u64)
+                assert eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 1u64)? == 1u64
+                assert st.pc == 8u64 && st.get_x(1u8) == 7u64
+                st.set_x(1u8, 9u64)
+                if mode == 1u64 { mem.put_u64_le(512u64, 13u64) }
+                if mode == 2u64 { st.pc = 16u64 }
+                let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 4u64)?
+                assert st.get_x(3u8) == (if mode == 0u64 { 0u64 } else { 1u64 })
+                let next = if mode == 0u64 { 9u64 } else if mode == 1u64 { 13u64 } else { 7u64 }
+                assert a64_core.mem_read_u64(mem.view_of(), 512u64) == .Some(next)
+            }
+            eng.destroy()
+        }
+    }
+}

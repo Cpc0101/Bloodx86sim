@@ -1,0 +1,159 @@
+namespace a64_core
+
+// State that belongs to an executing vCPU rather than the shared guest
+// address space. Kept separate to preserve the 896-byte public register ABI.
+@repr(C)
+@derive(Copy)
+pub struct CpuLocal {
+    pub address: u64
+    pub width: u64
+    pub expected: u64
+    pub expected_hi: u64
+    pub fpcr: u32
+    pub fpsr: u32
+    pub invalidate: u64
+}
+
+pub fn CpuLocal.new() -> CpuLocal {
+    CpuLocal {
+        address: 0u64, width: 0u64, expected: 0u64, expected_hi: 0u64
+        fpcr: 0u32, fpsr: 0u32, invalidate: 0u64
+    }
+}
+
+pub fn DecodedInsn.atomic(i: DecodedInsn) -> bool {
+    match i.op {
+        .Ldadd | .Swp | .Cas | .Casp | .LdAcquire | .StRelease | .Rcpc3 | .LsePair
+        | .Ldxr | .Stxr | .Ldxp | .Stxp => true
+        .NeonStructure => (i.raw & 0xbfbffc00u32) == 0x0d018400u32
+        _ => false
+    }
+}
+
+// RCpc3 uses a signed unscaled immediate for vector operands. Integer
+// forms instead have a fixed stride, pre-index for STLR/STILP and post-
+// index for LDAPR/LDIAPP. A pair without writeback has zero offset.
+fn decode_rcpc3(orig: DecodedInsn, rd: u8, rn: u8, rm: u8) -> DecodedInsn {
+    let i = orig
+    let raw = i.raw
+    let size = (raw >> 30u32).to_u8()
+    let single = (raw & 0x00800000u32) != 0u32
+    if i.mem_vector() {
+        if single && size != 0u8 { return orig }
+        i.shift = if single { 4u8 } else { size }
+        i.imm = sign_extend(((raw >> 12u32) & 511u32).to_u64(), 9u8)
+    } else {
+        let wb = (raw & 0x1000u32) == 0u32
+        if single && (rm != 0u8 || !wb) { return orig }
+        i.is_64 = size == 3u8
+        i.shift = size
+        i.ra = rm
+        if wb {
+            let stride = (if single { 1i64 } else { 2i64 }) << size.to_i64()
+            i.imm = if (raw & 0x00400000u32) != 0u32 { stride } else { -stride }
+        }
+    }
+    i.op = .Rcpc3
+    i.rd = rd
+    i.rn = rn
+    i
+}
+
+@overflow(wrap)
+fn lse_value(old: u64, other: u64, op: u8, sign: u64) -> u64 {
+    match op {
+        0u8 => old + other
+        1u8 => old & (other ^ 0xffffffffffffffffu64)
+        2u8 => old ^ other
+        3u8 => old | other
+        4u8 => if (old ^ sign) > (other ^ sign) { old } else { other }
+        5u8 => if (old ^ sign) < (other ^ sign) { old } else { other }
+        6u8 => if old > other { old } else { other }
+        7u8 => if old < other { old } else { other }
+        _ => other
+    }
+}
+
+// The caller has exclusive access to mem throughout a dispatch. A scheduler
+// sharing it between CPUs clears the local reservation at a context switch.
+// The original value is also checked on resume after a host write.
+@overflow(wrap)
+fn atomic_step(mut st: GuestState, mut mem: [u8], i: DecodedInsn, mut local: CpuLocal) -> bool {
+    if i.op == .Clrex {
+        local.width = 0u64
+        return true
+    }
+    let addr = transfer_address(st, i)
+    let stride = 1u64 << i.shift.to_u64()
+    let pair = i.mem_pair()
+    let width = if pair { 2u64 * stride } else { stride }
+    if addr + width > mem.len || (addr & (width - 1u64)) != 0u64 {
+        st.exit_reason = EXIT_FAULT
+        st.exit_imm = addr
+        return false
+    }
+    let mask = 0xffffffffffffffffu64 >> (64u64 - stride * 8u64)
+    let source = st.get_x(i.rd) & mask
+    if i.op == .StRelease {
+        let _ = store_sized(mut mem, addr, i.shift, source)
+        local.width = 0u64
+        return true
+    }
+    let old = load_sized(mem, addr, i.shift) ?? 0u64
+    let old_hi = if pair { load_sized(mem, addr + stride, i.shift) ?? 0u64 } else { 0u64 }
+    let input = st.get_x(i.rm) & mask
+    match i.op {
+        .LdAcquire => {
+            let value = if i.mem_signed() { sign_extend(old, 8u8 << i.shift).to_u64() } else { old }
+            st.set_x(i.rd, if i.is_64 { value } else { value & 0xffffffffu64 })
+        }
+        .LsePair => {
+            let lo = lse_value(old, source, i.ra, 0u64)
+            let hi = lse_value(old_hi, input, i.ra, 0u64)
+            let _ = store_sized(mut mem, addr, i.shift, lo)
+            let _ = store_sized(mut mem, addr + stride, i.shift, hi)
+            st.set_x(i.rd, old)
+            st.set_x(i.rm, old_hi)
+            local.width = 0u64
+        }
+        .Ldadd | .Swp => {
+            let value = lse_value(old, input, i.ra, (mask >> 1u64) + 1u64)
+            let _ = store_sized(mut mem, addr, i.shift, value)
+            st.set_x(i.rd, old)
+            local.width = 0u64
+        }
+        .Cas | .Casp => {
+            if old == input && (!pair || old_hi == (st.get_x(i.rm + 1u8) & mask)) {
+                let _ = store_sized(mut mem, addr, i.shift, source)
+                if pair {
+                    let _ = store_sized(mut mem, addr + stride, i.shift, st.get_x(i.rd + 1u8))
+                }
+            }
+            st.set_x(i.rm, old)
+            if pair { st.set_x(i.rm + 1u8, old_hi) }
+            local.width = 0u64
+        }
+        .Ldxr | .Ldxp => {
+            local.address = addr
+            local.width = width
+            local.expected = old
+            local.expected_hi = old_hi
+            st.set_x(i.rd, old)
+            if pair { st.set_x(i.ra, old_hi) }
+        }
+        .Stxr | .Stxp => {
+            let success = local.address == addr && local.width == width &&
+                old == local.expected && old_hi == local.expected_hi
+            local.width = 0u64
+            if success {
+                let _ = store_sized(mut mem, addr, i.shift, source)
+                if pair {
+                    let _ = store_sized(mut mem, addr + stride, i.shift, st.get_x(i.ra))
+                }
+            }
+            st.set_w(i.rm, if success { 0u32 } else { 1u32 })
+        }
+        _ => {}
+    }
+    true
+}

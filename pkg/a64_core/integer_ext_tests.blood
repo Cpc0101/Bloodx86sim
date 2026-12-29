@@ -1,0 +1,136 @@
+namespace a64_core
+
+fn cssc_value(word: u32, a: u64, b: u64) -> u64 {
+    let st = GuestState.new()
+    st.x[1] = a
+    st.x[2] = b
+    let i = decode(word)
+    if i.op != .Cssc { return 0xdeadc0deu64 }
+    cssc_op(mut st, i)
+    st.x[0]
+}
+
+test "CSSC signed and unsigned min and max, immediate and register" {
+    let neg = 0xffffffffffffffffu64
+    assert cssc_value(0x9ac26020u32, neg, 1u64) == 1u64
+    assert cssc_value(0x9ac26820u32, neg, 1u64) == neg
+    assert cssc_value(0x9ac26420u32, neg, 1u64) == neg
+    assert cssc_value(0x9ac26c20u32, neg, 1u64) == 1u64
+    assert cssc_value(0x1ac26020u32, neg, 1u64) == 1u64
+    assert cssc_value(0x1ac26820u32, neg, 1u64) == 0xffffffffu64
+    assert cssc_value(0x1ac26420u32, neg, 1u64) == 0xffffffffu64
+    assert cssc_value(0x1ac26c20u32, neg, 1u64) == 1u64
+    for j in 0..256u64 {
+        let imm = (j << 10u64).to_u32()
+        let signed = if j > 127u64 { 0xffffffffffffff00u64 | j } else { j }
+        assert cssc_value(0x91c00020u32 | imm, 0x8000000000000000u64, 0u64) == signed
+        assert cssc_value(0x91c80020u32 | imm, 0x7fffffffffffffffu64, 0u64) == signed
+        assert cssc_value(0x91c40020u32 | imm, 0u64, 0u64) == j
+        assert cssc_value(0x91cc0020u32 | imm, neg, 0u64) == j
+        assert cssc_value(0x11c00020u32 | imm, 0x80000000u64, 0u64) == (signed & 0xffffffffu64)
+        assert cssc_value(0x11c80020u32 | imm, 0x7fffffffu64, 0u64) == (signed & 0xffffffffu64)
+        assert cssc_value(0x11c40020u32 | imm, 0u64, 0u64) == j
+        assert cssc_value(0x11cc0020u32 | imm, neg, 0u64) == j
+    }
+}
+
+test "CSSC zero CTZ, bit count and ABS corners" {
+    let top = 0x8000000000000000u64
+    assert cssc_value(0xdac02020u32, top, 0u64) == top
+    assert cssc_value(0x5ac02020u32, 0xffffffff80000000u64, 0u64) == 0x80000000u64
+    assert cssc_value(0x5ac02020u32, 0xfffffffau64, 0u64) == 6u64
+    assert cssc_value(0xdac01820u32, 0u64, 0u64) == 64u64
+    assert cssc_value(0x5ac01820u32, top, 0u64) == 32u64
+    for bit in 0..64u64 {
+        let x = 1u64 << bit
+        assert cssc_value(0xdac01820u32, x, 0u64) == bit
+        assert cssc_value(0xdac01c20u32, x - 1u64, 0u64) == bit
+        if bit < 32u64 {
+            assert cssc_value(0x5ac01820u32, top | x, 0u64) == bit
+            assert cssc_value(0x5ac01c20u32, top | (x - 1u64), 0u64) == bit
+        }
+    }
+}
+
+test "counter aliases use a nanosecond clock and BLR reads LR before updating it" {
+    let mem = std.bytes.Bytes.zeroed(64u64)
+    let st = GuestState.new()
+    let start = std.perf.now_ns()
+    for raw in [0xd53be020u32, 0xd53be040u32, 0xd53be0a0u32, 0xd53be0c0u32] {
+        let ok = step_insn(mut st, mut mem.slice_mut(0u64, 64u64), decode(raw))
+        assert ok
+        assert st.x[0] >= start
+        start = st.x[0]
+    }
+    assert start <= std.perf.now_ns()
+    let freq = step_insn(mut st, mut mem.slice_mut(0u64, 64u64), decode(0xd53be000u32))
+    assert freq
+    assert st.x[0] == 1000000000u64
+    st.x[30] = 60u64
+    let branch = step_insn(mut st, mut mem.slice_mut(0u64, 64u64), decode(0xd63f03c0u32))
+    assert branch
+    assert st.pc == 60u64
+    assert st.x[30] == 24u64
+}
+
+test "DC ZVA respects write protection, TBI, line alignment and DCZID" {
+    let mem = std.bytes.Bytes.zeroed(8192u64)
+    let pages = [EXEC, READ]
+    let st = GuestState.new()
+    mem.put_u32_le(0u64, 0xd53b00e0u32) // MRS X0, DCZID_EL0
+    mem.put_u32_le(4u64, 0xd50b7421u32) // DC ZVA, X1
+    st.x[1] = 0x9a0000000000105fu64
+    for j in 0..24u64 { mem.put_u64_le(4096u64 + j * 8u64, 0xffffffffffffffffu64) }
+    let n = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 2u64, pages)
+    assert n == 1u64
+    assert st.x[0] == 4u64
+    assert st.pc == 4u64
+    assert st.exit_imm == 4160u64
+    assert st.exit_reason == EXIT_FAULT
+    assert (mem_read_u64(mem.view_of(), 4160u64) ?? 0u64) == 0xffffffffffffffffu64
+    pages[1] = WRITE
+    st.exit_reason = EXIT_NONE
+    let ran = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 1u64, pages)
+    assert ran == 1u64
+    for j in 4096u64..4288u64 {
+        let expected = if j >= 4160u64 && j < 4224u64 { 0u8 } else { 0xffu8 }
+        assert (mem_read_u8(mem.view_of(), j) ?? 1u8) == expected
+    }
+}
+
+test "exclusive pairs keep the reservation across steps and reject intervening writes" {
+    let mem = std.bytes.Bytes.zeroed(256u64)
+    let st = GuestState.new()
+    let local = CpuLocal.new()
+    st.x[1] = 128u64
+    st.x[4] = 44u64
+    st.x[5] = 55u64
+    mem.put_u64_le(128u64, 22u64)
+    mem.put_u64_le(136u64, 33u64)
+    mem.put_u32_le(0u64, 0xc87f8c22u32) // LDAXP X2, X3, [X1]
+    mem.put_u32_le(4u64, 0xc8209424u32) // STLXP W0, X4, X5, [X1]
+    let load = interp_context(mut st, mut mem.slice_mut(0u64, 256u64), 1u64, [], mut local)
+    assert load == 1u64
+    assert st.x[2] == 22u64
+    assert st.x[3] == 33u64
+    assert local.width == 16u64
+    mem.put_u64_le(136u64, 77u64)
+    let interrupted = interp_context(mut st, mut mem.slice_mut(0u64, 256u64), 1u64, [], mut local)
+    assert interrupted == 1u64
+    assert st.x[0] == 1u64
+    assert local.width == 0u64
+    assert (mem_read_u64(mem.view_of(), 128u64) ?? 0u64) == 22u64
+    assert (mem_read_u64(mem.view_of(), 136u64) ?? 0u64) == 77u64
+    st.pc = 0u64
+    let success = interp_context(mut st, mut mem.slice_mut(0u64, 256u64), 2u64, [], mut local)
+    assert success == 2u64
+    assert st.x[0] == 0u64
+    assert (mem_read_u64(mem.view_of(), 128u64) ?? 0u64) == 44u64
+    assert (mem_read_u64(mem.view_of(), 136u64) ?? 0u64) == 55u64
+    st.pc = 0u64
+    st.x[1] = 136u64
+    let misaligned = interp_context(mut st, mut mem.slice_mut(0u64, 256u64), 1u64, [], mut local)
+    assert misaligned == 0u64
+    assert st.exit_reason == EXIT_FAULT
+    assert st.exit_imm == 136u64
+}

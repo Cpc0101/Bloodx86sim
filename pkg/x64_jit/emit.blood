@@ -39,15 +39,17 @@ pub const CC_LE: u8 = 0xeu8  // signed <=
 pub const CC_G: u8 = 0xfu8   // signed >
 
 pub struct Asm {
+    pub floating: bool
     pub buf: std.bytes.Bytes
 }
 
 pub fn Asm.with_capacity(cap: u64) -> Asm {
-    Asm { buf: std.bytes.Bytes.with_capacity(cap) }
+    Asm { floating: false, buf: std.bytes.Bytes.with_capacity(cap) }
 }
 
 pub fn Asm.clear(mut a: Asm) {
     a.buf.clear()
+    a.floating = false
 }
 
 pub fn Asm.pos(a: Asm) -> u64 {

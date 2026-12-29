@@ -22,6 +22,7 @@ pub struct CodeSlab {
     pub used: u64
     pub page_sz: u64
     pub is_exec: bool
+    pub rx_bytes: u64
     pub write_count: u64
     pub trim_count: u64
 }
@@ -47,6 +48,7 @@ pub fn CodeSlab.create(capacity_bytes: u64) -> CodeSlab needs { LinuxVm } fails 
         used: 0u64
         page_sz: pg
         is_exec: false
+        rx_bytes: 0u64
         write_count: 0u64
         trim_count: 0u64
     }
@@ -58,13 +60,17 @@ pub fn CodeSlab.append_code(mut s: CodeSlab, code: [u8]) -> u64 needs { LinuxVm,
     if aligned_off + code.len > s.capacity {
         fail .SlabFull
     }
-    if s.is_exec {
-        let rc = LinuxVm.mprotect(s.base, std.ffi.CSize.from_u64(s.capacity), PROT_READ | PROT_WRITE)
+    // Only unseal the page containing the append cursor. Earlier pages
+    // stay executable and the untouched reservation stays demand-zero.
+    let first = aligned_off & ~(s.page_sz - 1u64)
+    if first < s.rx_bytes {
+        let rc = LinuxVm.mprotect(s.base + first, std.ffi.CSize.from_u64(s.rx_bytes - first), PROT_READ | PROT_WRITE)
         if rc != 0i32 {
             fail .MprotectFailed
         }
-        s.is_exec = false
+        s.rx_bytes = first
     }
+    s.is_exec = false
     let entry = s.base + aligned_off
     let dst = std.ffi.MutPtr.from_raw<u8>(entry)
     for i in 0..code.len {
@@ -77,13 +83,15 @@ pub fn CodeSlab.append_code(mut s: CodeSlab, code: [u8]) -> u64 needs { LinuxVm,
 
 // Locks the slab to PROT_READ | PROT_EXEC (strict W^X) before entering native JIT code.
 pub fn CodeSlab.make_executable(mut s: CodeSlab) needs { LinuxVm } fails { SlabError } {
-    if !s.is_exec {
-        let rc = LinuxVm.mprotect(s.base, std.ffi.CSize.from_u64(s.capacity), PROT_READ | PROT_EXEC)
+    let end = align_up(s.used, s.page_sz)
+    if s.rx_bytes < end {
+        let rc = LinuxVm.mprotect(s.base + s.rx_bytes, std.ffi.CSize.from_u64(end - s.rx_bytes), PROT_READ | PROT_EXEC)
         if rc != 0i32 {
             fail .MprotectFailed
         }
-        s.is_exec = true
+        s.rx_bytes = end
     }
+    s.is_exec = true
 }
 
 // Drops clean/unused tail pages above `used` back to the OS with MADV_DONTNEED.
@@ -108,6 +116,7 @@ pub fn CodeSlab.destroy(mut s: CodeSlab) needs { LinuxVm } {
         let _ = LinuxVm.munmap(s.base, std.ffi.CSize.from_u64(s.capacity))
         s.base = 0u64
         s.capacity = 0u64
+        s.rx_bytes = 0u64
         s.used = 0u64
         s.is_exec = false
     }

@@ -1,0 +1,92 @@
+namespace a64_core
+
+fn decode_fp_multiply(orig: DecodedInsn) -> DecodedInsn {
+    let i = orig
+    let raw = i.raw
+    let u = (raw & 0x20000000u32) != 0u32
+    let size = ((raw >> 22u32) & 3u32).to_u8()
+    let indexed = (raw & 0x01000000u32) != 0u32
+    // Half-precision inputs, single-precision accumulator. The 2 suffix
+    // is encoded separately from Q, which selects two/four output lanes.
+    if (raw & 0xbfc0b400u32) == 0x0f800000u32 || (raw & 0xbfc0b400u32) == 0x2f808000u32 ||
+        (raw & 0xbf60fc00u32) == 0x0e20ec00u32 || (raw & 0xbf60fc00u32) == 0x2e20cc00u32 {
+        if indexed {
+            i.shift_amt = element_index(raw, true)
+            i.rm = i.rm & 15u8
+        }
+        i.op = .NeonFpLong
+        return i
+    }
+    if !u || size == 0u8 { return orig }
+    if (raw & 0xbf20e400u32) == 0x2e00c400u32 || (raw & 0xbf20ec00u32) == 0x2e00e400u32 {
+        if size == 3u8 && !i.is_64 { return orig }
+        let add = (raw & 0x2000u32) != 0u32
+        i.ra = if add { 1u8 | ((raw >> 11u32) & 2u32).to_u8() }
+            else { ((raw >> 11u32) & 3u32).to_u8() }
+    } else if (raw & 0xbf009400u32) == 0x2f001000u32 {
+        let pair = element_index(raw, false)
+        if size == 3u8 || (size == 2u8 && (!i.is_64 || (pair & 1u8) != 0u8)) ||
+            (size == 1u8 && !i.is_64 && pair >= 2u8) { return orig }
+        i.ra = ((raw >> 13u32) & 3u32).to_u8()
+        i.shift_amt = if size == 2u8 { pair >> 1u8 } else { pair }
+    } else { return orig }
+    i.shift = 8u8 << size
+    i.op = .NeonComplex
+    i
+}
+
+// Widen without prematurely quieting a signalling NaN. NaN priority and
+// exceptions are determined by the subsequent three-operand operation.
+fn fp_product_input(raw: u64, mut local: CpuLocal) -> u64 {
+    let a = fp_input(raw, 16u8, mut local)
+    if (a & 0x7fffu64) >= 0x7c00u64 {
+        return ((a & 0x8000u64) << 16u64) | 0x7f800000u64 | ((a & 1023u64) << 13u64)
+    }
+    fp_finish(fp_unpack(a, 16u8), 32u8, mut local)
+}
+
+fn vector_fp_long(mut st: GuestState, i: DecodedInsn, mut local: CpuLocal) -> bool {
+    let indexed = (i.raw & 0x01000000u32) != 0u32
+    let upper = (i.raw & 0x20000000u32) != 0u32
+    let subtract = if indexed { (i.raw & 0x4000u32) != 0u32 } else { (i.raw & 0x800000u32) != 0u32 }
+    let count = if i.is_64 { 4u64 } else { 2u64 }
+    let base = if upper { count } else { 0u64 }
+    let out = LaneResult { lo: 0u64, hi: 0u64 }
+    for j in 0..count {
+        let m = if indexed { i.shift_amt.to_u64() } else { base + j }
+        let a = fp_product_input(vlane(st, i.rn, 16u64, base + j), mut local)
+        let b = fp_product_input(vlane(st, i.rm, 16u64, m), mut local)
+        let d = vlane(st, i.rd, 32u64, j)
+        let value = fp_mac(if subtract { a ^ 0x80000000u64 } else { a }, b, d, 32u8, mut local)
+        out.put(j, 32u64, value)
+    }
+    out.store(mut st, i.rd)
+    true
+}
+
+// Rotate the complex second operand in quarter turns. FCMLA contributes
+// one of the two terms of the complex product at a time.
+fn vector_complex(mut st: GuestState, i: DecodedInsn, mut local: CpuLocal) -> bool {
+    let indexed = (i.raw & 0x01000000u32) != 0u32
+    let add = !indexed && (i.raw & 0x2000u32) != 0u32
+    let bits = i.shift.to_u64()
+    let lanes = vector_count(i, bits)
+    let rotate = i.ra
+    let odd = (rotate & 1u8) != 0u8
+    let out = LaneResult { lo: 0u64, hi: 0u64 }
+    for j in 0..lanes {
+        let part = j & 1u64
+        let pair = j - part
+        let n = if add { j } else { pair + (rotate & 1u8).to_u64() }
+        let m = if indexed { i.shift_amt.to_u64() * 2u64 } else { pair }
+        let a = vlane(st, i.rn, bits, n)
+        let b = vlane(st, i.rm, bits, m + (if odd { part ^ 1u64 } else { part }))
+        let negate = ((rotate & 2u8) != 0u8) != (odd && part == 0u64)
+        let other = if negate { b ^ fp_sign(i.shift) } else { b }
+        let value = if add { fp_binary_lane(a, other, 0u64, i.shift, 2u8, false, false, mut local) }
+            else { fp_mac(a, other, vlane(st, i.rd, bits, j), i.shift, mut local) }
+        out.put(j, bits, value)
+    }
+    out.store(mut st, i.rd)
+    true
+}

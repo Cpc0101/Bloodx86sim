@@ -1,0 +1,316 @@
+namespace a64_core
+
+// The register file stays unchanged until the last lane is read. This
+// covers source/destination overlap, table wrap from v31 to v0 and the
+// upper-half variants of all widening and narrowing operations.
+@derive(Copy)
+struct LaneResult {
+    lo: u64
+    hi: u64
+}
+
+@inline(always)
+fn LaneResult.put(mut out: LaneResult, lane: u64, bits: u64, value: u64) {
+    let start = lane * bits
+    let part = (value & lane_mask(bits)) << (start & 63u64)
+    if start < 64u64 { out.lo = out.lo | part } else { out.hi = out.hi | part }
+}
+
+@inline(always)
+fn LaneResult.store(out: LaneResult, mut st: GuestState, index: u8) {
+    st.v_lo[index.to_u64()] = out.lo
+    st.v_hi[index.to_u64()] = out.hi
+}
+
+@inline(always)
+fn vlane(st: GuestState, index: u8, bits: u64, lane: u64) -> u64 {
+    lane_bits(st.v_lo[index.to_u64()], st.v_hi[index.to_u64()], bits, lane)
+}
+
+@inline(always)
+fn vector_count(i: DecodedInsn, bits: u64) -> u64 {
+    if (i.raw & 0x10000000u32) != 0u32 { 1u64 }
+    else if i.is_64 { 128u64 / bits }
+    else { 64u64 / bits }
+}
+
+fn decode_integer_vector(orig: DecodedInsn) -> DecodedInsn {
+    let i = orig
+    let raw = i.raw
+    let u = (raw & 0x20000000u32) != 0u32
+    let scalar = (raw & 0x10000000u32) != 0u32
+    let size = ((raw >> 22u32) & 3u32).to_u8()
+    i.shift = size
+    if (raw & 0x8f800400u32) == 0x0f000400u32 {
+        let imm = ((raw >> 16u32) & 127u32).to_u8()
+        if imm < 8u8 { return orig }
+        let op = ((raw >> 11u32) & 31u32).to_u8()
+        let right = op <= 8u8 || op >= 28u8
+        let width = if imm >= 64u8 { 64u8 } else if imm >= 32u8 { 32u8 }
+            else if imm >= 16u8 { 16u8 } else { 8u8 }
+        if (!i.is_64 && width == 64u8) || (op == 20u8 && (scalar || width == 64u8)) ||
+            (op >= 28u8 && width == 8u8) || ((op == 8u8 || op == 12u8) && !u) ||
+            (scalar && width != 64u8 && op < 12u8) { return orig }
+        if (op <= 14u8 && (op & 1u8) == 0u8) || op == 20u8 || op == 28u8 || op == 31u8 {
+            i.op = .NeonShiftImm
+            i.ra = op
+            i.shift = width
+            i.shift_amt = if right { 2u8 * width - imm } else { imm - width }
+        }
+        return i
+    }
+    if (raw & 0xbf208c00u32) == 0x0e000800u32 {
+        let kind = ((raw >> 12u32) & 7u32).to_u8()
+        if (!i.is_64 && size == 3u8) || (kind & 3u8) == 0u8 { return orig }
+        i.op = .NeonPermute
+        i.ra = kind
+    } else if (raw & 0xbfe08400u32) == 0x2e000000u32 {
+        i.shift_amt = ((raw >> 11u32) & 15u32).to_u8()
+        if !i.is_64 && i.shift_amt >= 8u8 { return orig }
+        i.op = .NeonExtract
+    } else if (raw & 0xbfe08c00u32) == 0x0e000000u32 {
+        i.op = .NeonTable
+        i.ra = ((raw >> 13u32) & 3u32).to_u8() + 1u8
+    } else if (raw & 0x8f200c00u32) == 0x0e200000u32 {
+        let op = ((raw >> 12u32) & 15u32).to_u8()
+        let doubled = op == 9u8 || op == 11u8 || op == 13u8
+        if (size == 3u8 && op != 14u8) || (scalar && !doubled) || (doubled && (u || size == 0u8)) ||
+            op == 15u8 || (op == 14u8 && (u || (size != 0u8 && size != 3u8))) { return orig }
+        i.op = .NeonLong
+        i.ra = op
+    } else if (raw & 0x8f200400u32) == 0x0e200400u32 {
+        let op = ((raw >> 11u32) & 31u32).to_u8()
+        if op >= 24u8 || (op >= 8u8 && op <= 11u8) || op == 3u8 { return orig }
+        if op == 16u8 && !scalar { return orig }
+        if op == 17u8 && u && !scalar { return orig }
+        if op == 6u8 && !u && !scalar { return orig }
+        if op == 19u8 && !u { return orig }
+        let sat = op == 1u8 || op == 5u8
+        let wide = (op == 6u8 || op == 7u8 || op == 16u8 || op == 17u8 || (op == 23u8 && !scalar))
+        if (size == 3u8 && (!i.is_64 || (!sat && !wide))) || (scalar && !sat && op != 22u8 && !(wide && size == 3u8))
+            || (op == 19u8 && size != 0u8) || (op == 22u8 && size == 0u8) || (op == 23u8 && u) { return orig }
+        i.op = .NeonMath
+        i.ra = op
+    }
+    i
+}
+
+fn vector_permute(mut st: GuestState, i: DecodedInsn) -> bool {
+    let bits = 8u64 << i.shift.to_u64()
+    let lanes = vector_count(i, bits)
+    let out = LaneResult { lo: 0u64, hi: 0u64 }
+    let high = (i.ra >> 2u8).to_u64()
+    let op = i.ra & 3u8
+    for j in 0..lanes {
+        let v = 0u64
+        if i.op == .NeonTable {
+            let ix = vlane(st, i.rm, 8u64, j)
+            if ix < 16u64 * i.ra.to_u64() {
+                let reg = (i.rn + (ix >> 4u64).to_u8()) & 31u8
+                v = vlane(st, reg, 8u64, ix & 15u64)
+            } else if (i.raw & 0x1000u32) != 0u32 { v = vlane(st, i.rd, 8u64, j) }
+        } else if i.op == .NeonExtract || op == 1u8 {
+            let ix = if i.op == .NeonExtract { j + i.shift_amt.to_u64() } else { 2u64 * j + high }
+            v = vlane(st, if ix >= lanes { i.rm } else { i.rn }, bits, ix % lanes)
+        } else {
+            let reg = if (j & 1u64) == 0u64 { i.rn } else { i.rm }
+            let ix = if op == 2u8 { (j & 0xfeu64) + high } else { (j + lanes * high) / 2u64 }
+            v = vlane(st, reg, bits, ix)
+        }
+        out.put(j, bits, v)
+    }
+    out.store(mut st, i.rd)
+    true
+}
+
+@overflow(wrap)
+fn vector_shift_imm(mut st: GuestState, i: DecodedInsn, mut local: CpuLocal) -> bool {
+    let bits = i.shift.to_u64()
+    let op = i.ra
+    let u = (i.raw & 0x20000000u32) != 0u32
+    let amount = i.shift_amt.to_u64()
+    let wide = op == 20u8
+    let result_bits = if wide { bits * 2u64 } else { bits }
+    let lanes = if wide { 64u64 / bits } else { vector_count(i, bits) }
+    let base = if wide && i.is_64 { lanes } else { 0u64 }
+    let out = LaneResult { lo: 0u64, hi: 0u64 }
+    for j in 0..lanes {
+        let a = vlane(st, i.rn, bits, j + base)
+        let d = vlane(st, i.rd, bits, j)
+        let v = 0u64
+        if op <= 6u8 {
+            v = shift_right(a, bits, amount, u, (op & 4u8) != 0u8)
+            if (op & 2u8) != 0u8 { v = v + d }
+        } else if op == 8u8 {
+            v = if amount == bits { d } else { (d & (lane_mask(bits) << (bits - amount))) | (a >> amount) }
+        } else if op == 10u8 {
+            v = a << amount
+            if u && amount != 0u64 { v = v | (d & lane_mask(amount)) }
+        } else if op == 12u8 && (a >> (bits - 1u64)) != 0u64 {
+            local.fpsr = local.fpsr | FPSR_QC
+        } else if op <= 14u8 {
+            v = shift_lane(a, bits, amount.to_i64(), u, false, true, mut local)
+        } else if wide {
+            v = (if u { a } else { sign_extend(a, i.shift).to_u64() }) << amount
+        } else if op == 28u8 {
+            v = fp_from_int(a, i.shift, u, i.shift_amt, i.shift, mut local)
+        } else {
+            let f = fp_scale(fp_read(fp_input(a, i.shift, mut local), i.shift), i.shift_amt, false)
+            v = fp_to_int(f, i.shift, u, 3u8, mut local)
+        }
+        out.put(j, result_bits, v)
+    }
+    out.store(mut st, i.rd)
+    true
+}
+
+@overflow(wrap)
+fn sat_add(a: u64, b: u64, bits: u64, u: bool, sub: bool, mut local: CpuLocal) -> u64 {
+    let mask = lane_mask(bits)
+    let r = if sub { a - b } else { a + b }
+    if u {
+        if (sub && a < b) || (!sub && b > mask - a) {
+            local.fpsr = local.fpsr | FPSR_QC
+            return if sub { 0u64 } else { mask }
+        }
+    } else {
+        let sign = 1u64 << (bits - 1u64)
+        if (((a ^ b) & sign) != 0u64) == sub && ((a ^ r) & sign) != 0u64 {
+            local.fpsr = local.fpsr | FPSR_QC
+            return if (a & sign) != 0u64 { sign } else { sign - 1u64 }
+        }
+    }
+    r & mask
+}
+
+@overflow(wrap)
+fn doubled_product(a: u64, b: u64, bits: u64, rounded: bool, mut local: CpuLocal) -> u64 {
+    let product = a * b
+    let sign = 1u64 << (2u64 * bits - 1u64)
+    if product == sign >> 1u64 {
+        local.fpsr = local.fpsr | FPSR_QC
+        return sign - 1u64
+    }
+    let bias = if rounded { 1u64 << (bits - 1u64) } else { 0u64 }
+    (product << 1u64) + bias
+}
+
+fn poly8(a: u64, b: u64) -> u64 {
+    let r = 0u64
+    for k in 0..8u64 {
+        if ((b >> k) & 1u64) != 0u64 { r = r ^ (a << k) }
+    }
+    r
+}
+
+@overflow(wrap)
+fn vector_math(mut st: GuestState, i: DecodedInsn, mut local: CpuLocal) -> bool {
+    let op = i.ra
+    let bits = 8u64 << i.shift.to_u64()
+    let u = (i.raw & 0x20000000u32) != 0u32
+    let lanes = vector_count(i, bits)
+    let pair = op == 20u8 || op == 21u8 || op == 23u8
+    let mask = lane_mask(bits)
+    let sign = if u { 0u64 } else { 1u64 << (bits - 1u64) }
+    let out = LaneResult { lo: 0u64, hi: 0u64 }
+    for j in 0..lanes {
+        let r = if pair && j >= lanes / 2u64 { i.rm } else { i.rn }
+        let ix = if pair { (j * 2u64) % lanes } else { j }
+        let a = vlane(st, r, bits, ix)
+        let b = if pair { vlane(st, r, bits, ix + 1u64) } else { vlane(st, i.rm, bits, j) }
+        let d = vlane(st, i.rd, bits, j)
+        let gt = (a ^ sign) > (b ^ sign)
+        let v = match op {
+            0u8 | 2u8 | 4u8 => {
+                let x = if u { a } else { sign_extend(a, bits.to_u8()).to_u64() }
+                let y = if u { b } else { sign_extend(b, bits.to_u8()).to_u64() }
+                let sum = if op == 4u8 { x - y } else { x + y + (op >> 1u8).to_u64() }
+                sum >> 1u64
+            }
+            1u8 | 5u8 => sat_add(a, b, bits, u, op == 5u8, mut local)
+            6u8 | 7u8 => if gt || (op == 7u8 && a == b) { mask } else { 0u64 }
+            12u8 | 13u8 | 20u8 | 21u8 => if gt == ((op & 1u8) == 0u8) { a } else { b }
+            14u8 | 15u8 => {
+                let difference = if gt { a - b } else { b - a }
+                if op == 15u8 { d + difference } else { difference }
+            }
+            16u8 => if u { a - b } else { a + b }
+            17u8 => if (u && a == b) || (!u && (a & b) != 0u64) { mask } else { 0u64 }
+            18u8 => if u { d - a * b } else { d + a * b }
+            19u8 => poly8(a, b)
+            22u8 => {
+                let x = sign_extend(a, bits.to_u8()).to_u64()
+                let y = sign_extend(b, bits.to_u8()).to_u64()
+                doubled_product(x, y, bits, u, mut local) >> bits
+            }
+            23u8 => a + b
+            _ => return false
+        }
+        out.put(j, bits, v)
+    }
+    out.store(mut st, i.rd)
+    true
+}
+
+@overflow(wrap)
+fn vector_long(mut st: GuestState, i: DecodedInsn, mut local: CpuLocal) -> bool {
+    let op = i.ra
+    let bits = 8u64 << i.shift.to_u64()
+    let u = (i.raw & 0x20000000u32) != 0u32
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let lanes = if scalar { 1u64 } else { 64u64 / bits }
+    let base = if i.is_64 && !scalar { lanes } else { 0u64 }
+    let narrow = op == 4u8 || op == 6u8
+    let wide = bits * 2u64
+    let out = LaneResult { lo: 0u64, hi: 0u64 }
+    if op == 14u8 && bits == 64u64 {
+        let a = vlane(st, i.rn, bits, base)
+        let b = vlane(st, i.rm, bits, base)
+        out.lo = if (b & 1u64) != 0u64 { a } else { 0u64 }
+        for k in 1u64..64u64 {
+            if ((b >> k) & 1u64) != 0u64 {
+                out.lo = out.lo ^ (a << k)
+                out.hi = out.hi ^ (a >> (64u64 - k))
+            }
+        }
+        out.store(mut st, i.rd)
+        return true
+    }
+    for j in 0..lanes {
+        if narrow {
+            let x = vlane(st, i.rn, wide, j)
+            let y = vlane(st, i.rm, wide, j)
+            let total = if op == 4u8 { x + y } else { x - y }
+            let bias = if u { 1u64 << (bits - 1u64) } else { 0u64 }
+            out.put(j, bits, (total + bias) >> bits)
+            continue
+        }
+        let x = vlane(st, i.rn, bits, j + base)
+        let y = vlane(st, i.rm, bits, j + base)
+        let d = vlane(st, i.rd, wide, j)
+        let a = if op == 1u8 || op == 3u8 { vlane(st, i.rn, wide, j) }
+            else if u { x } else { sign_extend(x, bits.to_u8()).to_u64() }
+        let b = if u { y } else { sign_extend(y, bits.to_u8()).to_u64() }
+        let value = match op {
+            0u8 | 1u8 => a + b
+            2u8 | 3u8 => a - b
+            5u8 | 7u8 => {
+                let delta = if a.to_i64() > b.to_i64() { a - b } else { b - a }
+                if op == 5u8 { d + delta } else { delta }
+            }
+            8u8 => d + a * b
+            10u8 => d - a * b
+            12u8 => a * b
+            9u8 | 11u8 | 13u8 => {
+                let product = doubled_product(a, b, bits, false, mut local)
+                if op == 13u8 { product } else { sat_add(d, product, wide, false, op == 11u8, mut local) }
+            }
+            14u8 => poly8(x, y)
+            _ => return false
+        }
+        out.put(j, wide, value)
+    }
+    if narrow && i.is_64 { st.v_hi[i.rd.to_u64()] = out.lo }
+    else { out.store(mut st, i.rd) }
+    true
+}

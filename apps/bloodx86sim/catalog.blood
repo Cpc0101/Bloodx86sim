@@ -1,0 +1,201 @@
+namespace bloodx86sim
+
+fn backend_json(cmd: std.sys.Command) -> std.json.Value needs { std.sys.Process, std.sys.Stdio } {
+    let output = capture_query(cmd.clone())
+    try {
+        std.json.Value.parse(output)?
+    } catch {
+        _ => {
+            control_error("expected a JSON document from ${cmd.program} ${std.text.join(cmd.args, " ")}", 1u8)
+            .Null
+        }
+    }
+}
+
+fn model_list() -> Vec<sim_ctl.SimType> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cmd = backend_command()
+    cmd.args.push("device")
+    cmd.args.push("models")
+    let rows = sim_ctl.parse_models(capture_query(move cmd))
+    if rows.is_empty() { control_error("device models returned no simulator models", 1u8) }
+    rows
+}
+
+fn sim_catalog(kind: str) -> std.json.Value needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cmd = backend_command()
+    cmd.args.push("tool")
+    cmd.args.push("xcrun")
+    cmd.args.push("simctl")
+    cmd.args.push("list")
+    if kind != "" { cmd.args.push(kind.clone()) }
+    cmd.args.push("-j")
+    backend_json(cmd)
+}
+
+fn catalog_devices(catalog: std.json.Value) -> Map<str, Vec<std.json.Value>> needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        let devices = catalog.get("devices")?
+        std.json.decode<Map<str, Vec<std.json.Value>>>(devices.encode())?
+    } catch {
+        _ => {
+            control_error("invalid device list from xcrun simctl", 1u8)
+            Map.new<str, Vec<std.json.Value>>()
+        }
+    }
+}
+
+fn catalog_rows(catalog: std.json.Value, field: str) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        let rows = catalog.get(field)?
+        std.json.decode<Vec<std.json.Value>>(rows.encode())?
+    } catch {
+        _ => {
+            control_error("invalid ${field} list from backend", 1u8)
+            Vec.new<std.json.Value>()
+        }
+    }
+}
+
+fn resolve_device(device: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if device == "" || device.starts_with("-") { control_error("expected a device name or UDID", 2u8) }
+    if device != "booted" { return device.clone() }
+    let devices = catalog_devices(sim_catalog("devices"))
+    let result = ""
+    for runtime in devices.keys_view() {
+        let .Some(rows) = devices.get_view(runtime) else { continue }
+        for row in rows {
+            if sim_ctl.json_string(row, "state") != "Booted" { continue }
+            if result != "" { control_error("more than one booted device. Specify a UDID.", 1u8) }
+            result = sim_ctl.json_string(row, "udid")
+            if result == "" || result.starts_with("-") { control_error("booted device has no valid UDID", 1u8) }
+        }
+    }
+    if result == "" { control_error("no booted device", 1u8) }
+    result
+}
+
+fn resolve_model(model: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !model.starts_with("com.apple.CoreSimulator.SimDeviceType.") && !model.contains(",") { return model.clone() }
+    let result = ""
+    for row in model_list() {
+        if row.identifier == model { return row.name.clone() }
+        if row.modelIdentifier == model && (result == "" || row.name.len() < result.len()) { result = row.name.clone() }
+    }
+    if result == "" { control_error("unknown simulator device type ${model}", 2u8) }
+    result
+}
+
+fn show_device_list(devices: Map<str, Vec<std.json.Value>>) needs { std.sys.Stdio } {
+    write_line("== Devices ==")
+    for runtime in devices.keys_view() {
+        let .Some(rows) = devices.get_view(runtime) else { continue }
+        let label = runtime.replace("com.apple.CoreSimulator.SimRuntime.", "")
+        let name = label.split("-")
+        let title = if name.len() > 1u64 { "${name[0u64]} ${sim_ctl.runtime_version(runtime)}" } else { label }
+        write_line("-- ${title} --")
+        for row in rows {
+            let name = sim_ctl.json_string(row, "name")
+            let udid = sim_ctl.json_string(row, "udid")
+            let state = sim_ctl.json_string(row, "state")
+            let note = if sim_ctl.available(row) { "" } else { " (unavailable)" }
+            write_line("    ${name} (${udid}) (${state})${note}")
+        }
+    }
+}
+
+fn list_pairs(as_json: bool) -> str needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cmd = backend_command()
+    cmd.args.push("list")
+    cmd.args.push("pairs")
+    cmd.args.push("--json")
+    let pairs = Map.new<str, std.json.Value>()
+    if !as_json { write_line("== Device Pairs ==") }
+    for row in catalog_rows(backend_json(cmd), "pairs") {
+        let id = sim_ctl.json_string(row, "pair")
+        let phone = row.get("phone") ?? std.json.Value.Null
+        let watch = row.get("watch") ?? std.json.Value.Null
+        if id == "" || !phone.is_object() || !watch.is_object() { control_error("invalid device pair", 1u8) }
+        let active = (row.get("active") ?? std.json.Value.Null).as_bool() ?? false
+        let connected = (row.get("connected") ?? std.json.Value.Null).as_bool() ?? false
+        let status = if active { "active" } else { "inactive" }
+        let connection = if connected { "connected" } else { "disconnected" }
+        let state = "(${status}, ${connection})"
+        if !as_json {
+            write_line("${id} ${state}")
+            write_line("    Watch: ${sim_ctl.json_string(watch, "name")} (${sim_ctl.json_string(watch, "udid")})")
+            write_line("    Phone: ${sim_ctl.json_string(phone, "name")} (${sim_ctl.json_string(phone, "udid")})")
+        }
+        let pair = std.json.object()
+        pair.push("phone", phone)
+        pair.push("watch", watch)
+        pair.push("state", .Str(state))
+        pairs.insert(id, pair.finish())
+    }
+    std.json.encode(pairs)
+}
+
+fn simctl_list(args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let kind = ""
+    let as_json = false
+    let filters = Vec.new<str>()
+    for i in 1u64..args.len() {
+        let arg = args[i]
+        if arg == "-j" || arg == "--json" {
+            as_json = true
+        } else if arg == "devices" || arg == "runtimes" || arg == "devicetypes" || arg == "pairs" {
+            if kind != "" { control_error("specify just one simctl list category", 2u8) }
+            kind = arg.clone()
+        } else if arg.starts_with("-") {
+            control_error("unknown simctl list option ${arg}", 2u8)
+        } else {
+            filters.push(arg.clone())
+        }
+    }
+    if kind == "" && !filters.is_empty() { kind = "devices" }
+    if kind == "pairs" && !filters.is_empty() { control_error("list pairs takes no filters", 2u8) }
+    let sections = Vec.new<str>()
+    if kind == "" || kind == "devicetypes" {
+        let entries = Vec.new<sim_ctl.SimType>()
+        if !as_json { write_line("== Device Types ==") }
+        for row in move model_list() {
+            let include = true
+            for filter in filters {
+                if filter != "available" && !row.name.contains(filter) && !row.identifier.contains(filter) && !row.modelIdentifier.contains(filter) {
+                    include = false
+                }
+            }
+            if !include { continue }
+            if !as_json { write_line("${row.name} (${row.identifier})") }
+            entries.push(move row)
+        }
+        sections.push("\"devicetypes\":${std.json.encode(entries)}")
+    }
+    if kind == "" || kind == "devices" || kind == "runtimes" {
+        let catalog = sim_catalog(kind)
+        if kind != "devices" {
+            let entries = Vec.new<std.json.Value>()
+            if !as_json { write_line("== Runtimes ==") }
+            for row in move catalog_rows(catalog, "runtimes") {
+                let id = sim_ctl.json_string(row, "identifier")
+                if !sim_ctl.matches_filter(row, id, filters) { continue }
+                if !as_json {
+                    let name = sim_ctl.json_string(row, "name")
+                    let build = sim_ctl.json_string(row, "buildversion")
+                    let version = sim_ctl.json_string(row, "version")
+                    write_line("${name} (${version} - ${build}) - ${id}")
+                }
+                entries.push(move row)
+            }
+            sections.push("\"runtimes\":${std.json.encode(entries)}")
+        }
+        if kind != "runtimes" {
+            let devices = sim_ctl.select_devices(all_devices(catalog), filters)
+            if !as_json { show_device_list(devices) }
+            sections.push("\"devices\":${std.json.encode(devices)}")
+        }
+    }
+    if kind == "" || kind == "pairs" {
+        sections.push("\"pairs\":${list_pairs(as_json)}")
+    }
+    if as_json { write_line("{${std.text.join(sections, ",")}}") }
+}

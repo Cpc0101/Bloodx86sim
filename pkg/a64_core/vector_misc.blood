@@ -1,0 +1,167 @@
+namespace a64_core
+
+// Two-register miscellaneous and across-lane instructions. op includes
+// the high opcode bit in bit 16, so the 0x20 and 0x21 groups stay distinct.
+fn decode_misc_vector(orig: DecodedInsn) -> DecodedInsn {
+    let i = orig
+    let raw = i.raw
+    let scalar = (raw & 0x10000000u32) != 0u32
+    let u = (raw & 0x20000000u32) != 0u32
+    let size = ((raw >> 22u32) & 3u32).to_u8()
+    let op = ((raw >> 12u32) & 31u32).to_u8()
+    i.ra = op
+    i.shift = size
+    if (raw & 0x00100000u32) != 0u32 {
+        if scalar && (op != 27u8 || u || size != 3u8) { return orig }
+        if !scalar && (size == 3u8 || (size == 2u8 && !i.is_64)) { return orig }
+        if op == 3u8 || op == 10u8 || op == 26u8 || (op == 27u8 && !u) {
+            i.op = .NeonReduce
+        }
+        return i
+    }
+    if (op == 22u8 && ((u && size == 1u8) || (!scalar && !u && size < 3u8))) ||
+        (op == 23u8 && !scalar && !u && size < 2u8) ||
+        (op >= 30u8 && !scalar && size < 2u8 && (size == 0u8 || i.is_64)) {
+        i.op = .NeonConvert
+        return i
+    }
+    if size == 3u8 && !i.is_64 { return orig }
+    let valid = match op {
+        0u8 => !scalar && size < (if u { 2u8 } else { 3u8 })
+        1u8 => !scalar && !u && size == 0u8
+        2u8 | 4u8 | 6u8 => !scalar && size < 3u8
+        3u8 | 7u8 => true
+        5u8 => !scalar && (size == 0u8 || (u && size == 1u8))
+        8u8 | 9u8 | 10u8 | 11u8 => (!scalar || size == 3u8) && (op != 10u8 || !u)
+        18u8 => size < 3u8 && (!scalar || u)
+        19u8 => size < 3u8 && !scalar && u
+        20u8 => size < 3u8
+        28u8 => !scalar && size == 2u8
+        _ => false
+    }
+    if valid {
+        i.op = .NeonUnary
+        if op == 5u8 { i.shift = 0u8 }
+    }
+    i
+}
+
+@overflow(wrap)
+fn vector_reduce(mut st: GuestState, i: DecodedInsn) -> bool {
+    let bits = 8u64 << i.shift.to_u64()
+    let lanes = (if i.is_64 { 128u64 } else { 64u64 }) / bits
+    let u = (i.raw & 0x20000000u32) != 0u32
+    let sign = if u { 0u64 } else { 1u64 << (bits - 1u64) }
+    let sum = i.ra == 3u8 || i.ra == 27u8
+    let width = if i.ra == 3u8 { bits * 2u64 } else { bits }
+    let value = 0u64
+    for j in 0..lanes {
+        let a = vlane(st, i.rn, bits, j)
+        if sum {
+            value = value + (if u { a } else { sign_extend(a, bits.to_u8()).to_u64() })
+        } else if j == 0u64 || ((a ^ sign) > (value ^ sign)) == (i.ra == 10u8) {
+            value = a
+        }
+    }
+    st.v_lo[i.rd.to_u64()] = value & lane_mask(width)
+    st.v_hi[i.rd.to_u64()] = 0u64
+    true
+}
+
+// SUQADD uses an unsigned source and a signed accumulator. Flipping the
+// accumulator sign bit maps its entire range to [0, 2^bits - 1] even for
+// 64-bit inputs. USQADD adds or subtracts the signed source's magnitude.
+@overflow(wrap)
+fn mixed_sat_add(a: u64, d: u64, bits: u64, u: bool, mut local: CpuLocal) -> u64 {
+    let sign = 1u64 << (bits - 1u64)
+    if !u { return sat_add(d ^ sign, a, bits, true, false, mut local) ^ sign }
+    let subtract = (a & sign) != 0u64
+    let magnitude = if subtract { (0u64 - a) & lane_mask(bits) } else { a }
+    sat_add(d, magnitude, bits, true, subtract, mut local)
+}
+
+fn unsigned_estimate(x: u64, rsqrt: bool) -> u64 {
+    if rsqrt {
+        if x < 0x40000000u64 { return 0xffffffffu64 }
+        let small = x < 0x80000000u64
+        let scale = if small { 1024.0 } else { 512.0 }
+        let top = (x >> (if small { 22u64 } else { 23u64 })) | 1u64
+        return std.f64.round(256.0 * std.f64.sqrt(scale / top.to_f64())).to_u64() << 23u64
+    }
+    if x < 0x80000000u64 { return 0xffffffffu64 }
+    std.f64.round(262144.0 / (2u64 * (x >> 23u64) + 1u64).to_f64()).to_u64() << 23u64
+}
+
+@overflow(wrap)
+fn vector_unary(mut st: GuestState, i: DecodedInsn, mut local: CpuLocal) -> bool {
+    let op = i.ra
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let u = (i.raw & 0x20000000u32) != 0u32
+    let bits = 8u64 << i.shift.to_u64()
+    let pair = op == 2u8 || op == 6u8
+    let narrow = op == 18u8 || op == 20u8
+    let src = if narrow { bits * 2u64 } else { bits }
+    let dst = if pair || op == 19u8 { bits * 2u64 } else { bits }
+    let lanes = if !scalar && (narrow || op == 19u8) { 64u64 / bits } else { vector_count(i, dst) }
+    let out = LaneResult { lo: 0u64, hi: 0u64 }
+    for j in 0..lanes {
+        let index = if op <= 1u8 {
+            let block = if op == 1u8 { 16u64 } else if u { 32u64 } else { 64u64 }
+            j ^ (block / bits - 1u64)
+        } else if pair { j * 2u64 }
+        else if op == 19u8 && i.is_64 { j + lanes } else { j }
+        let a = vlane(st, i.rn, src, index)
+        let d = vlane(st, i.rd, dst, j)
+        let sign = 1u64 << (bits - 1u64)
+        let neg = (a & sign) != 0u64
+        let v = match op {
+            0u8 | 1u8 => a
+            2u8 | 6u8 => {
+                let b = vlane(st, i.rn, src, index + 1u64)
+                let x = if u { a } else { sign_extend(a, bits.to_u8()).to_u64() }
+                let y = if u { b } else { sign_extend(b, bits.to_u8()).to_u64() }
+                x + y + (if op == 6u8 { d } else { 0u64 })
+            }
+            3u8 => mixed_sat_add(a, d, bits, u, mut local)
+            4u8 => {
+                let top = if u { 0u64 } else { a >> (bits - 1u64) }
+                let count = 0u64
+                let start = if u { 0u64 } else { 1u64 }
+                for k in start..bits {
+                    if ((a >> (bits - k - 1u64)) & 1u64) != top { break }
+                    count = count + 1u64
+                }
+                count
+            }
+            5u8 => {
+                let value = 0u64
+                if !u {
+                    let x = a - ((a >> 1u64) & 0x55u64)
+                    x = (x & 0x33u64) + ((x >> 2u64) & 0x33u64)
+                    value = (x + (x >> 4u64)) & 15u64
+                } else if (i.raw & 0x00400000u32) == 0u32 { value = a ^ 255u64 }
+                else {
+                    for k in 0..8u64 { value = (value << 1u64) | ((a >> k) & 1u64) }
+                }
+                value
+            }
+            7u8 | 11u8 => {
+                if op == 7u8 && a == sign {
+                    local.fpsr = local.fpsr | FPSR_QC
+                    sign - 1u64
+                } else if u || neg { 0u64 - a } else { a }
+            }
+            8u8 => if !neg && (u || a != 0u64) { lane_mask(bits) } else { 0u64 }
+            9u8 => if (neg && u) || a == 0u64 { lane_mask(bits) } else { 0u64 }
+            10u8 => if neg { lane_mask(bits) } else { 0u64 }
+            18u8 | 20u8 => narrow_lane(a, bits, 0u64, u, op == 20u8, false, mut local)
+            19u8 => a << bits
+            28u8 => unsigned_estimate(a, u)
+            _ => return false
+        }
+        out.put(j, dst, v)
+    }
+    if narrow && !scalar && i.is_64 { st.v_hi[i.rd.to_u64()] = out.lo }
+    else { out.store(mut st, i.rd) }
+    true
+}

@@ -1,0 +1,41 @@
+namespace sim_ctl
+
+// Keep command boundaries even when the device or AppRun path has spaces.
+// No shell interpretation and no assumptions about the runtime's version.
+@derive(Eq, Show, std.Json)
+pub struct LaunchPlan {
+    pub check: Vec<str>
+    pub limits: Vec<str>
+    pub gpu: Vec<str>
+    pub start: Vec<str>
+    pub wait: Vec<str>
+    pub stop: Vec<str>
+}
+
+fn launch_argv(program: str, args: [str]) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push(program.clone())
+    for arg in args { argv.push(arg.clone()) }
+    argv
+}
+
+pub fn launch_plan(program: str, device: str) -> LaunchPlan {
+    LaunchPlan {
+        check: launch_argv(program, ["check", "--no-aot"])
+        limits: launch_argv(program, ["limits", "check", device.clone()])
+        gpu: launch_argv(program, ["gpu", device.clone(), "list"])
+        start: launch_argv(program, ["start", device.clone()])
+        wait: launch_argv(program, ["--phone", device.clone(), "wait", "home", "240"])
+        stop: launch_argv(program, ["stop", device.clone()])
+    }
+}
+
+test "launch plan keeps a device name and executable as single arguments" {
+    let plan = launch_plan("/tmp/App Run", "Phone A")
+    assert plan.start.len() == 3u64
+    assert plan.start[0u64] == "/tmp/App Run"
+    assert plan.start[1u64] == "start"
+    assert plan.start[2u64] == "Phone A"
+    assert plan.wait[2u64] == "Phone A"
+    assert plan.limits[3u64] == "Phone A"
+}

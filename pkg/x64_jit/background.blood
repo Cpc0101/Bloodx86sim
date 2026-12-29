@@ -1,0 +1,156 @@
+namespace x64_jit
+
+// The dispatch owner copies at most one basic block into a work item.
+// No compiler thread borrows guest memory, the dispatch table or the W^X
+// arena. Publication runs only at a quiescent dispatch boundary.
+const WAIT_FOR_COMPILER: u32 = 0xffffffffu32
+
+pub struct TranslationQueue {
+    pub epoch: u64
+    pub owner: u64
+    pub used: u64
+    pub limit: u64
+    pub jobs: [u64; 64]
+}
+
+fn TranslationQueue.new() -> TranslationQueue {
+    TranslationQueue { epoch: 1u64, owner: 0u64, used: 0u64, limit: 0u64, jobs: [0u64; 64] }
+}
+
+struct WorkItem {
+    epoch: u64
+    owner: u64
+    pc: u64
+    len: u64
+    source: [u8; 256]
+    result: Asm
+    compiled: bool
+    looped: bool
+}
+
+fn TranslationQueue.issue(mut q: TranslationQueue, mem: [u8], pc: u64) -> bool {
+    if q.used >= q.limit || pc >= mem.len { return false }
+    let len = 4096u64 - (pc & 4095u64)
+    if len > 256u64 { len = 256u64 }
+    if len > mem.len - pc { len = mem.len - pc }
+    if len < 4u64 { return false }
+    let work = WorkItem {
+        epoch: q.epoch
+        owner: q.owner
+        pc
+        len
+        source: [0u8; 256]
+        result: Asm.with_capacity(0u64)
+        compiled: false
+        looped: false
+    }
+    for i in 0..len { work.source[i] = mem[pc + i] }
+    match std.hot.try_box_new_shared(move work) {
+        .Ok(id) => {
+            q.jobs[q.used] = id
+            q.used = q.used + 1u64
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+fn JitEngine.cache_entry(mut e: JitEngine, pc: u64, address: u64) needs { std.Unsafe } {
+    let slot = ((pc >> 2u64) ^ (pc >> 16u64)) & e.dispatch.mask
+    let ptr = std.ffi.Ptr.from_raw<u64>(e.dispatch.base + (slot << 4u64))
+    let old = ptr.read_at(1u64)
+    if old >= e.slab.base && old < e.slab.base + e.slab.used {
+        let tag = ptr.read_at(0u64)
+        if tag != pc { let _ = e.victims.insert(tag, old) }
+    }
+    e.dispatch.insert(pc, address)
+}
+
+// jobs[0] receives the count. jobs[1..=count] are single-use work tokens.
+// All tokens must be published or discarded by the owner.
+@export("bloodx86_engine_run_queued")
+pub fn export_queued(handle: u64, mut st: a64_core.GuestState, mut local: a64_core.CpuLocal,
+    mut mem: [u8], mem_base_ptr: u64, pages: [u8], page_table: u64, blocks: u64, mut jobs: [u64]) -> u64 {
+    if jobs.len == 0u64 { return 0u64 }
+    jobs[0u64] = 0u64
+    if blocks == 0u64 || mem.len == 0u64 || (mem.len & 4095u64) != 0u64 || pages.len != mem.len / 4096u64 { return 0u64 }
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return 0u64 }
+    eng.local = local
+    eng.queue.owner = handle
+    eng.queue.limit = if jobs.len > 65u64 { 64u64 } else { jobs.len - 1u64 }
+    let ran = provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            try { eng.run_mapped(mut st, mut mem, mem_base_ptr, blocks, pages, page_table)? } catch { _ => 0u64 }
+        }
+    }
+    jobs[0u64] = eng.queue.used
+    for i in 0..eng.queue.used { jobs[i + 1u64] = eng.queue.jobs[i] }
+    eng.queue.used = 0u64
+    eng.queue.limit = 0u64
+    local = eng.local
+    eng.local = a64_core.CpuLocal.new()
+    let _ = std.hot.try_box_put(handle, move eng)
+    ran
+}
+
+@export("bloodx86_compile_ticket")
+pub fn export_compile_ticket(id: u64) -> i32 {
+    let .Some(item) = std.hot.try_box_take<WorkItem>(id) else { return -1i32 }
+    item.result.clear()
+    let result = compile_block_at(item.source[0u64..item.len], 0u64, item.pc, 64u32, mut item.result)
+    item.compiled = result.ok
+    item.looped = result.has_self_loop
+    let _ = std.hot.try_box_put(id, move item)
+    if result.ok { 1i32 } else { 0i32 }
+}
+
+fn WorkItem.matches(item: WorkItem, mem: [u8], pages: [u8]) -> bool {
+    if !item.compiled || item.pc >= mem.len || item.len > mem.len - item.pc ||
+        !a64_core.can_access(pages, item.pc, item.len, a64_core.EXEC) { return false }
+    for i in 0..item.len {
+        if mem[item.pc + i] != item.source[i] { return false }
+    }
+    true
+}
+
+fn JitEngine.publish(mut e: JitEngine, handle: u64, jobs: [u64], mem: [u8], pages: [u8]) -> i32 needs { LinuxVm, std.Unsafe } {
+    let installed = 0i32
+    for id in jobs {
+        let .Some(item) = std.hot.try_box_into_inner<WorkItem>(id) else { continue }
+        if item.owner != handle || item.epoch != e.queue.epoch { continue }
+        if (e.cold_hits.get(item.pc) ?? 0u32) != WAIT_FOR_COMPILER { continue }
+        let _ = e.cold_hits.remove(item.pc)
+        if installed < 0i32 || !item.matches(mem, pages) { continue }
+        let code = item.result.buf.view_of()
+        if code.len > e.slab.capacity { continue }
+        if align_up(e.slab.used, 16u64) + code.len > e.slab.capacity {
+            try { e.recycle(false)? } catch { _ => { installed = -1i32; continue } }
+        }
+        let entry = try { e.slab.append_code(code)? } catch { _ => { installed = -1i32; continue } }
+        e.cache_entry(item.pc, entry)
+        installed = installed + 1i32
+        e.stats.jit_compiles = e.stats.jit_compiles + 1u64
+        if item.looped { e.stats.self_loops_compiled = e.stats.self_loops_compiled + 1u64 }
+    }
+    try { e.slab.make_executable()? } catch { _ => return -1i32 }
+    e.stats.code_bytes_used = e.slab.used
+    e.stats.slab_committed_bytes = e.slab.committed_bytes()
+    installed
+}
+
+// Passing uncompiled items releases cancelled work and makes the PC eligible
+// for promotion again. On a busy engine no tokens are consumed.
+@export("bloodx86_engine_publish")
+pub fn export_publish(handle: u64, jobs: [u64], mem: [u8], pages: [u8]) -> i32 {
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return -2i32 }
+    let result = provide { std.Unsafe } {
+        provide { LinuxVm } { eng.publish(handle, jobs, mem, pages) }
+    }
+    let _ = std.hot.try_box_put(handle, move eng)
+    result
+}
+
+@export("bloodx86_discard_ticket")
+pub fn export_discard_ticket(id: u64) -> i32 {
+    if std.hot.try_box_into_inner<WorkItem>(id) is .Some(_) { 1i32 } else { 0i32 }
+}

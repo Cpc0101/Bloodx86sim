@@ -1,0 +1,58 @@
+namespace bloodx86sim
+
+fn planned_command(argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(argv[0u64].clone())
+    append_args(mut cmd, argv, 1u64)
+    cmd
+}
+
+fn cmd_plan(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let name = ""
+    let json = false
+    for arg in args {
+        if arg == "--json" || arg == "-j" { json = true }
+        else if name == "" && !arg.starts_with("-") { name = arg.clone() }
+        else { control_error("plan [DEVICE] [--json]", 2u8) }
+    }
+    let plan = sim_ctl.launch_plan(backend_command().program, if name == "" { "IPHONE-01" } else { name.clone() })
+    if json { write_line(std.json.encode(plan)) }
+    else {
+        write_line("Backend launch plan (argument arrays, no commands run)")
+        write_line("  Host       ${std.json.encode(plan.check)}")
+        write_line("  Limits     ${std.json.encode(plan.limits)}")
+        write_line("  GPU        ${std.json.encode(plan.gpu)}")
+        write_line("  Start      ${std.json.encode(plan.start)}")
+        write_line("  Home       ${std.json.encode(plan.wait)}")
+        write_line("  Stop       ${std.json.encode(plan.stop)}")
+    }
+}
+
+fn cmd_boot(args: Vec<str>) needs { std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let launch = arg_at(args, 0u64) == "--exec"
+    let device = resolve_device(arg_at(args, if launch { 1u64 } else { 0u64 }))
+    let plan = sim_ctl.launch_plan(backend_command().program, device)
+    if launch {
+        let cmd = planned_command(plan.start)
+        append_args(mut cmd, args, 2u64)
+        dispatch(cmd)
+        return
+    }
+    if args.len() != 1u64 { control_error("boot DEVICE | boot --exec DEVICE [--wait SECONDS]", 2u8) }
+    let cmd = backend_command()
+    cmd.args.push("device")
+    cmd.args.push("path")
+    cmd.args.push(device.clone())
+    let dir = capture_query(move cmd).trim()
+    for row in backend_devices() {
+        if sim_ctl.json_string(row, "path") != dir || sim_ctl.json_string(row, "kind") != "simulator" { continue }
+        let reason = sim_ctl.json_string(row, "unavailable")
+        let installed = (row.get("installed") ?? std.json.Value.Null).as_bool() ?? false
+        if reason != "" { control_error(reason, 1u8) }
+        if !installed { control_error("runtime not installed for ${device}", 1u8) }
+        let code = execute(planned_command(plan.check))
+        if code != 0u8 { std.sys.Process.exit(code) }
+        dispatch(planned_command(plan.limits))
+        return
+    }
+    control_error("cannot confirm simulator ${device} in the backend device list", 1u8)
+}

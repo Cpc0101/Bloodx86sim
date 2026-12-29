@@ -1,0 +1,176 @@
+namespace a64_core
+
+// Process-local FEAT_PACIMP model. A 39-bit EL0 address with TBI leaves
+// bits 54:39 for the authenticator. Bit 55 selects the address range. The
+// top byte is part of the authenticated input. This is not an Apple or
+// QARMA wire format. Only pointers signed by this engine are interoperable.
+const PAC_MASK: u64 = 0x007fff8000000000u64
+const PAC_KEEP: u64 = 0xff80007fffffffffu64
+pub const PAC_KEY_BYTES: u64 = 80u64
+
+// shift indexes IA, IB, DA, DB, GA. shift_amt=1 indicates a zero
+// modifier, distinct from an Rn=31 encoding that reads SP.
+fn decode_pauth(orig: DecodedInsn, rd: u8, rn: u8, rm: u8) -> DecodedInsn {
+    let raw = orig.raw
+    let i = orig
+    i.rd = rd
+    i.rn = rn
+    i.rm = rm
+    if (raw & 0xffff8000u32) == 0xdac10000u32 {
+        let op = ((raw >> 10u32) & 31u32).to_u8()
+        if op > 17u8 || (op >= 8u8 && rn != 31u8) { return orig }
+        i.shift = op & 3u8
+        i.shift_amt = (op >> 3u8) & 1u8
+        i.op = if op >= 16u8 { .PacStrip } else if (op & 4u8) != 0u8 { .PacVerify } else { .PacSign }
+    } else if (raw & 0xffe0fc00u32) == 0x9ac03000u32 {
+        i.op = .PacGeneral
+        i.shift = 4u8
+    } else if (raw & 0xfffff01fu32) == 0xd503201fu32 {
+        i.rd = 30u8
+        if raw == 0xd50320ffu32 {
+            i.op = .PacStrip
+            return i
+        }
+        if (raw & 0xffffff3fu32) == 0xd503211fu32 {
+            i.rd = 17u8
+            i.rn = 16u8
+        } else if (raw & 0xffffff1fu32) == 0xd503231fu32 {
+            i.rn = 31u8
+            i.shift_amt = if (raw & 0x20u32) == 0u32 { 1u8 } else { 0u8 }
+        } else { return orig }
+        i.shift = ((raw >> 6u32) & 1u32).to_u8()
+        i.op = if (raw & 0x80u32) != 0u32 { .PacVerify } else { .PacSign }
+    } else if (raw & 0xfffffbffu32) == 0xd65f0bffu32 {
+        i.op = .PacBranch
+        i.ra = 2u8
+        i.rn = 30u8
+        i.rm = 31u8
+        i.shift = ((raw >> 10u32) & 1u32).to_u8()
+    } else if (raw & 0xfedff800u32) == 0xd61f0800u32 {
+        let zero = (raw & 0x01000000u32) == 0u32
+        if zero && rd != 31u8 { return orig }
+        i.op = .PacBranch
+        i.ra = ((raw >> 21u32) & 1u32).to_u8()
+        i.rm = rd
+        i.shift = ((raw >> 10u32) & 1u32).to_u8()
+        i.shift_amt = if zero { 1u8 } else { 0u8 }
+    } else if (raw & 0xff200400u32) == 0xf8200400u32 {
+        i.ra = ((raw >> 11u32) & 1u32).to_u8()
+        if i.ra != 0u8 && rn == rd && rn != 31u8 { return orig }
+        let imm = ((raw >> 12u32) & 511u32) | ((raw >> 13u32) & 512u32)
+        i.op = .PacLoad
+        i.shift = 2u8 + ((raw >> 23u32) & 1u32).to_u8()
+        i.imm = sign_extend(imm.to_u64(), 10u8) * 8i64
+    }
+    i
+}
+
+// The caller supplies five independent random 128-bit keys. An empty
+// slice means the extension is not installed. Reject malformed contexts
+// rather than using default keys or reusing one key for different roles.
+pub fn valid_pauth_keys(keys: [u8]) -> bool {
+    if keys.len != PAC_KEY_BYTES { return false }
+    for j in 0..5u64 {
+        let lo = mem_read_u64(keys, j * 16u64) ?? 0u64
+        let hi = mem_read_u64(keys, j * 16u64 + 8u64) ?? 0u64
+        if (lo | hi) == 0u64 { return false }
+        for k in 0..j {
+            let a = mem_read_u64(keys, k * 16u64) ?? 0u64
+            let b = mem_read_u64(keys, k * 16u64 + 8u64) ?? 0u64
+            if ((a ^ lo) | (b ^ hi)) == 0u64 { return false }
+        }
+    }
+    true
+}
+
+@inline(always)
+fn pac_canonical(address: u64) -> u64 {
+    let extension = if (address & 0x0080000000000000u64) != 0u64 { PAC_MASK } else { 0u64 }
+    (address & PAC_KEEP) | extension
+}
+
+// HMAC-SHA256 over "BXPACv1", a key-domain byte, and two little-endian
+// 64-bit operands. The high digest bits supply the architectural tag.
+// Keys never enter a guest-visible buffer or the compiled instruction.
+fn pac_digest(keys: [u8], slot: u8, pointer: u64, modifier: u64) -> u64 {
+    let data = [0u8; 24]
+    let _ = mem_write_u64(mut data, 0u64, 0x0031764341505842u64 | (slot.to_u64() << 56u64))
+    let _ = mem_write_u64(mut data, 8u64, pointer)
+    let _ = mem_write_u64(mut data, 16u64, modifier)
+    let start = slot.to_u64() * 16u64
+    let digest = std.crypto.hmac_sha256(keys[start..(start + 16u64)], data)
+    (digest[0].to_u64() << 56u64) | (digest[1].to_u64() << 48u64) |
+        (digest[2].to_u64() << 40u64) | (digest[3].to_u64() << 32u64)
+}
+
+fn pac_tagged(keys: [u8], slot: u8, pointer: u64, modifier: u64) -> u64 {
+    let digest = pac_digest(keys, slot, pointer, modifier)
+    (pointer & PAC_KEEP) | ((digest >> 9u64) & PAC_MASK)
+}
+
+fn pac_fault(mut st: GuestState, value: u64) -> bool {
+    st.exit_reason = EXIT_FAULT
+    st.exit_imm = value
+    false
+}
+
+// Fault synchronously on failed authentication. In particular, no
+// speculative fall-through to the ordinary BR, BLR, RET or LDR handlers.
+@overflow(wrap)
+fn pauth_step(mut st: GuestState, mem: [u8], pages: [u8], i: DecodedInsn, keys: [u8]) -> bool {
+    let next = st.pc + 4u64
+    if keys.len == 0u64 && (i.raw & 0xfffff01fu32) == 0xd503201fu32 {
+        // The architected compatibility hints are NOPs without FEAT_PAuth.
+        st.pc = next
+        return true
+    }
+    if !valid_pauth_keys(keys) {
+        st.exit_reason = EXIT_UNIMPL
+        st.exit_imm = i.raw.to_u64()
+        return false
+    }
+    if i.op == .PacGeneral {
+        let code = pac_digest(keys, 4u8, st.get_x(i.rn), st.get_x_or_sp(i.rm))
+        st.set_x(i.rd, code)
+        st.pc = next
+        return true
+    }
+    let branch = i.op == .PacBranch
+    let load = i.op == .PacLoad
+    let input = if branch { st.get_x(i.rn) } else if load { st.get_x_or_sp(i.rn) } else { st.get_x(i.rd) }
+    let modifier = if load || i.shift_amt != 0u8 { 0u64 }
+        else { st.get_x_or_sp(if branch { i.rm } else { i.rn }) }
+    let address = pac_canonical(input)
+    if i.op == .PacSign {
+        if input != address { return pac_fault(mut st, input) }
+        st.set_x(i.rd, pac_tagged(keys, i.shift, input, modifier))
+        st.pc = next
+        return true
+    }
+    if i.op == .PacStrip {
+        // XPAC is a data operation only. It never serves as verification.
+        st.set_x(i.rd, address)
+        st.pc = next
+        return true
+    }
+    if input != pac_tagged(keys, i.shift, address, modifier) { return pac_fault(mut st, input) }
+    if branch {
+        if i.ra == 1u8 { st.set_x(30u8, next) }
+        st.pc = address
+        if i.ra == 2u8 && address == 0u64 {
+            st.exit_reason = EXIT_HALT
+            return false
+        }
+        return true
+    }
+    if load {
+        let effective = address + i.imm.to_u64()
+        let base = tbi_strip(effective)
+        if !can_access(pages, base, 8u64, READ) { return pac_fault(mut st, base) }
+        let .Some(value) = mem_read_u64(mem, base) else { return pac_fault(mut st, base) }
+        if i.ra != 0u8 { st.set_x_or_sp(i.rn, effective) }
+        st.set_x(i.rd, value)
+    } else { st.set_x(i.rd, address) }
+    st.pc = next
+    true
+}

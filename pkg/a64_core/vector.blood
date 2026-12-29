@@ -1,0 +1,109 @@
+namespace a64_core
+
+pub const FPSR_QC: u32 = 0x08000000u32
+
+@inline(always)
+fn lane_mask(bits: u64) -> u64 {
+    0xffffffffffffffffu64 >> (64u64 - bits)
+}
+
+@inline(always)
+fn lane_bits(lo: u64, hi: u64, bits: u64, lane: u64) -> u64 {
+    let offset = bits * lane
+    let value = if offset < 64u64 { lo } else { hi }
+    (value >> (offset & 63u64)) & lane_mask(bits)
+}
+
+// Rounding a right shift only needs the bit just below the retained part.
+// Adding the bias before shifting would lose a carry on 64-bit lanes.
+@overflow(wrap)
+fn shift_right(x: u64, bits: u64, amount: u64, unsigned: bool, round: bool) -> u64 {
+    let value = if unsigned { x } else { sign_extend(x, bits.to_u8()).to_u64() }
+    if amount == 0u64 { return value }
+    if amount >= bits {
+        if round {
+            return if amount == bits && unsigned { x >> (bits - 1u64) } else { 0u64 }
+        }
+        return if unsigned || (value >> 63u64) == 0u64 { 0u64 } else { 0xffffffffffffffffu64 }
+    }
+    let shifted = if unsigned { x >> amount } else { (value.to_i64() >> amount.to_i64()).to_u64() }
+    if round { shifted + ((x >> (amount - 1u64)) & 1u64) } else { shifted }
+}
+
+@overflow(wrap)
+fn shift_lane(x: u64, bits: u64, count: i64, unsigned: bool, round: bool, saturating: bool, mut local: CpuLocal) -> u64 {
+    if count < 0i64 { return shift_right(x, bits, (0i64 - count).to_u64(), unsigned, round) }
+    let amount = count.to_u64()
+    if amount == 0u64 || x == 0u64 { return x }
+    if saturating {
+        let mask = lane_mask(bits)
+        let sign = 1u64 << (bits - 1u64)
+        let negative = !unsigned && (x & sign) != 0u64
+        let maximum = if unsigned { mask } else if negative { sign } else { sign - 1u64 }
+        let magnitude = if negative { (0u64 - x) & mask } else { x }
+        if amount >= bits || magnitude > (maximum >> amount) {
+            local.fpsr = local.fpsr | FPSR_QC
+            return maximum
+        }
+    }
+    if amount >= bits { 0u64 } else { x << amount }
+}
+
+@overflow(wrap)
+fn narrow_lane(x: u64, bits: u64, amount: u64, u: bool, same_sign: bool, round: bool, mut local: CpuLocal) -> u64 {
+    let shifted = shift_right(x, bits * 2u64, amount, u && same_sign, round)
+    if !same_sign && !u { return shifted }
+    let maximum = if u { lane_mask(bits) } else { lane_mask(bits - 1u64) }
+    let minimum = if u { 0i64 } else { -(1i64 << (bits - 1u64).to_i64()) }
+    if u && same_sign {
+        // UINT64_MAX rounded right by one is 2^63, not a negative lane.
+        if shifted > maximum {
+            local.fpsr = local.fpsr | FPSR_QC
+            return maximum
+        }
+        return shifted
+    }
+    if shifted.to_i64() < minimum {
+        local.fpsr = local.fpsr | FPSR_QC
+        return minimum.to_u64()
+    }
+    if shifted.to_i64() > maximum.to_i64() {
+        local.fpsr = local.fpsr | FPSR_QC
+        return maximum
+    }
+    shifted
+}
+
+@overflow(wrap)
+fn vector_shift(mut st: GuestState, insn: DecodedInsn, mut local: CpuLocal) {
+    let n = insn.rn.to_u64()
+    let m = insn.rm.to_u64()
+    let d = insn.rd.to_u64()
+    let bits = 8u64 << insn.shift.to_u64()
+    let mask = lane_mask(bits)
+    let scalar = (insn.raw & 0x10000000u32) != 0u32
+    let narrow = insn.op == .NeonNarrow
+    let unsigned = (insn.raw & 0x20000000u32) != 0u32
+    let round = (insn.raw & 0x1000u32) != 0u32
+    let sat = (insn.raw & 0x800u32) != 0u32
+    let lanes = if scalar { 1u64 } else if narrow || !insn.is_64 { 64u64 / bits } else { 128u64 / bits }
+    let low = 0u64
+    let high = 0u64
+    for lane in 0..lanes {
+        let source = lane_bits(st.v_lo[n], st.v_hi[n], if narrow { bits * 2u64 } else { bits }, lane)
+        let result = if narrow {
+            narrow_lane(source, bits, insn.shift_amt.to_u64(), unsigned, round, sat, mut local)
+        } else {
+            let count = sign_extend(lane_bits(st.v_lo[m], st.v_hi[m], bits, lane), 8u8)
+            shift_lane(source, bits, count, unsigned, round, sat, mut local)
+        }
+        let packed = (result & mask) << ((lane * bits) & 63u64)
+        if lane * bits < 64u64 { low = low | packed } else { high = high | packed }
+    }
+    if narrow && insn.is_64 && !scalar {
+        st.v_hi[d] = low
+    } else {
+        st.v_lo[d] = low
+        st.v_hi[d] = high
+    }
+}

@@ -6,5 +6,5 @@ Package {
         Dep { name: "x64_jit", source: .Path { path: "../x64_jit" }, allow_ffi: true }
         Dep { name: "mem_opt", source: .Path { path: "../mem_opt" }, allow_ffi: true }
     ]
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["prctl", "pidfd_open", "pidfd_send_signal", "waitpid", "close"] }
 }

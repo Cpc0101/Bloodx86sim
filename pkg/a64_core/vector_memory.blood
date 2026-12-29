@@ -1,0 +1,101 @@
+namespace a64_core
+
+// LD1..4, ST1..4 and LD1R..4R. For all encodings ra counts consecutive
+// V registers, shift is log2(element bytes), imm is the complete memory
+// footprint. Q selects the high lane in the single-lane (non-R) forms.
+fn decode_structure(orig: DecodedInsn, rd: u8, rn: u8, rm: u8) -> DecodedInsn {
+    let i = orig
+    let raw = i.raw
+    let q = ((raw >> 30u32) & 1u32).to_u8()
+    let size = ((raw >> 10u32) & 3u32).to_u8()
+    let r = ((raw >> 21u32) & 1u32).to_u8()
+    // LDAP1 and STL1 (FEAT_LRCPC3) select one D lane, using the
+    // otherwise reserved Rm field to distinguish the ordered access.
+    let ordered = (raw & 0xbfbffc00u32) == 0x0d018400u32
+    if (raw & 0x00800000u32) == 0u32 && rm != 0u8 && !ordered { return orig }
+    i.rd = rd
+    i.rn = rn
+    i.rm = rm
+    i.is_64 = q != 0u8
+    i.shift = size
+    if (raw & 0x01000000u32) == 0u32 {
+        let op = (raw >> 12u32) & 15u32
+        if r != 0u8 || (q == 0u8 && size == 3u8 && (op & 3u32) == 0u32) { return orig }
+        i.ra = match op {
+            0u32 | 2u32 => 4u8
+            4u32 | 6u32 => 3u8
+            8u32 | 10u32 => 2u8
+            7u32 => 1u8
+            _ => return orig
+        }
+        i.imm = i.ra.to_i64() << (3i64 + q.to_i64())
+    } else {
+        let scale = ((raw >> 14u32) & 3u32).to_u8()
+        let s = ((raw >> 12u32) & 1u32).to_u8()
+        i.ra = 1u8 + r + ((raw >> 12u32) & 2u32).to_u8()
+        if scale == 3u8 {
+            if s != 0u8 || (raw & 0x00400000u32) == 0u32 { return orig }
+        } else {
+            if (scale == 1u8 && (size & 1u8) != 0u8) ||
+                (scale == 2u8 && (size > 1u8 || (size == 1u8 && s != 0u8))) { return orig }
+            i.shift = if scale == 2u8 { scale + size } else { scale }
+            i.shift_amt = ((q << 3u8) | (s << 2u8) | size) >> i.shift
+        }
+        i.imm = i.ra.to_i64() << i.shift.to_i64()
+    }
+    i.op = .NeonStructure
+    i
+}
+
+@overflow(wrap)
+fn vector_structure(mut st: GuestState, mut mem: [u8], i: DecodedInsn) -> bool {
+    let original = st.get_x_or_sp(i.rn)
+    let addr = tbi_strip(original)
+    let bytes = i.imm.to_u64()
+    if addr + bytes > mem.len {
+        st.exit_reason = EXIT_FAULT
+        st.exit_imm = addr
+        return false
+    }
+    let load = i.data_prot() == READ
+    let single = (i.raw & 0x01000000u32) != 0u32
+    let replicate = single && (i.raw & 0xc000u32) == 0xc000u32
+    let interleaved = !single && (i.raw & 0x3000u32) == 0u32
+    // A contiguous register transfer can use one or two 64-bit chunks.
+    let size = if interleaved || single { i.shift } else { 3u8 }
+    let bits = 8u64 << size.to_u64()
+    let regs = i.ra.to_u64()
+    let lanes = (bytes >> size.to_u64()) / regs
+    for j in 0..regs {
+        let reg = (i.rd.to_u64() + j) & 31u64
+        let out = LaneResult { lo: 0u64, hi: 0u64 }
+        if single && !replicate && load {
+            let offset = i.shift_amt.to_u64() * bits
+            let keep = (lane_mask(bits) << (offset & 63u64)) ^ 0xffffffffffffffffu64
+            out.lo = st.v_lo[reg]
+            out.hi = st.v_hi[reg]
+            if offset < 64u64 { out.lo = out.lo & keep } else { out.hi = out.hi & keep }
+        }
+        for k in 0..lanes {
+            let slot = if interleaved { k * regs + j } else { j * lanes + k }
+            let address = addr + (slot << size.to_u64())
+            let lane = if single { i.shift_amt.to_u64() } else { k }
+            if load {
+                let value = load_sized(mem, address, size) ?? 0u64
+                if replicate {
+                    out.lo = broadcast(value, bits)
+                    if i.is_64 { out.hi = out.lo }
+                } else { out.put(lane, bits, value) }
+            } else {
+                let value = vlane(st, reg.to_u8(), bits, lane)
+                let _ = store_sized(mut mem, address, size, value)
+            }
+        }
+        if load { out.store(mut st, reg.to_u8()) }
+    }
+    if (i.raw & 0x00800000u32) != 0u32 {
+        let delta = if i.rm == 31u8 { bytes } else { st.get_x(i.rm) }
+        st.set_x_or_sp(i.rn, original + delta)
+    }
+    true
+}

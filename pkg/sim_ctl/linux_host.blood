@@ -1,8 +1,6 @@
 namespace sim_ctl
 
-// Live Linux Host Inspector & Darling / metal2vulkan Orchestrator.
-// Reads real `/proc/<pid>/statm` and `/sys/fs/cgroup` memory stats on Linux, and checks/prepares
-// isolated per-device state directories for booting Darling + mtlvk simulators.
+// Read-only Linux memory and process lifetime probes.
 
 @derive(Copy, Eq, Show)
 pub struct LiveProcMem {
@@ -11,17 +9,9 @@ pub struct LiveProcMem {
     pub private_bytes: u64
 }
 
-@derive(Eq, Show)
-pub struct BootReadiness {
-    pub ready: bool
-    pub has_darling: bool
-    pub has_mtlvk: bool
-    pub has_runtime: bool
-    pub message: str
-}
-
 // Reads real Linux `/proc/<pid>/statm` (pass "self" or a numeric PID) using mem_opt's zero-alloc parser.
 pub fn read_linux_proc_mem(pid_str: str) -> Option<LiveProcMem> needs { std.sys.Fs } {
+    if !valid_pid(pid_str) { return .None }
     let path = "/proc/${pid_str}/statm"
     let line = std.sys.Fs.read_text(path) ?? ""
     if line.len() == 0u64 {
@@ -38,47 +28,12 @@ pub fn read_cgroup_memory_current(cgroup_dir: str) -> Option<u64> needs { std.sy
     if trimmed.len() == 0u64 {
         return .None
     }
-    let v = std.num.parse_u64(trimmed) ?? 0u64
-    .Some(v)
+    try { .Some(std.num.parse_u64(trimmed)?) } catch { _ => .None }
 }
 
-// Checks whether the Linux host has Darling, metal2vulkan, and an iOS Simulator runtime ready to boot.
-pub fn check_boot_readiness(cfg: SimConfig, dev: DeviceInstance) -> BootReadiness needs { std.sys.Fs } {
-    let has_darling = (std.sys.Fs.exists("/usr/local/bin/darling") ?? false) || (std.sys.Fs.exists("/usr/bin/darling") ?? false)
-    let has_mtlvk = std.sys.Fs.exists(cfg.mtlvk_bin) ?? false
-    let has_runtime = std.sys.Fs.exists("${dev.darling_prefix}/System/Library/CoreServices/SpringBoard.app") ?? false
-
-    if has_darling && has_mtlvk && has_runtime {
-        BootReadiness {
-            ready: true
-            has_darling
-            has_mtlvk
-            has_runtime
-            message: "All host backends ready (Darling + mtlvk + iOS Simulator runtime)."
-        }
-    } else if !has_darling {
-        BootReadiness {
-            ready: false
-            has_darling
-            has_mtlvk
-            has_runtime
-            message: "Darling not installed on this Linux host. Standalone ARM64 Mach-O execution (`bloodx86sim run-macho`) works immediately; install x86sim/darling + metal2vulkan to boot full iOS SpringBoard."
-        }
-    } else if !has_mtlvk {
-        BootReadiness {
-            ready: false
-            has_darling
-            has_mtlvk
-            has_runtime
-            message: "metal2vulkan (`mtlvk`) not found at ${cfg.mtlvk_bin}. Build/install x86sim/metal2vulkan for Metal GPU rendering."
-        }
-    } else {
-        BootReadiness {
-            ready: false
-            has_darling
-            has_mtlvk
-            has_runtime
-            message: "Apple iOS Simulator runtime not provisioned under ${dev.darling_prefix}. Download an iOS simulator runtime to boot SpringBoard."
-        }
-    }
+// /proc/PID/stat field 22 distinguishes a reused PID from the original
+// process. The parenthesized comm can itself contain spaces and ')'.
+pub fn process_start_ticks(pid: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(id) = process_identity(pid) else { return .None }
+    .Some(id.start_ticks)
 }

@@ -1,0 +1,117 @@
+namespace x64_jit
+
+// A snapshot is borrowed only between two exclusive engine operations.
+// The host keeps the arena, mappings, page table and dispatch slots frozen
+// until every reader has returned. Readers never acquire mutable Blood
+// slices of shared RAM. Only checked native guest accesses can touch it.
+@repr(C)
+@derive(Copy)
+pub struct NativeView {
+    pub dispatch: u64
+    pub mask: u64
+    pub jit_begin: u64
+    pub jit_end: u64
+    pub fp: u64
+}
+
+@repr(C)
+pub struct NativeResult {
+    pub blocks: u64
+    pub aot: u64
+    pub chained: u64
+}
+
+fn JitEngine.view(e: JitEngine) -> NativeView {
+    NativeView {
+        dispatch: e.dispatch.base
+        mask: e.dispatch.mask
+        jit_begin: e.slab.base + (if e.aot_base == e.slab.base { e.aot_len } else { 0u64 })
+        jit_end: e.slab.base + e.slab.capacity
+        fp: if e.fma_enabled { 3u64 } else { 1u64 }
+    }
+}
+
+fn NativeView.chain(v: NativeView, entry: u64, budget: u64, page_table: u64, fpcr: u32) -> ChainContext {
+    let first = if entry < v.jit_begin || entry >= v.jit_end { 1u64 } else { 0u64 }
+    ChainContext {
+        dispatch: v.dispatch
+        mask: v.mask
+        remaining: budget - 1u64
+        jit_begin: v.jit_begin
+        jit_end: v.jit_end
+        aot_hits: first
+        last_aot: first
+        page_table
+        fp_capabilities: if fpcr == 0u32 { v.fp } else { 0u64 }
+        saved_mxcsr: 0u32
+        guest_mxcsr: 0x1f80u32
+        exceptions: 0u32
+        scratch: 0u32
+    }
+}
+
+@export("bloodx86_engine_snapshot")
+pub fn export_snapshot(handle: u64, mut view: NativeView) -> i32 {
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return -1i32 }
+    let ok = eng.slab.is_exec || eng.slab.used == 0u64
+    if ok { view = eng.view() }
+    let _ = std.hot.try_box_put(handle, move eng)
+    if ok { 1i32 } else { -1i32 }
+}
+
+fn NativeView.lookup(v: NativeView, pc: u64) -> u64 needs { std.Unsafe } {
+    let slot = ((pc >> 2u64) ^ (pc >> 16u64)) & v.mask
+    let ptr = std.ffi.Ptr.from_raw<u64>(v.dispatch + (slot << 4u64))
+    if ptr.read_at(0u64) == pc { ptr.read_at(1u64) } else { 0u64 }
+}
+
+// Return to the exclusive path on the first miss, precise exception, or
+// interpreter side exit. Each CPU owns its registers, flags, and budget.
+@export("bloodx86_run_snapshot")
+pub fn export_run_snapshot(view: NativeView, mut st: a64_core.GuestState, mut local: a64_core.CpuLocal,
+    mem_base: u64, pages: [u8], page_table: u64, blocks: u64, mut result: NativeResult) -> u64 {
+    result = NativeResult { blocks: 0u64, aot: 0u64, chained: 0u64 }
+    if view.dispatch == 0u64 || mem_base == 0u64 || page_table == 0u64 || pages.len == 0u64 ||
+        pages.len > 0x00000fffffffffffu64 || local.invalidate != 0u64 || local.width != 0u64 { return 0u64 }
+    st.mem_base = mem_base
+    st.mem_size = pages.len * 4096u64
+    st.exit_reason = a64_core.EXIT_NONE
+    provide { std.Unsafe } {
+        provide { JitExec } {
+            while result.blocks < blocks {
+                if (st.pc & 3u64) != 0u64 || st.pc >= st.mem_size ||
+                    !a64_core.can_access(pages, st.pc, 4u64, a64_core.EXEC) { break }
+                let entry = view.lookup(st.pc)
+                if entry == 0u64 { break }
+                let budget = blocks - result.blocks
+                let chain = view.chain(entry, budget, page_table, local.fpcr)
+                let _ = JitExec.enter(entry, mut st, mut chain)
+                local.fpsr = local.fpsr | mxcsr_flags(chain.exceptions)
+                let count = budget - chain.remaining
+                result.blocks = result.blocks + count
+                result.aot = result.aot + chain.aot_hits
+                if st.exit_reason == NEEDS_GUEST_MEMORY {
+                    result.blocks = result.blocks - 1u64
+                    result.aot = result.aot - chain.last_aot
+                    st.exit_reason = a64_core.EXIT_NONE
+                    if count > 1u64 { result.chained = result.chained + count - 2u64 }
+                    break
+                }
+                result.chained = result.chained + (count - 1u64)
+                if st.exit_reason != a64_core.EXIT_NONE { break }
+            }
+        }
+    }
+    result.blocks
+}
+
+@export("bloodx86_engine_account")
+pub fn export_account(handle: u64, blocks: u64, aot: u64, chained: u64) -> i32 {
+    if aot > blocks || chained > blocks { return -1i32 }
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return -1i32 }
+    eng.stats.jit_hits = eng.stats.jit_hits + (blocks - aot)
+    eng.stats.aot_hits = eng.stats.aot_hits + aot
+    eng.stats.chained_blocks = eng.stats.chained_blocks + chained
+    let _ = std.hot.try_box_put(handle, move eng)
+    1i32
+}

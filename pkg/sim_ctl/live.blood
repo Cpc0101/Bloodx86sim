@@ -1,0 +1,64 @@
+namespace sim_ctl
+
+// Content identity, not authentication. Only load trusted local machine code.
+pub fn macho_key(raw: [u8]) -> u64 {
+    x64_jit.macho_cache_key(raw, 0x10000u64)
+}
+
+// .live is a little-endian cache key followed by the observed u64 PCs.
+// Reuse matching compiled blocks, dropping PCs absent from this profile.
+pub fn maintain_macho(raw: [u8], trace: [u8], old: [u8]) -> (std.bytes.Bytes, u64) fails { a64_core.MachOError, x64_jit.AotError } {
+    if trace.len < 16u64 || trace.len > 1048576u64 || trace.len % 8u64 != 0u64 {
+        fail x64_jit.AotError.KeyMismatch
+    }
+    let img = a64_core.parse_macho64(raw)?
+    let _ = a64_core.macho_span(img)?
+    let key = a64_core.mem_read_u64(trace, 0u64) ?? 0u64
+    let base = if key == macho_key(raw) {
+        0x10000u64
+    } else if key == x64_jit.macho_cache_key(raw, img.text_vmaddr) {
+        img.text_vmaddr
+    } else {
+        fail x64_jit.AotError.KeyMismatch
+    }
+    let builder = x64_jit.AotBuilder.new(key, img.uuid_lo, img.uuid_hi)
+    let text_size = 0u64
+    for seg in img.segments {
+        if seg.is_text { text_size = seg.filesize }
+    }
+    let text = raw[img.slice_offset..(img.slice_offset + text_size)]
+    let prior: Option<x64_jit.AotHeader> = try {
+        .Some(x64_jit.parse_aot_header(old, key)?)
+    } catch { _ => .None }
+    let hits = std.Map.new<u64, u32>()
+    let pcs = Vec.with_capacity<u64>(128u64)
+    for i in 1u64..(trace.len / 8u64) {
+        let pc = a64_core.mem_read_u64(trace, i * 8u64) ?? 0u64
+        if pc < base || pc - base > text_size - 4u64 || (pc & 3u64) != 0u64 {
+            fail x64_jit.AotError.Truncated
+        }
+        let count = hits.get(pc) ?? 0u32
+        if count == 0u32 { pcs.push(pc) }
+        let _ = hits.insert(pc, count + 1u32)
+    }
+    std.sort.sort_by_key(mut pcs) { pc => 0xffffffffu32 - (hits.get(pc) ?? 0u32) }
+    let reused = 0u64
+    for pc in pcs {
+        if builder.code.len() >= 1048576u64 { break }
+        if prior is .Some(hdr) {
+            if x64_jit.aot_lookup_index(old, hdr, pc) is .Some(entry) {
+                let start = hdr.code_offset + entry.code_off.to_u64()
+                let end = start + entry.code_len.to_u64()
+                while builder.code.len() % 16u64 != 0u64 { builder.code.push_byte(0x90u8) }
+                let offset = builder.code.len().to_u32()
+                builder.code.push_bytes(old[start..end])
+                builder.entries.push(x64_jit.AotBlockEntry { guest_pc: pc, code_off: offset, code_len: entry.code_len })
+                reused = reused + 1u64
+                continue
+            }
+        }
+        let _ = builder.add_at(text, pc - base, pc, 64u32)
+    }
+    if builder.entries.len() == 0u64 { fail x64_jit.AotError.SlabFail }
+    (builder.finish(), reused)
+}

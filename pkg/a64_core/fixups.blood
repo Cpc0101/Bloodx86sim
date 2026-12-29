@@ -1,0 +1,402 @@
+namespace a64_core
+
+// dyld_chained_fixups_header, dyld_chained_starts_in_segment and
+// dyld_chained_ptr_64. All offsets are relative to the current slice.
+fn macho_string(data: [u8], pos: u64) -> str fails { MachOError } {
+    let end = pos
+    while end < data.len && end - pos < 4096u64 && data[end] != 0u8 { end = end + 1u64 }
+    if end == pos || end >= data.len || data[end] != 0u8 { fail .BadFixups }
+    try { std.text.from_utf8_slice(data[pos..end])? } catch { _ => fail .BadFixups }
+}
+
+fn rd16(b: [u8], off: u64) -> u64 fails { MachOError } {
+    let .Some(v) = mem_read_u16(b, off) else { fail .BadFixups }
+    v.to_u64()
+}
+
+// Entry layout is [u64 guest address][NUL-terminated symbol]. Only the
+// host-registered libSystem surface is available to standalone images.
+fn simple_binding(symbols: [u8], name: str) -> Option<u64> fails { MachOError } {
+    let off = 0u64
+    while off < symbols.len {
+        let value = rd64(symbols, off)?
+        let current = macho_string(symbols, off + 8u64)?
+        if name == current { return .Some(value) }
+        off = off + 9u64 + current.len()
+    }
+    .None
+}
+
+// An indexed table starts with a u64 count, then sorted 16-byte entries
+// [u32 ordinal, u32 string offset, u64 target], followed by NUL strings.
+// Dyld's negative special ordinals are represented in two's complement.
+fn indexed_binding(symbols: [u8], ordinal: u32, name: str) -> Option<u64> fails { MachOError } {
+    let count = rd64(symbols, 0u64)?
+    if count > (symbols.len - 8u64) / 16u64 { fail .BadFixups }
+    let key: [u8] = name
+    let low = 0u64
+    let high = count
+    while low < high {
+        let mid = (low + high) >> 1u64
+        let off = 8u64 + 16u64 * mid
+        let ord = rd32(symbols, off)?
+        if ord == ordinal {
+            let pos = rd32(symbols, off + 4u64)?.to_u64()
+            if pos < 8u64 + 16u64 * count { fail .BadFixups }
+            let i = 0u64
+            while i < key.len && pos + i < symbols.len && key[i] == symbols[pos + i] {
+                i = i + 1u64
+            }
+            if pos + i >= symbols.len { fail .BadFixups }
+            let ch = if i == key.len { 0u8 } else { key[i] }
+            if ch == symbols[pos + i] { return .Some(rd64(symbols, off + 8u64)?) }
+            if ch < symbols[pos + i] { high = mid } else { low = mid + 1u64 }
+        } else if ordinal < ord { high = mid } else { low = mid + 1u64 }
+    }
+    .None
+}
+
+fn resolve_binding(img: MachOImage, symbols: [u8], ordinal: u32, name: str, weak: bool,
+    indexed: bool) -> u64 fails { MachOError } {
+    if ordinal > img.dylib_count && ordinal < 0xfffffffdu32 { fail .BadFixups }
+    let found = if indexed { indexed_binding(symbols, ordinal, name)? }
+        else { simple_binding(symbols, name)? }
+    let .Some(value) = found else {
+        if weak { return 0u64 }
+        fail .NeedsDyld
+    }
+    value
+}
+
+@overflow(wrap)
+fn add_binding(value: u64, addend: u64) -> u64 {
+    value + addend
+}
+
+fn chain_imports(img: MachOImage, data: [u8], symbols: [u8], indexed: bool) -> Vec<u64> fails { MachOError } {
+    let pos = rd32(data, 8u64)?.to_u64()
+    let names = rd32(data, 12u64)?.to_u64()
+    let count = rd32(data, 16u64)?.to_u64()
+    let kind = rd32(data, 20u64)?
+    if count == 0u64 { return Vec.new<u64>() }
+    let stride = match kind {
+        1u32 => 4u64
+        2u32 => 8u64
+        3u32 => 16u64
+        _ => fail .NeedsDyld
+    }
+    if count > 65536u64 || pos + stride * count > data.len || names > data.len { fail .BadFixups }
+    let bindings = Vec.with_capacity<u64>(count)
+    for n in 0..count {
+        let off = pos + n * stride
+        let desc = rd32(data, off)?
+        let ordinal = desc & (if kind == 3u32 { 65535u32 } else { 255u32 })
+        let weak = (desc & (if kind == 3u32 { 65536u32 } else { 256u32 })) != 0u32
+        if kind == 3u32 {
+            if (desc & 0xfffe0000u32) != 0u32 { fail .BadFixups }
+            if ordinal > 65520u32 { ordinal = ordinal | 0xffff0000u32 }
+        } else if ordinal > 240u32 { ordinal = ordinal | 0xffffff00u32 }
+        let name_off = if kind == 3u32 { rd32(data, off + 4u64)? } else { desc >> 9u32 }
+        let name = macho_string(data, names + name_off.to_u64())?
+        let value = resolve_binding(img, symbols, ordinal, name, weak, indexed)?
+        let addend = if kind == 3u32 { rd64(data, off + 8u64)? }
+            else if kind == 2u32 { sign_extend(rd32(data, off + 4u64)?.to_u64(), 32u8).to_u64() }
+            else { 0u64 }
+        bindings.push(if value == 0u64 && weak { 0u64 } else { add_binding(value, addend) })
+    }
+    bindings
+}
+
+fn walk_chain(mut mem: [u8], start: u64, end: u64, format: u64, preferred: u64, actual: u64, bindings: [u64]) fails { MachOError } {
+    let cursor = start
+    while true {
+        if cursor > end || end - cursor < 8u64 || (cursor & 3u64) != 0u64 { fail .BadFixups }
+        let word = rd64(mem, cursor)?
+        let skip = ((word >> 51u64) & 4095u64) * 4u64
+        let value = 0u64
+        if (word & 0x8000000000000000u64) != 0u64 {
+            let index = word & 0xffffffu64
+            if index >= bindings.len { fail .BadFixups }
+            if (word & 0x7ffff00000000u64) != 0u64 { fail .BadFixups }
+            if bindings[index] != 0u64 { value = add_binding(bindings[index], (word >> 24u64) & 255u64) }
+        } else {
+            if (word & 0x7f00000000000u64) != 0u64 { fail .BadFixups }
+            let high = ((word >> 36u64) & 255u64) << 56u64
+            let target = word & 0xfffffffffu64
+            if format == 2u64 && target < preferred { fail .BadFixups }
+            let offset = if format == 2u64 { target - preferred } else { target }
+            if offset > TBI_MASK - actual { fail .BadFixups }
+            value = (actual + offset) | high
+        }
+        if !mem_write_u64(mut mem, cursor, value) { fail .BadFixups }
+        if skip == 0u64 { return }
+        if skip < 8u64 { fail .BadFixups }
+        cursor = cursor + skip
+    }
+}
+
+fn apply_chains(img: MachOImage, data: [u8], mut mem: [u8], base: u64, actual: u64, symbols: [u8], indexed: bool) fails { MachOError } {
+    if data.len < 28u64 || rd32(data, 0u64)? != 0u32 || rd32(data, 24u64)? != 0u32 { fail .BadFixups }
+    let bindings = chain_imports(img, data, symbols, indexed)?
+    let starts = rd32(data, 4u64)?.to_u64()
+    let count = rd32(data, starts)?.to_u64()
+    if count > img.segments.len() || starts + 4u64 + count * 4u64 > data.len { fail .BadFixups }
+    if actual > TBI_MASK { fail .BadFixups }
+    for n in 0..count {
+        let rel = rd32(data, starts + 4u64 + n * 4u64)?.to_u64()
+        if rel == 0u64 { continue }
+        let pos = starts + rel
+        let size = rd32(data, pos)?.to_u64()
+        let page_size = rd16(data, pos + 4u64)?
+        let format = rd16(data, pos + 6u64)?
+        let offset = rd64(data, pos + 8u64)?
+        let pages = rd16(data, pos + 20u64)?
+        if format != 2u64 && format != 6u64 { fail .NeedsDyld }
+        if (page_size != 4096u64 && page_size != 16384u64) ||
+            pos + size > data.len || 22u64 + pages * 2u64 > size { fail .BadFixups }
+        let seg = img.segments[n]
+        if seg.vmaddr < img.text_vmaddr || seg.vmaddr - img.text_vmaddr != offset ||
+            (seg.initprot & VM_PROT_EXECUTE) != 0u32 { fail .BadFixups }
+        let slots = pos + 22u64
+        for i in 0..pages {
+            let entry = rd16(data, slots + i * 2u64)?
+            if entry == 65535u64 { continue }
+            let page = i * page_size
+            if page >= seg.filesize { fail .BadFixups }
+            let page_base = base + offset + page
+            let remain = seg.filesize - page
+            let limit = page_base + (if remain < page_size { remain } else { page_size })
+            if entry < 32768u64 {
+                walk_chain(mut mem, page_base + entry, limit, format, img.text_vmaddr, actual, bindings)?
+            } else {
+                let extra = entry & 32767u64
+                if extra < pages { fail .BadFixups }
+                while true {
+                    let slot = slots + extra * 2u64
+                    if slot + 2u64 > pos + size { fail .BadFixups }
+                    let item = rd16(data, slot)?
+                    walk_chain(mut mem, page_base + (item & 32767u64), limit, format, img.text_vmaddr, actual, bindings)?
+                    if (item & 32768u64) != 0u64 { break }
+                    extra = extra + 1u64
+                }
+            }
+        }
+    }
+}
+
+// LC_DYLD_INFO[_ONLY]. Execute all pointer binds eagerly, including the
+// lazy stream. A lazy entry starts a fresh state after its DONE opcode.
+struct FixupCursor {
+    pos: u64
+    offset: u64
+    segment: u64
+    ordinal: u32
+    name: u64
+    addend: u64
+    weak: bool
+}
+
+fn fixup_cursor(pos: u64, kind: u64) -> FixupCursor {
+    FixupCursor {
+        pos
+        offset: 0u64
+        segment: 1024u64
+        ordinal: if kind == 2u64 { 0xfffffffdu32 } else { 0u32 }
+        name: 0u64
+        addend: 0u64
+        weak: false
+    }
+}
+
+fn take_leb(data: [u8], mut cur: FixupCursor, signed: bool) -> u64 fails { MachOError } {
+    let shift = 0u64
+    let result = 0u64
+    while cur.pos < data.len && shift < 64u64 {
+        let b = data[cur.pos]
+        cur.pos = cur.pos + 1u64
+        if shift == 63u64 && b != 0u8 && b != (if signed { 127u8 } else { 1u8 }) {
+            fail .BadFixups
+        }
+        result = result | ((b & 127u8).to_u64() << shift)
+        shift = shift + 7u64
+        if b < 128u8 {
+            if signed && (b & 64u8) != 0u8 && shift < 64u64 {
+                result = result | (0xffffffffffffffffu64 << shift)
+            }
+            return result
+        }
+    }
+    fail .BadFixups
+}
+
+fn advance_fixup(mut cur: FixupCursor, amount: u64) fails { MachOError } {
+    if amount > TBI_MASK - cur.offset { fail .BadFixups }
+    cur.offset = cur.offset + amount
+}
+
+fn fixup_stream(img: MachOImage, data: [u8], mut mem: [u8], base: u64, actual: u64,
+    symbols: [u8], indexed: bool, kind: u64) fails { MachOError } {
+    let cur = fixup_cursor(0u64, kind)
+    let budget = 4194304u64
+    while cur.pos < data.len {
+        let byte = data[cur.pos]
+        cur.pos = cur.pos + 1u64
+        let op = byte >> 4u8
+        let imm = (byte & 15u8).to_u64()
+        if op == 0u8 {
+            if kind != 3u64 { return }
+            cur = fixup_cursor(cur.pos, kind)
+            continue
+        }
+        let count = 0u64
+        let extra = 0u64
+        if (kind == 0u64 && op == 1u8) || (kind != 0u64 && op == 5u8) {
+            if imm != 1u64 { fail .NeedsDyld }
+        } else if (kind == 0u64 && op == 2u8) || (kind != 0u64 && op == 7u8) {
+            cur.segment = imm
+            let offset = take_leb(data, mut cur, false)?
+            if offset > TBI_MASK { fail .BadFixups }
+            cur.offset = offset
+        } else if (kind == 0u64 && op == 3u8) || (kind != 0u64 && op == 8u8) {
+            let amount = take_leb(data, mut cur, false)?
+            advance_fixup(mut cur, amount)?
+        } else if kind == 0u64 {
+            if op == 4u8 { advance_fixup(mut cur, imm * 8u64)? }
+            else if op == 5u8 { count = imm }
+            else if op == 6u8 { count = take_leb(data, mut cur, false)? }
+            else if op == 7u8 {
+                count = 1u64
+                extra = take_leb(data, mut cur, false)?
+            } else if op == 8u8 {
+                count = take_leb(data, mut cur, false)?
+                extra = take_leb(data, mut cur, false)?
+            } else { fail .BadFixups }
+        } else if op == 1u8 { cur.ordinal = imm.to_u32() }
+        else if op == 2u8 {
+            let ordinal = take_leb(data, mut cur, false)?
+            if ordinal > img.dylib_count.to_u64() { fail .BadFixups }
+            cur.ordinal = ordinal.to_u32()
+        } else if op == 3u8 {
+            cur.ordinal = if imm == 0u64 { 0u32 } else { imm.to_u32() | 0xfffffff0u32 }
+        } else if op == 4u8 {
+            cur.name = cur.pos
+            cur.weak = (imm & 1u64) != 0u64
+            let name = macho_string(data, cur.pos)?
+            cur.pos = cur.pos + name.len() + 1u64
+        } else if op == 6u8 {
+            let addend = take_leb(data, mut cur, true)?
+            cur.addend = addend
+        } else if op == 9u8 { count = 1u64 }
+        else if op == 10u8 { count = 1u64; extra = take_leb(data, mut cur, false)? }
+        else if op == 11u8 { count = 1u64; extra = imm * 8u64 }
+        else if op == 12u8 {
+            count = take_leb(data, mut cur, false)?
+            extra = take_leb(data, mut cur, false)?
+        } else { fail .NeedsDyld }
+        if count == 0u64 { continue }
+        if count > budget || extra > TBI_MASK || cur.segment >= img.segments.len() { fail .BadFixups }
+        budget = budget - count
+        let seg = img.segments[cur.segment]
+        if seg.vmaddr < img.text_vmaddr || (seg.initprot & VM_PROT_EXECUTE) != 0u32 { fail .BadFixups }
+        let value = 0u64
+        if kind != 0u64 {
+            if cur.name == 0u64 { fail .BadFixups }
+            let name = macho_string(data, cur.name)?
+            let binding = resolve_binding(img, symbols, cur.ordinal, name, cur.weak, indexed)?
+            if binding != 0u64 || !cur.weak { value = add_binding(binding, cur.addend) }
+        }
+        for _ in 0..count {
+            if cur.offset > seg.filesize || seg.filesize - cur.offset < 8u64 { fail .BadFixups }
+            let addr = base + (seg.vmaddr - img.text_vmaddr) + cur.offset
+            if kind == 0u64 {
+                let ptr = rd64(mem, addr)?
+                let low = ptr & TBI_MASK
+                if low < img.text_vmaddr || low - img.text_vmaddr > TBI_MASK - actual { fail .BadFixups }
+                value = (ptr & 0xff00000000000000u64) | (actual + (low - img.text_vmaddr))
+            }
+            if !mem_write_u64(mut mem, addr, value) { fail .BadFixups }
+            advance_fixup(mut cur, 8u64 + extra)?
+        }
+    }
+}
+
+// Shared cache slide records encode the next pointer even for an unslid
+// cache. Decode them before publishing any guest page. Authenticated arm64e
+// chains require an ABI that this standalone ARM64 loader does not support.
+fn cache_chain(mut page: [u8], offset: u64, version: u32, mask: u64, shift: u64,
+    value_add: u64) fails { MachOError } {
+    let pos = offset
+    while true {
+        if pos > page.len || page.len - pos < 8u64 || (pos & 3u64) != 0u64 { fail .BadFixups }
+        let word = rd64(page, pos)?
+        let step = (word & mask) >> shift
+        let value = 0u64
+        if version == 2u32 {
+            value = word ^ (word & mask)
+            if value != 0u64 {
+                if value > 0xffffffffffffffffu64 - value_add { fail .BadFixups }
+                value = value + value_add
+            }
+        } else if version == 3u32 {
+            if (word >> 62u64) != 0u64 { fail .NeedsDyld }
+            value = (word & 0x7ffffffffffu64) | (((word >> 43u64) & 255u64) << 56u64)
+        } else {
+            if (word >> 63u64) != 0u64 { fail .NeedsDyld }
+            if (word & 0x000ffc0000000000u64) != 0u64 { fail .BadFixups }
+            let target = word & 0x3ffffffffu64
+            if target > TBI_MASK - value_add { fail .BadFixups }
+            value = (value_add + target) | (((word >> 34u64) & 255u64) << 56u64)
+        }
+        if !mem_write_u64(mut page, pos, value) { fail .BadFixups }
+        if step == 0u64 { return }
+        if step < 8u64 || step > page.len - pos { fail .BadFixups }
+        pos = pos + step
+    }
+}
+
+pub fn apply_cache_slide(data: [u8], mut mapping: [u8]) fails { MachOError } {
+    let version = rd32(data, 0u64)?
+    if version != 2u32 && version != 3u32 && version != 5u32 { fail .NeedsDyld }
+    let page = rd32(data, 4u64)?.to_u64()
+    if page != 4096u64 && page != 16384u64 { fail .BadFixups }
+    let v2 = version == 2u32
+    let start = if v2 { rd32(data, 8u64)?.to_u64() } else { 24u64 }
+    let count = rd32(data, if v2 { 12u64 } else { 8u64 })?.to_u64()
+    if start + count * 2u64 > data.len || count * page > mapping.len { fail .BadFixups }
+    let mask = if version == 5u32 { 0x7ff0000000000000u64 } else { 0x3ff8000000000000u64 }
+    let shift = if version == 5u32 { 49u64 } else { 48u64 }
+    let extras = 0u64
+    let extra_count = 0u64
+    if v2 {
+        extras = rd32(data, 16u64)?.to_u64()
+        extra_count = rd32(data, 20u64)?.to_u64()
+        if extras + extra_count * 2u64 > data.len { fail .BadFixups }
+        mask = rd64(data, 24u64)?
+        if mask == 0u64 || (mask & 3u64) != 0u64 { fail .BadFixups }
+        shift = 0u64
+        while ((mask >> shift) & 4u64) == 0u64 { shift = shift + 1u64 }
+    }
+    let value_add = rd64(data, if v2 { 32u64 } else { 16u64 })?
+    if value_add > TBI_MASK { fail .BadFixups }
+    for i in 0..count {
+        let item = rd16(data, start + i * 2u64)?
+        if (!v2 && item == 65535u64) || (v2 && item == 16384u64) { continue }
+        let off = i * page
+        if v2 && (item & 32768u64) != 0u64 {
+            let index = item & 16383u64
+            let remaining = page / 8u64
+            while true {
+                if index >= extra_count || remaining == 0u64 { fail .BadFixups }
+                let sub = rd16(data, extras + index * 2u64)?
+                cache_chain(mut mapping[off..(off + page)], (sub & 16383u64) * 4u64,
+                            version, mask, shift, value_add)?
+                if (sub & 32768u64) != 0u64 { break }
+                index = index + 1u64
+                remaining = remaining - 1u64
+            }
+        } else {
+            let head = if v2 { item * 4u64 } else { item }
+            cache_chain(mut mapping[off..(off + page)], head, version, mask, shift, value_add)?
+        }
+    }
+}

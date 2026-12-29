@@ -96,3 +96,19 @@ pub fn FastDispatch.destroy(mut d: FastDispatch) needs { LinuxVm } {
         d.byte_len = 0u64
     }
 }
+
+// Linux 6.11+ procmap_query (104 bytes, _IOWR('f',17,...)).
+// Query just the containing mapping. Direct MADV_DONTNEED remains usable
+// on older kernels and never requires a scan of /proc/self/maps.
+pub fn FastDispatch.query_mapping(d: FastDispatch) -> bool needs { LinuxVm } {
+    if d.base == 0u64 { return false }
+    let fd = LinuxVm.open_ro(c"/proc/self/maps", O_RDONLY)
+    if fd < 0i32 { return false }
+    let q: [u64; 13] = [0u64; 13]
+    q[0u64] = 104u64
+    q[1u64] = 3u64 // readable and writable
+    q[2u64] = d.base
+    let rc = LinuxVm.query_vma(fd, 0xc0686611u64, mut q)
+    let _ = LinuxVm.close(fd)
+    rc == 0i32 && q[3u64] <= d.base && q[4u64] >= d.base + d.byte_len && q[8u64] == 0u64
+}

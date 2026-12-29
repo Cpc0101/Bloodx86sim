@@ -1,0 +1,121 @@
+namespace a64_core
+
+// FEAT_MOPS option A. Rd is the destination, Rn the count and Rm the
+// source or fill byte. ra selects prologue, main or epilogue. shift
+// distinguishes CPYF, CPY (overlap-safe), and SET. Access and cache hints
+// in the suffix have no additional effect on this coherent EL0 memory.
+fn decode_mops(orig: DecodedInsn, rd: u8, rn: u8, rm: u8) -> DecodedInsn {
+    let i = orig
+    let raw = i.raw
+    let phase = ((raw >> 22u32) & 3u32).to_u8()
+    let generic = (raw & 0x04000000u32) != 0u32
+    if rd == rn || rd == rm || rn == rm || rd == 31u8 || rn == 31u8 { return orig }
+    if phase == 3u8 {
+        // SETG also changes allocation tags. Leave it undefined without MTE.
+        if generic { return orig }
+        i.ra = ((raw >> 14u32) & 3u32).to_u8()
+        if i.ra == 3u8 { return orig }
+        i.shift = 2u8
+    } else {
+        if rm == 31u8 { return orig }
+        i.ra = phase
+        i.shift = if generic { 1u8 } else { 0u8 }
+    }
+    i.rd = rd
+    i.rn = rn
+    i.rm = rm
+    i.op = .Mops
+    i
+}
+
+@inline(always)
+fn mops_chunk(at: u64, backward: bool) -> u64 {
+    let low = at & (PAGE_BYTES - 1u64)
+    if backward { low + 1u64 } else { PAGE_BYTES - low }
+}
+
+fn mops_fault(mut st: GuestState, at: u64) -> bool {
+    st.exit_reason = EXIT_FAULT
+    st.exit_imm = at
+    false
+}
+
+// Publish progress only after both pages of a chunk have been checked.
+// Main and epilogue can therefore be retried at the same PC after a page
+// fault. The count is negative for forward transfers and positive for
+// backward ones. The bases are fixed at the ends or starts respectively.
+@overflow(wrap)
+fn mops_step(mut st: GuestState, mut mem: [u8], pages: [u8], i: DecodedInsn, mut local: CpuLocal) -> bool {
+    let prologue = i.ra == 0u8
+    let generic = i.shift == 1u8
+    let fill = i.shift == 2u8
+    let dst = st.get_x(i.rd)
+    let src = st.get_x(i.rm)
+    let count = st.get_x(i.rn)
+    let backward = false
+    let left = count
+    if prologue {
+        let limit = if generic { 0x007fffffffffffffu64 } else { 0x7fffffffffffffffu64 }
+        if left > limit { left = limit }
+        let d = tbi_strip(dst)
+        let s = tbi_strip(src)
+        backward = generic && d > s && (d - s) < left
+        if !backward {
+            dst = dst + left
+            if !fill { src = src + left }
+        }
+    } else {
+        backward = generic && (count >> 63u64) == 0u64
+        if !backward { left = 0u64 - count }
+        // An option-B continuation or an oversized epilogue requires a
+        // MOPS exception. The EL0 runtime reports this as illegal execution.
+        if (st.nzcv & FLAG_C) != 0u64 || (i.ra == 2u8 && left >= PAGE_BYTES) {
+            st.exit_reason = EXIT_UNIMPL
+            st.exit_imm = i.raw.to_u64()
+            return false
+        }
+    }
+    while left != 0u64 && (i.ra != 1u8 || left >= PAGE_BYTES) {
+        let delta = if backward { left - 1u64 } else { 0u64 - left }
+        let d = tbi_strip(dst + delta)
+        let s = tbi_strip(src + delta)
+        let n = mops_chunk(d, backward)
+        if !fill {
+            let span = mops_chunk(s, backward)
+            if span < n { n = span }
+        }
+        if left < n { n = left }
+        let offset = if backward { n - 1u64 } else { 0u64 }
+        let first_d = d - offset
+        let first_s = s - offset
+        if !fill && (first_s + n > mem.len || !can_access(pages, first_s, n, READ)) {
+            return mops_fault(mut st, s)
+        }
+        if first_d + n > mem.len || !can_access(pages, first_d, n, WRITE) {
+            return mops_fault(mut st, d)
+        }
+        if fill {
+            let value = (src & 255u64).to_u8()
+            for j in 0..n { mem[first_d + j] = value }
+        } else if first_d > first_s && first_d - first_s < n {
+            let j = n
+            while j != 0u64 {
+                j = j - 1u64
+                mem[first_d + j] = mem[first_s + j]
+            }
+        } else {
+            for j in 0..n { mem[first_d + j] = mem[first_s + j] }
+        }
+        local.width = 0u64
+        left = left - n
+        st.set_x(i.rn, if backward { left } else { 0u64 - left })
+        if prologue { break }
+    }
+    if prologue {
+        st.nzcv = 0u64
+        st.set_x(i.rd, dst)
+        if !fill { st.set_x(i.rm, src) }
+    }
+    st.pc = st.pc + 4u64
+    true
+}

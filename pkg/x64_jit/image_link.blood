@@ -1,0 +1,58 @@
+namespace x64_jit
+
+// Additional ABI for loading dependencies. Keep bloodx86_macho_info and
+// bloodx86_macho_load restricted to valid entry-bearing executables.
+@export("bloodx86_dylib_info")
+pub fn export_dylib_info(raw: [u8], mut info: MachOInfo) -> i32 {
+    let img = try { a64_core.parse_macho64(raw)? } catch { _ => return -1i32 }
+    if img.filetype != 6u32 && img.filetype != 8u32 { return -1i32 }
+    let span = try { a64_core.macho_image_span(img)? } catch { _ => return -1i32 }
+    info.text = img.text_vmaddr
+    info.span = span
+    info.entry = 0u64
+    info.slice_start = img.slice_offset
+    info.slice_size = img.slice_size
+    info.dependencies = img.dylib_count
+    info.segments = img.segments.len().to_u32()
+    1i32
+}
+
+// The symbol index and all addresses are process-local guest values. On
+// error the caller discards the unpublished window and its page descriptors.
+@export("bloodx86_image_link")
+pub fn export_image_link(raw: [u8], mut window: [u8], mut pages: [u8], actual: u64, symbols: [u8]) -> i32 {
+    if (actual & 4095u64) != 0u64 || pages.len < (window.len + 4095u64) / 4096u64 { return -1i32 }
+    let img = try { a64_core.parse_macho64(raw)? } catch { _ => return -1i32 }
+    let _ = try {
+        a64_core.load_image(img, raw, mut window, 0u64, actual, symbols, true)?
+    } catch {
+        a64_core.MachOError.NeedsDyld => return -2i32
+        _ => return -1i32
+    }
+    for i in 0..pages.len { pages[i] = 0u8 }
+    for seg in img.segments {
+        if seg.vmaddr < img.text_vmaddr || seg.vmsize == 0u64 { continue }
+        let start = seg.vmaddr - img.text_vmaddr
+        let end = (start + seg.vmsize + 4095u64) >> 12u64
+        let prot = seg.initprot & (if seg.read_only { 5u32 } else { 7u32 })
+        for i in (start >> 12u64)..end {
+            pages[i] = pages[i] | prot.to_u8()
+            if (pages[i] & 6u8) == 6u8 { return -1i32 }
+        }
+    }
+    1i32
+}
+
+@export("bloodx86_cache_header")
+pub fn export_cache_header(raw: [u8], mut header: a64_core.DyldCacheHeader) -> i32 {
+    header = try { a64_core.parse_dyld_cache_header(raw)? } catch { _ => return -1i32 }
+    1i32
+}
+
+@export("bloodx86_cache_slide")
+pub fn export_cache_slide(info: [u8], mut mapping: [u8]) -> i32 {
+    try {
+        a64_core.apply_cache_slide(info, mut mapping)?
+        1i32
+    } catch { _ => -1i32 }
+}

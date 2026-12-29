@@ -1,0 +1,132 @@
+namespace sim_ctl
+
+// Keep backend-provided Apple fields intact. The backend's xcrun tool
+// supplies devices and installed runtimes, but not model or pair lists.
+@derive(std.Json, Eq, Show)
+pub struct SimType {
+    pub name: str
+    pub identifier: str
+    pub productFamily: str
+    pub modelIdentifier: str
+    pub width: u64
+    pub height: u64
+    pub scale: u64
+}
+
+pub fn type_identifier(name: str) -> str {
+    let suffix = name.replace(" ", "-").replace("(", "").replace(")", "").replace(".", "-")
+    "com.apple.CoreSimulator.SimDeviceType.${suffix}"
+}
+
+pub fn parse_models(text: str) -> Vec<SimType> {
+    let result = Vec.new<SimType>()
+    for line in text.lines() {
+        if line.contains("(retail)") { continue }
+        // The column width is a minimum. Some model names run past it.
+        let parts = Vec.new<str>()
+        for part in line.split(" ") {
+            if part != "" { parts.push(part.clone()) }
+        }
+        if parts.len() < 4u64 { continue }
+        for i in 1u64..(parts.len() - 2u64) {
+            let model = parts[i]
+            let resolution = parts[i + 1u64]
+            let density = parts[i + 2u64]
+            if !model.contains(",") || !density.starts_with("@") || !density.ends_with("x") || density.len() < 3u64 { continue }
+            let dimensions = std.text.split_views(resolution, "x")
+            if dimensions.len() != 2u64 { continue }
+            let w = std.num.parse_u64(dimensions[0u64]) ?? 0u64
+            let h = std.num.parse_u64(dimensions[1u64]) ?? 0u64
+            let scale = std.num.parse_u64(density[1u64..(density.len() - 1u64)]) ?? 0u64
+            if w == 0u64 || h == 0u64 || scale == 0u64 { continue }
+            let name = std.text.join(parts.slice(0u64, i), " ")
+            let family = if model.starts_with("Watch") { "Apple Watch" }
+                else if model.starts_with("AppleTV") { "Apple TV" }
+                else if model.starts_with("RealityDevice") { "Apple Vision" }
+                else if model.starts_with("iPad") { "iPad" }
+                else { "iPhone" }
+            let identifier = type_identifier(name)
+            result.push(SimType {
+                name
+                identifier
+                productFamily: family
+                modelIdentifier: model.clone()
+                width: w
+                height: h
+                scale
+            })
+            break
+        }
+    }
+    result
+}
+
+pub fn runtime_version(value: str) -> str {
+    let prefix = "com.apple.CoreSimulator.SimRuntime."
+    if value.starts_with(prefix) {
+        let kind = value[prefix.len()..value.len()]
+        let dash = kind.find("-") ?? kind.len()
+        if dash < kind.len() {
+            let suffix = kind[(dash + 1u64)..kind.len()].clone()
+            return suffix.replace("-", ".")
+        }
+    }
+    value.clone()
+}
+
+pub fn json_string(row: std.json.Value, key: str) -> str {
+    let .Some(item) = row.get_view(key) else { return "" }
+    item.as_str() ?? ""
+}
+
+pub fn available(row: std.json.Value) -> bool {
+    let .Some(item) = row.get_view("isAvailable") else { return true }
+    item.as_bool() ?? true
+}
+
+pub fn matches_filter(row: std.json.Value, runtime: str, filters: Vec<str>) -> bool {
+    for filter in filters {
+        if filter == "available" {
+            if !available(row) { return false }
+        } else if filter == "unavailable" {
+            if available(row) { return false }
+        } else if filter == "booted" || filter == "Booted" {
+            if json_string(row, "state") != "Booted" { return false }
+        } else if filter == "shutdown" || filter == "Shutdown" {
+            if json_string(row, "state") != "Shutdown" { return false }
+        } else if !runtime.contains(filter) && !runtime_version(runtime).contains(filter)
+            && !json_string(row, "name").contains(filter)
+            && !json_string(row, "identifier").contains(filter)
+            && !json_string(row, "deviceTypeIdentifier").contains(filter)
+            && !json_string(row, "udid").contains(filter)
+            && !json_string(row, "buildversion").contains(filter) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn select_devices(devices: Map<str, Vec<std.json.Value>>, filters: Vec<str>) -> Map<str, Vec<std.json.Value>> {
+    let result = Map.new<str, Vec<std.json.Value>>()
+    for runtime in devices.keys_view() {
+        let .Some(rows) = devices.get_view(runtime) else { continue }
+        let selected = Vec.new<std.json.Value>()
+        for row in rows {
+            if matches_filter(row, runtime, filters) { selected.push(row.clone()) }
+        }
+        if !selected.is_empty() || filters.is_empty() {
+            result.insert(runtime.clone(), move selected)
+        }
+    }
+    result
+}
+
+test "simctl model parsing uses the resolution column and omits retail devices" {
+    let types = parse_models("iPhone 16 Pro    iPhone17,1 1206x2622 @3x\nApple TV 4K (3rd generation) (at 1080p) AppleTV14,1 1920x1080 @1x  tvOS\niPhone 14 (retail) iPhone14,7  1170x2532 @3x  retail\n")
+    assert types.len() == 2u64
+    assert types[0u64].identifier == "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro"
+    assert types[1u64].width == 1920u64
+    assert types[1u64].productFamily == "Apple TV"
+    assert runtime_version("com.apple.CoreSimulator.SimRuntime.iOS-27-2") == "27.2"
+    assert runtime_version("24B8117") == "24B8117"
+}

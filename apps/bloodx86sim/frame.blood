@@ -1,0 +1,54 @@
+namespace bloodx86sim
+
+fn frame_helper() -> std.sys.Command needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let bin = try {
+        std.path.join(std.path.parent(std.sys.Fs.read_link("/proc/self/exe")?)?, "simfb")
+    } catch {
+        _ => {
+            control_error("cannot locate simfb alongside bloodx86sim", 127u8)
+            ""
+        }
+    }
+    std.sys.command(bin)
+}
+
+fn device_ring(device: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cmd = backend_command()
+    cmd.args.push("getenv")
+    cmd.args.push(device.clone())
+    cmd.args.push("SIMFB_RING")
+    let path = capture_query(move cmd).trim()
+    if !path.starts_with("/") || path.contains("\n") {
+        control_error("device has no SIMFB_RING", 1u8)
+        return ""
+    }
+    let mount = "/Volumes/SystemRoot"
+    if path.starts_with("${mount}/") { return path[mount.len()..path.len()].clone() }
+    path.clone()
+}
+
+fn device_frame(device: str, action: str, args: Vec<str>, start: u64) needs { std.sys.ProcSys,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
+} {
+    if action != "info" && action != "snapshot" && action != "stream" && action != "record" {
+        control_error("frame --phone DEVICE info|snapshot|stream|record [ARGS...]", 2u8)
+        return
+    }
+    let cmd = frame_helper()
+    cmd.args.push(action.clone())
+    cmd.args.push(device_ring(device))
+    append_args(mut cmd, args, start)
+    dispatch(cmd)
+}
+
+fn cmd_frame() needs { std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = cli_args(1u64)
+    if arg_at(args, 0u64) == "--phone" {
+        let device = resolve_device(arg_at(args, 1u64))
+        device_frame(device, arg_at(args, 2u64), args, 3u64)
+        return
+    }
+    let cmd = frame_helper()
+    append_args(mut cmd, args, 0u64)
+    dispatch(cmd)
+}

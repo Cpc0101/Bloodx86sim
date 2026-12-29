@@ -1,0 +1,11 @@
+{
+    global:
+        a64_host_main;
+        bloodx86_*;
+        blood_thread_enter;
+        blood_thread_leave;
+        blood_last_trap_code;
+        blood_last_trap_msg;
+        blood_cdylib_last_trap;
+    local: *;
+};

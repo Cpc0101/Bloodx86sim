@@ -1,0 +1,135 @@
+namespace a64_core
+
+test "RCpc3 LDIAPP and STILP pre- and post-index preserve tags and handle both widths" {
+    let mem = std.bytes.Bytes.zeroed(8192u64)
+    let st = GuestState.new()
+    let pages = [EXEC, READ | WRITE]
+    let ptr = 0xab00000000001010u64
+    st.x[20] = ptr
+    st.x[0] = 0xabcdef0187654321u64
+    st.x[1] = 0x5555555588888888u64
+    mem.put_u32_le(0u64, 0xd9010a80u32) // STILP X0, X1, [X20, #-16]!
+    mem.put_u32_le(4u64, 0xd9410a80u32) // LDIAPP X0, X1, [X20], #16
+    mem.put_u32_le(8u64, 0x99011a80u32) // STILP W0, W1, [X20]
+    mem.put_u32_le(12u64, 0x99411a80u32) // LDIAPP W0, W1, [X20]
+    mem.put_u32_le(16u64, 0xd9800a80u32) // STLR X0, [X20, #-8]!
+    mem.put_u32_le(20u64, 0xd9c00a80u32) // LDAPR X0, [X20], #8
+    let store = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 1u64, pages)
+    assert store == 1u64
+    assert st.x[20] == ptr - 16u64
+    assert (mem_read_u64(mem.view_of(), 4096u64) ?? 0u64) == st.x[0]
+    assert (mem_read_u64(mem.view_of(), 4104u64) ?? 0u64) == st.x[1]
+    st.x[0] = 0u64
+    st.x[1] = 0u64
+    let load = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 1u64, pages)
+    assert load == 1u64
+    assert st.x[20] == ptr
+    assert st.x[0] == 0xabcdef0187654321u64
+    assert st.x[1] == 0x5555555588888888u64
+    let words = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 2u64, pages)
+    assert words == 2u64
+    assert st.x[0] == 0x87654321u64
+    assert st.x[1] == 0x88888888u64
+    assert st.x[20] == ptr
+    assert (mem_read_u64(mem.view_of(), 4112u64) ?? 0u64) == 0x8888888887654321u64
+    pages[1] = READ
+    let denied = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 1u64, pages)
+    assert denied == 0u64
+    assert st.exit_imm == 4104u64
+    assert st.pc == 16u64
+    assert st.x[20] == ptr
+    pages[1] = READ | WRITE
+    st.exit_reason = EXIT_NONE
+    let one = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 2u64, pages)
+    assert one == 2u64
+    assert st.x[20] == ptr
+    assert st.x[0] == 0x87654321u64
+    assert (mem_read_u64(mem.view_of(), 4104u64) ?? 0u64) == st.x[0]
+}
+
+test "RCpc3 LDapur and STLur vector widths and single D lane" {
+    let mem = std.bytes.Bytes.zeroed(512u64)
+    let st = GuestState.new()
+    let lo = 0x9876fedcaabb5566u64
+    let hi = 0x1234567800000000u64
+    st.x[20] = 256u64
+    let codes = [0x1d5ffa80u32, 0x5d5fea80u32, 0x9d5fca80u32, 0xdd5f8a80u32, 0x1ddf0a80u32]
+    for j in 0..5u64 {
+        let width = 1u64 << j
+        st.pc = 0u64
+        st.v_lo[0] = lo
+        st.v_hi[0] = hi
+        mem.put_u32_le(0u64, codes[j] ^ 0x00400000u32)
+        mem.put_u32_le(4u64, codes[j])
+        let stored = interp_block(mut st, mut mem.slice_mut(0u64, 512u64), 1u64)
+        assert stored == 1u64
+        st.v_lo[0] = 0u64
+        st.v_hi[0] = 99u64
+        let loaded = interp_block(mut st, mut mem.slice_mut(0u64, 512u64), 1u64)
+        assert loaded == 1u64
+        let expected = if width >= 8u64 { lo } else { lo & lane_mask(width * 8u64) }
+        assert st.v_lo[0] == expected
+        assert st.v_hi[0] == (if width == 16u64 { hi } else { 0u64 })
+        assert st.x[20] == 256u64
+    }
+    mem.put_u32_le(8u64, 0x0d018680u32) // STL1 {V0.D}[0], [X20]
+    mem.put_u32_le(12u64, 0x4d418680u32) // LDAP1 {V0.D}[1], [X20]
+    let lane = interp_block(mut st, mut mem.slice_mut(0u64, 512u64), 2u64)
+    assert lane == 2u64
+    assert (mem_read_u64(mem.view_of(), 256u64) ?? 0u64) == lo
+    assert st.v_hi[0] == lo
+    assert st.v_lo[0] == lo
+    assert st.x[20] == 256u64
+}
+
+test "LSE128 pair operations return the complete old pair after validating access" {
+    let mem = std.bytes.Bytes.zeroed(8192u64)
+    let st = GuestState.new()
+    let pages = [EXEC, READ | WRITE]
+    let local = CpuLocal.new()
+    let codes = [0x19211280u32, 0x19213280u32, 0x19218280u32] // LDCLRP, LDSETP, SWPP
+    let expected = [0x4400000000000010u64, 0xff000000000000ffu64, 0xbb000000000000efu64]
+    let expected_hi = [0x3000u64, 0x3fffu64, 0xfffu64]
+    for j in 0..3u64 {
+        for k in 0..4u64 {
+            st.pc = 0u64
+            st.x[0] = 0xbb000000000000efu64
+            st.x[1] = 0xfffu64
+            st.x[20] = 4096u64
+            local.width = 16u64
+            mem.put_u32_le(0u64, codes[j] | (k << 22u64).to_u32())
+            mem.put_u64_le(4096u64, 0xcc00000000000033u64)
+            mem.put_u64_le(4104u64, 0x3aabu64)
+            let ran = interp_context(mut st, mut mem.slice_mut(0u64, 8192u64), 1u64, pages, mut local)
+            assert ran == 1u64
+            assert st.x[0] == 0xcc00000000000033u64
+            assert st.x[1] == 0x3aabu64
+            assert (mem_read_u64(mem.view_of(), 4096u64) ?? 0u64) == expected[j]
+            assert (mem_read_u64(mem.view_of(), 4104u64) ?? 0u64) == expected_hi[j]
+            assert local.width == 0u64
+        }
+    }
+    for j in 0..3u64 {
+        st.pc = 0u64
+        st.exit_reason = EXIT_NONE
+        st.x[20] = if j == 2u64 { 4104u64 } else { 4096u64 }
+        pages[1] = if j == 0u64 { READ } else if j == 1u64 { WRITE } else { READ | WRITE }
+        let fault = interp_mapped(mut st, mut mem.slice_mut(0u64, 8192u64), 1u64, pages)
+        assert fault == 0u64
+        assert st.exit_imm == st.x[20]
+        assert st.exit_reason == EXIT_FAULT
+        assert st.pc == 0u64
+        assert st.x[0] == 0xcc00000000000033u64
+        assert (mem_read_u64(mem.view_of(), 4096u64) ?? 0u64) == expected[2]
+    }
+}
+
+test "reserved transfer, SIMD and scalar FP encodings stay undefined" {
+    for word in [0xf8800420u32, 0xf8800820u32, 0xf8a03820u32, 0x1921803fu32, 0x193f8020u32,
+                 0x99801820u32, 0x5ea0f820u32, 0x5eb0d820u32, 0x5e20c420u32, 0x7e20fc20u32,
+                 0x7e798820u32, 0x6ee0e820u32, 0x1e206020u32, 0x9e204020u32, 0x9e612820u32] {
+        assert decode(word).op == .Unknown
+    }
+    assert decode(0x54000010u32).op == .BCond
+    assert decode(0xf8a04838u32).op == .Nop
+}

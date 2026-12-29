@@ -1,0 +1,179 @@
+namespace sim_ctl
+
+// Linux only. This capability is used solely by supervise(), which creates
+// its own child. There is intentionally no CLI or library operation to
+// attach an enforcing guardian to a caller-supplied PID.
+pub extern service GuardianSys {
+    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 = "prctl"
+    fn pidfd_open(pid: i32, flags: u32) -> i32 = "pidfd_open"
+    fn pidfd_send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> i32 = "pidfd_send_signal"
+    fn close(fd: i32) -> i32 = "close"
+    fn waitpid(pid: i32, status: u64, options: i32) -> i32 = "waitpid"
+}
+
+priv fn is_descendant(owner: ProcessIdentity, target: ProcessIdentity) -> bool needs { std.sys.Fs } {
+    let current = target
+    // Check the parent links all the way back to this supervisor. On a
+    // concurrent exit/reparent prefer a new sample over a stale signal.
+    for _ in 0u64..1024u64 {
+        let .Some(live) = process_identity("${current.pid}") else { return false }
+        if live.start_ticks != current.start_ticks || live.parent != current.parent { return false }
+        if live.parent == owner.pid { return live.start_ticks >= owner.start_ticks }
+        if live.parent <= 1u32 || live.parent == live.pid { return false }
+        let .Some(parent) = process_identity("${live.parent}") else { return false }
+        if parent.start_ticks > live.start_ticks { return false }
+        current = parent
+    }
+    false
+}
+
+priv fn signal_child(owner: ProcessIdentity, target: ProcessIdentity, sig: i32) -> bool needs { GuardianSys, std.sys.Fs } {
+    if target.pid == owner.pid || target.pid <= 1u32 { return false }
+    let fd = GuardianSys.pidfd_open(target.pid.to_i32(), 0u32)
+    if fd < 0i32 { return false }
+    let sent = is_descendant(owner, target) && GuardianSys.pidfd_send_signal(fd, sig, 0u64, 0u32) == 0i32
+    let _ = GuardianSys.close(fd)
+    sent
+}
+
+priv fn cleanup_descendants(owner: ProcessIdentity) -> bool needs { GuardianSys, std.sys.Fs, std.sys.Clock } {
+    // PR_SET_CHILD_SUBREAPER ensures that even a double-forked child is
+    // reparented to this guardian. No process is reaped here until the
+    // original leader has been waited by its std.sys.IoChild.
+    for _ in 0u64..100u64 {
+        let result = GuardianSys.waitpid(-1i32, 0u64, 1i32)
+        while result > 0i32 { result = GuardianSys.waitpid(-1i32, 0u64, 1i32) }
+        if result < 0i32 { return true }
+        let rest = process_tree(owner, process_table(), false)
+        for row in rest.identities { let _ = signal_child(owner, row, 9i32) }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    false
+}
+
+priv fn supervise_child(cmd: std.sys.Command, owner: ProcessIdentity, period: u64, budget: u64,
+                       watcher: std.sys.SignalWatcher) -> u8 needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, GuardianSys
+} {
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Inherit
+            stdout: .Inherit
+            stderr: .Inherit
+            own_group: true
+            reset_sigpipe: true
+        })?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("guardian: cannot launch ${cmd.program}")
+            return 127u8
+        }
+    }
+    let leader = child.pid()
+    let limits = mem_opt.JetsamLimits.for_budget_mb(budget)
+    let deadline = 0u64
+    let peak = 0u64
+    let signals = 0u64
+    let interrupted = 0u8
+    let tick = 0u64
+    let kill_time = 0u64
+    let last_count = 0u64
+    let last_pressure = false
+    while true {
+        let exited = try {
+            child.try_wait()?.is_some()
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("guardian: could not poll its child")
+                child.abort()
+                let _ = cleanup_descendants(owner)
+                return 1u8
+            }
+        }
+        if exited { break }
+        let now = std.perf.now_ns()
+        let pending = std.sys.Signals.try_recv(watcher) ?? std.Option.None
+        if pending is .Some(signal) {
+            interrupted = 128u8 + signal.number().to_u8()
+            kill_time = if kill_time == 0u64 { now + 1000000000u64 } else { now }
+            deadline = 0u64
+        }
+        if now >= deadline {
+            let sample = process_tree(owner, process_table(), false)
+            let count = sample.processes.len()
+            let private_kib = sample.private_bytes / 1024u64
+            peak = std.num.max(peak, private_kib)
+            tick = tick + 1u64
+            let pressure = sample.private_bytes >= limits.soft_trim_bytes
+            if count != last_count || pressure != last_pressure || tick == 1u64 {
+                std.sys.Stdio.eprintln("guardian tick=${tick} root=${leader} processes=${count} private_kib=${private_kib} pressure=${pressure}")
+                last_count = count
+                last_pressure = pressure
+            }
+            if interrupted != 0u8 {
+                if pending.is_some() || now >= kill_time {
+                    let sig = if now >= kill_time { 9i32 } else { interrupted.to_i32() - 128i32 }
+                    for row in sample.identities { let _ = signal_child(owner, row, sig) }
+                }
+            } else if mem_opt.evaluate_jetsam(sample.private_bytes, limits, sample.processes) is .KillPid { pid, band, private_bytes } {
+                for row in sample.identities {
+                    if row.pid == pid && signal_child(owner, row, 9i32) {
+                        signals = signals + 1u64
+                        std.sys.Stdio.eprintln("guardian jetsam pid=${pid} band=${band} victim_kib=${private_bytes / 1024u64} tree_kib=${private_kib}")
+                    }
+                }
+            }
+            deadline = now + (if interrupted != 0u8 { 50u64 } else { period }) * 1000000u64
+        }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(period, 50u64).to_i64()))
+    }
+    let status = child.wait() ?? std.sys.Exit.Unknown
+    if !cleanup_descendants(owner) {
+        std.sys.Stdio.eprintln("guardian: child cleanup timed out")
+        return 1u8
+    }
+    std.sys.Stdio.eprintln("guardian root=${leader} ticks=${tick} peak_private_kib=${peak} jetsam_kills=${signals}")
+    if interrupted != 0u8 { return interrupted }
+    match status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + number
+        .Unknown => 1u8
+    }
+}
+
+pub fn supervise(cmd: std.sys.Command, period: u64, budget: u64) -> u8 needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, GuardianSys
+} {
+    if period < 10u64 || period > 60000u64 || budget == 0u64 || budget > 1048576u64 { return 2u8 }
+    let .Some(owner) = process_identity("self") else {
+        std.sys.Stdio.eprintln("guardian: Linux process information is unavailable")
+        return 1u8
+    }
+    let fd = GuardianSys.pidfd_open(owner.pid.to_i32(), 0u32)
+    if fd < 0i32 {
+        std.sys.Stdio.eprintln("guardian: Linux pidfds are required")
+        return 1u8
+    }
+    let _ = GuardianSys.close(fd)
+    // This process launches exactly one workload and exits with it.
+    if GuardianSys.prctl(36i32, 1u64, 0u64, 0u64, 0u64) != 0i32 {
+        std.sys.Stdio.eprintln("guardian: Linux child subreaper unavailable")
+        return 1u8
+    }
+    let signals = Vec.new<std.sys.Signal>()
+    signals.push(.Int)
+    signals.push(.Term)
+    signals.push(.Hup)
+    signals.push(.Quit)
+    let watcher = try {
+        std.sys.Signals.open(signals)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("guardian: cannot monitor termination signals")
+            return 1u8
+        }
+    }
+    let code = supervise_child(cmd, owner, period, budget, watcher)
+    try { watcher.close()? } catch { _ => {} }
+    code
+}

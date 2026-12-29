@@ -1,0 +1,352 @@
+namespace bloodx86sim
+
+fn simctl_help() needs { std.sys.Stdio } {
+    write_line("bloodx86sim simctl COMMAND [ARGS...]")
+    write_line("  list [-j|--json] [devices|devicetypes|runtimes|pairs] [available|unavailable|booted|shutdown|FILTER...]")
+    write_line("  create NAME TYPE [RUNTIME] | delete DEVICE [--stop] | delete unavailable")
+    write_line("  boot DEVICE [--wait SECS] | bootstatus DEVICE [-b] [--timeout SECS] | shutdown DEVICE|all")
+    write_line("  erase DEVICE | clone DEVICE NAME | rename DEVICE NAME | upgrade DEVICE RUNTIME | restart|pause|resume|recover DEVICE")
+    write_line("  install|uninstall|launch|terminate|appinfo|install_app_data|get_app_container|listapps DEVICE [ARGS...]")
+    write_line("  io DEVICE screenshot [--type png|jpeg|tiff|bmp|gif] [FILE|-]")
+    write_line("  io DEVICE recordVideo [--codec h264|hevc] [--secs N] [--force] FILE.mp4")
+    write_line("  io DEVICE enumerate | io DEVICE stream [--format bgra|fbring|h264|mjpeg|multipart|mp4] [--frames N]")
+    write_line("  ui|status_bar|location|privacy|keychain|pbcopy|pbpaste|pbsync|timezone|locale DEVICE [ARGS...]")
+    write_line("  openurl|addmedia|push|spawn|getenv|log|logs|logverbose|icloud_sync DEVICE [ARGS...]")
+    write_line("  pair WATCH PHONE | unpair|pair_activate|pair_set PAIR [ARGS...] | monitor | diagnose | darwinup")
+    write_line("  runtime list|installed [--json] | runtime add|fetch|url|delete BUILD")
+    write_line("DEVICE accepts a name, path, UDID or booted when exactly one simulator is booted.")
+}
+
+fn device_action(action: str) -> bool {
+    match action {
+        "install" | "uninstall" | "launch" | "terminate" | "get_app_container" | "listapps"
+        | "pidof" | "app-state" | "openurl" | "addmedia" | "push" | "spawn" | "log" | "logs"
+        | "ui" | "status_bar" | "location" | "privacy" | "keychain" | "pbcopy" | "pbpaste" | "pbsync"
+        | "timezone" | "locale" | "fidelity" | "screenshot" | "wait" | "ps" | "env" | "record"
+        | "capture" | "motion" | "camera" | "biometric" | "rotate" | "orientation" | "shake"
+        | "button" | "keyboard" | "gamepad" | "memwarn" | "home" | "lock" | "crown" => true
+        _ => false
+    }
+}
+
+fn positional_device(action: str) -> bool {
+    match action {
+        "appinfo" | "install_app_data" | "icloud_sync" | "getenv" | "upgrade" | "logverbose"
+        | "erase" | "clone" | "restart" | "pause" | "resume" | "recover" => true
+        _ => false
+    }
+}
+
+fn device_status(devices: Map<str, Vec<std.json.Value>>, device: str) -> str needs { std.sys.Process, std.sys.Stdio } {
+    let state = ""
+    for runtime in devices.keys_view() {
+        let .Some(rows) = devices.get_view(runtime) else { continue }
+        for row in rows {
+            let data = sim_ctl.json_string(row, "dataPath")
+            let folder = std.path.parent(data) ?? ""
+            if device == sim_ctl.json_string(row, "udid") || (folder != "" && (device == folder || folder.ends_with("/device-a64-${device}"))) {
+                return sim_ctl.json_string(row, "state")
+            }
+            if device == sim_ctl.json_string(row, "name") {
+                if state != "" { control_error("ambiguous device name. Specify a UDID.", 1u8) }
+                state = sim_ctl.json_string(row, "state")
+            }
+        }
+    }
+    state
+}
+
+fn boot_status(args: Vec<str>, device: str) needs { std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let boot = false
+    let timeout = 240u64
+    let i = 2u64
+    while i < args.len() {
+        if args[i] == "-b" || args[i] == "--boot" { boot = true }
+        else if args[i] == "--timeout" {
+            i = i + 1u64
+            timeout = std.num.parse_u64(arg_at(args, i)) ?? 0u64
+            if timeout == 0u64 { control_error("invalid bootstatus timeout", 2u8) }
+        } else { control_error("bootstatus DEVICE [-b] [--timeout SECONDS]", 2u8) }
+        i = i + 1u64
+    }
+    if boot {
+        let state = device_status(catalog_devices(sim_catalog("devices")), device)
+        if state == "Shutdown" {
+            let cmd = backend_command()
+            cmd.args.push("start")
+            cmd.args.push(device.clone())
+            let code = execute(cmd)
+            if code != 0u8 { std.sys.Process.exit(code) }
+        } else if state != "Booted" && state != "Booting" {
+            control_error("cannot boot ${device}. Check its name and state with simctl list devices.", 1u8)
+        }
+    }
+    let cmd = backend_command()
+    cmd.args.push("--phone")
+    cmd.args.push(device.clone())
+    cmd.args.push("wait")
+    cmd.args.push("home")
+    cmd.args.push("${timeout}")
+    dispatch(cmd)
+}
+
+fn create_device(args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let name = arg_at(args, 1u64)
+    let model = arg_at(args, 2u64)
+    let runtime = arg_at(args, 3u64)
+    if name == "" || name.starts_with("-") || model == "" || model.starts_with("-") ||
+        runtime.starts_with("-") || args.len() > 4u64 { control_error("create NAME TYPE [RUNTIME]", 2u8) }
+    let cmd = backend_command()
+    cmd.args.push("device")
+    cmd.args.push("create")
+    cmd.args.push("--model")
+    cmd.args.push(resolve_model(model))
+    if runtime != "" {
+        cmd.args.push("--ios")
+        cmd.args.push(sim_ctl.runtime_version(runtime))
+    }
+    cmd.args.push(name.clone())
+    let output = capture_query(move cmd)
+    let path = output.trim()
+    if path.starts_with("/") {
+        let assigned = metadata_field(device_metadata(path), "SIMULATOR_UDID")
+        if assigned != "" {
+            write_line(assigned)
+            return
+        }
+        // The backend prints the newly created folder. Return the Apple UDID
+        // when it has already appeared in the device set.
+        let devices = catalog_devices(sim_catalog("devices"))
+        for key in devices.keys_view() {
+            let .Some(rows) = devices.get_view(key) else { continue }
+            for row in rows {
+                let data = sim_ctl.json_string(row, "dataPath")
+                let udid = sim_ctl.json_string(row, "udid")
+                if (std.path.parent(data) ?? "") == path && udid != "" {
+                    write_line(udid)
+                    return
+                }
+            }
+        }
+    }
+    let _ = try { std.sys.Stdio.write_out(output)? } catch { _ => {} }
+}
+
+fn batch_devices(action: str, selector: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let devices = all_devices(sim_catalog("devices"))
+    let targets = Set.new<str>()
+    for runtime in devices.keys_view() {
+        let .Some(rows) = devices.get_view(runtime) else { continue }
+        for row in rows {
+            if selector == "unavailable" && sim_ctl.available(row) { continue }
+            if action == "shutdown" && sim_ctl.json_string(row, "state") == "Shutdown" { continue }
+            let udid = sim_ctl.json_string(row, "udid")
+            if udid == "" || udid.starts_with("-") { control_error("missing device UDID", 1u8) }
+            let _ = targets.insert(udid)
+        }
+    }
+    for udid in targets.items_view() {
+        let cmd = backend_command()
+        if action == "delete" { cmd.args.push("device") }
+        cmd.args.push(if action == "shutdown" { "stop" } else { action.clone() })
+        cmd.args.push(udid.clone())
+        let code = execute(cmd)
+        if code != 0u8 { std.sys.Process.exit(code) }
+    }
+}
+
+// The backend's annotated screenshots use PNG files. For a pipe or a
+// different image type, request a single frame directly from the device's
+// SFBR ring without mixing diagnostics with the image bytes.
+fn simctl_screenshot(device: str, args: Vec<str>, start: u64) needs {
+    std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
+} {
+    let cmd = backend_command()
+    cmd.args.push("--phone")
+    cmd.args.push(device.clone())
+    cmd.args.push("screenshot")
+    let format = "png"
+    let i = start
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--type" {
+            i = i + 1u64
+            format = arg_at(args, i)
+        } else if arg.starts_with("--type=") {
+            format = arg[7u64..arg.len()].clone()
+        } else { cmd.args.push(arg.clone()) }
+        i = i + 1u64
+    }
+    if format == "png" && !cmd.args.contains("-") {
+        dispatch(cmd)
+        return
+    }
+    if format == "jpg" { format = "jpeg" }
+    if format != "png" && format != "jpeg" && format != "gif" && format != "bmp" && format != "tiff" {
+        control_error("screenshot --type accepts png, jpeg, tiff, bmp or gif", 2u8)
+    }
+    let file = ""
+    let fresh = ""
+    for index in 3u64..cmd.args.len() {
+        let arg = cmd.args[index]
+        if arg == "--fresh" { fresh = "500" }
+        else if arg.starts_with("--fresh=") {
+            fresh = arg[8u64..arg.len()].clone()
+            let ms = std.num.parse_u64(fresh) ?? 0u64
+            if ms == 0u64 || ms > 60000u64 { control_error("invalid screenshot freshness in milliseconds", 2u8) }
+        } else if file == "" && (arg == "-" || !arg.starts_with("-")) { file = arg.clone() }
+        else { control_error("direct screenshot accepts [--fresh[=MS]] [--type FORMAT] FILE|-", 2u8) }
+    }
+    if file == "" { control_error("specify an image path or '-' for standard output", 2u8) }
+    let options = Vec.new<str>()
+    options.push("--format")
+    options.push(format)
+    if file != "-" {
+        options.push("--output")
+        options.push(file)
+    }
+    if fresh != "" {
+        options.push("--fresh")
+        options.push(fresh)
+    }
+    device_frame(device, "snapshot", options, 0u64)
+}
+
+fn simctl_video(mut cmd: std.sys.Command, args: Vec<str>, start: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    cmd.args.push("io")
+    cmd.args.push("recordVideo")
+    let force = false
+    let output = ""
+    let i = start
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--force" { force = true }
+        else if arg == "--secs" || arg == "--codec" {
+            i = i + 1u64
+            if i >= args.len() { control_error("missing value for ${arg}", 2u8) }
+            cmd.args.push(arg.clone())
+            cmd.args.push(args[i].clone())
+        } else if arg.starts_with("--codec=") || arg.starts_with("--secs=") {
+            cmd.args.push(arg.clone())
+        } else if arg.starts_with("-") || output != "" {
+            control_error("recordVideo [--codec h264|hevc] [--secs N] [--force] FILE.mp4", 2u8)
+        } else { output = arg.clone() }
+        i = i + 1u64
+    }
+    if output == "" { control_error("recordVideo requires an output path", 2u8) }
+    if !force && (std.sys.Fs.exists(output) ?? false) { control_error("output exists. Specify --force to replace it.", 1u8) }
+    cmd.args.push(output)
+}
+
+fn simctl(args: Vec<str>) needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let action = arg_at(args, 0u64)
+    let first = arg_at(args, 1u64)
+    let second = arg_at(args, 2u64)
+    if action == "help" || action == "-h" || action == "--help" {
+        simctl_help()
+        return
+    }
+    if action == "list" || action == "" {
+        simctl_list(args)
+        return
+    }
+    if action == "create" {
+        create_device(args)
+        return
+    }
+    let cmd = backend_command()
+    if action == "runtime" {
+        if first == "installed" || first == "list" {
+            let listing = Vec.new<str>()
+            listing.push("list")
+            listing.push("runtimes")
+            for i in 2u64..args.len() { listing.push(args[i].clone()) }
+            simctl_list(listing)
+            return
+        }
+        if first == "add" && (second == "" || second.contains("/") || second.ends_with(".dmg") || second.ends_with(".simruntime")) {
+            control_error("runtime add requires an Apple catalog build number", 2u8)
+        }
+        cmd.args.push("runtime")
+        cmd.args.push(if first == "add" { "fetch" } else { first.clone() })
+        append_args(mut cmd, args, 2u64)
+        dispatch(cmd)
+        return
+    }
+    if action == "pair" || action == "unpair" || action == "pair_activate" || action == "pair_set"
+        || action == "diagnose" || action == "darwinup" || action == "monitor"
+        || (action == "logverbose" && (first == "enable" || first == "disable")) {
+        append_args(mut cmd, args, 0u64)
+        dispatch(cmd)
+        return
+    }
+    if ((action == "erase" || action == "delete" || action == "shutdown") && first == "all")
+        || (action == "delete" && first == "unavailable") {
+        if args.len() != 2u64 { control_error("unexpected options after ${first}", 2u8) }
+        batch_devices(action, first)
+        return
+    }
+    let index = 1u64
+    // Apple launch/spawn accept flags before DEVICE. Preserve values, including
+    // separate --env fields and arbitrary app arguments after the bundle id.
+    if action == "launch" || action == "spawn" {
+        while index < args.len() && args[index].starts_with("-") {
+            let flag = args[index]
+            index = index + 1u64
+            if flag == "--env" || flag == "--timeout" || flag == "--stdout" || flag == "--stderr" || flag == "--console-secs" {
+                index = index + 1u64
+            }
+        }
+    }
+    let device = resolve_device(arg_at(args, index))
+    let next = index + 1u64
+    if action == "rename" {
+        if args.len() != 3u64 { control_error("rename DEVICE NAME", 2u8) }
+        rename_device(device, second)
+        return
+    } else if action == "bootstatus" {
+        boot_status(args, device)
+        return
+    } else if action == "boot" || action == "shutdown" {
+        cmd.args.push(if action == "boot" { "start" } else { "stop" })
+        cmd.args.push(device)
+    } else if action == "delete" {
+        cmd.args.push("device")
+        cmd.args.push("delete")
+        cmd.args.push(device)
+    } else if positional_device(action) {
+        cmd.args.push(action.clone())
+        cmd.args.push(device)
+    } else if action == "io" && (second == "enumerate" || second == "stream") {
+        device_frame(device, if second == "stream" { "stream" } else { "info" }, args, 3u64)
+        return
+    } else if action == "screenshot" || (action == "io" && second == "screenshot") {
+        simctl_screenshot(device, args, if action == "io" { 3u64 } else { 2u64 })
+        return
+    } else if action == "io" {
+        if second != "recordVideo" { control_error("io DEVICE screenshot|recordVideo|enumerate|stream", 2u8) }
+        cmd.args.push("--phone")
+        cmd.args.push(device)
+        simctl_video(mut cmd, args, 3u64)
+        dispatch(cmd)
+        return
+    } else if device_action(action) {
+        if (action == "install" || action == "launch" || action == "terminate" || action == "uninstall" || action == "spawn")
+            && arg_at(args, next) == "" { control_error("${action} requires a target", 2u8) }
+        cmd.args.push("--phone")
+        cmd.args.push(device)
+        cmd.args.push(action.clone())
+        for i in 1u64..index { cmd.args.push(args[i].clone()) }
+        if action == "listapps" && second == "-j" {
+            cmd.args.push("--json")
+            append_args(mut cmd, args, 3u64)
+            dispatch(cmd)
+            return
+        }
+    } else {
+        control_error("unknown simctl command ${action}. See simctl help.", 2u8)
+        return
+    }
+    append_args(mut cmd, args, next)
+    dispatch(cmd)
+}

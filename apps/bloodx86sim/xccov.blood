@@ -1,0 +1,106 @@
+namespace bloodx86sim
+
+fn xccov_usage() needs { std.sys.Stdio } {
+    write_line("xccov view --report [--json] [--only-targets | --files-for-target NAME | --functions-for-file PATH] REPORT")
+    write_line("Accepts an exported xccov JSON file or a directory containing coverage.json.")
+    write_line("Native Xcode bundles are handed to the configured xcrun tool.")
+}
+
+fn show_coverage_row(entry: std.json.Value, indent: str) needs { std.sys.Stdio, std.sys.Process } {
+    let name = sim_ctl.json_string(entry, "name")
+    let .Some((covered, count)) = sim_ctl.xccov_counts(entry) else {
+        control_error("invalid line counts in ${name}", 1u8)
+        return
+    }
+    let pct = if count == 0u64 { "n/a" } else {
+        let value = 10000.0 * covered.to_f64() / count.to_f64()
+        "${(value + 0.5).to_u64().to_f64() / 100.0}%"
+    }
+    write_line("${indent}${name}  ${pct} (${covered}/${count})")
+}
+
+fn xccov_path(input: str) -> str needs { std.sys.Fs } {
+    if input.ends_with(".json") { return input.clone() }
+    for item in ["coverage.json", "coverage/coverage.json"] {
+        let candidate = std.path.join(input, item)
+        if std.sys.Fs.exists(candidate) ?? false { return candidate }
+    }
+    ""
+}
+
+// Handle existing JSON without a booted device or Apple's xccov binary.
+// Leave .xcresult/.xccovreport and other xccov subcommands to xcrun.
+fn local_xccov(args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let action = arg_at(args, 0u64)
+    if action == "--help" || action == "-h" || action == "help" {
+        xccov_usage()
+        return true
+    }
+    if action != "view" || !args.contains("--report") { return false }
+    let mode = ""
+    let query = ""
+    let input = ""
+    let json = false
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" { json = true }
+        else if arg == "--report" { }
+        else if arg == "--only-targets" || arg == "--files-for-target" || arg == "--functions-for-file" {
+            if mode != "" { control_error("specify one xccov selection", 2u8) }
+            mode = arg.clone()
+            if mode != "--only-targets" {
+                i = i + 1u64
+                query = arg_at(args, i)
+                if query == "" || query.starts_with("-") { control_error("missing xccov selector", 2u8) }
+            }
+        } else if arg.starts_with("-") { return false }
+        else if input == "" { input = arg.clone() }
+        else { control_error("expected one coverage report", 2u8) }
+        i = i + 1u64
+    }
+    if input == "" { control_error("missing xccov report", 2u8) }
+    let path = xccov_path(input)
+    if path == "" { return false }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let report = std.json.Value.parse(text) ?? std.json.Value.Null
+    if sim_ctl.xccov_counts(report).is_none() {
+        control_error("expected xccov JSON. Use coverage summary for XCTest or LLVM reports.", 1u8)
+    }
+    let targets = catalog_rows(report, "targets")
+    let rows = Vec.new<std.json.Value>()
+    let found = false
+    for target in targets {
+        if sim_ctl.xccov_counts(target).is_none() { control_error("invalid xccov target", 1u8) }
+        let name = sim_ctl.json_string(target, "name")
+        if mode == "--only-targets" {
+            let result = std.json.object()
+            for key in ["name", "buildProductPath", "coveredLines", "executableLines", "lineCoverage"] {
+                if target.get_view(key) is .Some(item) { result.push(key.clone(), item.clone()) }
+            }
+            rows.push(result.finish())
+            continue
+        }
+        if mode == "--files-for-target" && query != name { continue }
+        if mode == "--files-for-target" { found = true }
+        if mode == "" && !json { show_coverage_row(target, "") }
+        for file in catalog_rows(target, "files") {
+            if sim_ctl.xccov_counts(file).is_none() { control_error("invalid xccov file", 1u8) }
+            if mode == "--files-for-target" { rows.push(file.clone()) }
+            if mode == "--functions-for-file" && sim_ctl.json_string(file, "path") == query {
+                found = true
+                for f in catalog_rows(file, "functions") { rows.push(f.clone()) }
+            }
+            if mode == "" && !json {
+                show_coverage_row(file, "  ")
+                for f in catalog_rows(file, "functions") { show_coverage_row(f, "    ") }
+            }
+        }
+    }
+    if !found && query != "" { control_error("no xccov match for ${query}", 1u8) }
+    if mode == "" {
+        if json { write_line(text.trim()) }
+    } else if json { write_line(std.json.encode(rows)) }
+    else { for row in rows { show_coverage_row(row, "") } }
+    true
+}

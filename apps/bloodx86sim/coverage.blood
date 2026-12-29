@@ -1,0 +1,206 @@
+namespace bloodx86sim
+
+fn coverage_help() needs { std.sys.Stdio } {
+    write_line("coverage summary RESULTS.json|DIR [--json] [--minimum PERCENT]")
+    write_line("coverage export NEW_DIR PROGRAM PROFILE... [--object PROGRAM]... [--json] [--minimum PERCENT]")
+    write_line("xctest [DEVICE] TEST_OPTIONS --coverage [--minimum-coverage PERCENT] [--json FILE|-]")
+}
+
+fn coverage_minimum(text: str) -> f64 needs { std.sys.Process, std.sys.Stdio } {
+    let minimum = std.num.parse_f64(text) ?? -1.0
+    if !(minimum >= 0.0 && minimum <= 100.0) {
+        control_error("the minimum coverage percentage must be between 0 and 100", 2u8)
+    }
+    minimum
+}
+
+fn read_coverage(path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let candidates = ["${path}/results.json", "${path}/coverage.json", "${path}/coverage/coverage.json", path.clone()]
+    for file in candidates {
+        let text = std.sys.Fs.read_text(file) ?? ""
+        if text != "" { return text }
+    }
+    control_error("cannot read coverage report ${path}", 1u8)
+    ""
+}
+
+fn coverage_verdict(text: str, minimum: f64, as_json: bool, test_run: bool) needs { std.sys.Process, std.sys.Stdio } {
+    let document = std.json.Value.parse(text) ?? std.json.Value.Null
+    let .Some(summary) = sim_ctl.coverage_summary(document) else {
+        control_error("expected XCTest, xccov or LLVM coverage with executable lines", 1u8)
+        return
+    }
+    let display = "Line coverage ${summary.covered}/${summary.executable} (${summary.percent}%)"
+    if test_run { std.sys.Stdio.eprintln(display) }
+    else if as_json { write_line(std.json.encode(summary)) }
+    else { write_line(display) }
+    if summary.percent < minimum { control_error("coverage below ${minimum}%", 1u8) }
+}
+
+// Only the finite JSON result is captured when a gate was requested.
+// Keep the guest runner's nonzero exit code, even if coverage also failed.
+fn gated_test(args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let cmd = backend_command()
+    cmd.args.push("test")
+    let minimum: f64 = -1.0
+    let output = ""
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--minimum-coverage" {
+            if minimum >= 0.0 { control_error("duplicate minimum coverage", 2u8) }
+            i = i + 1u64
+            minimum = coverage_minimum(arg_at(args, i))
+        } else if arg == "--json" || arg.starts_with("--json=") {
+            if output != "" { control_error("duplicate XCTest JSON output", 2u8) }
+            if arg == "--json" {
+                i = i + 1u64
+                output = arg_at(args, i)
+            } else { output = arg[7u64..arg.len()].clone() }
+            if output == "" { control_error("--json requires a path or '-'", 2u8) }
+        } else if i == 0u64 && arg == "booted" {
+            cmd.args.push(resolve_device(arg))
+        } else { cmd.args.push(arg.clone()) }
+        i = i + 1u64
+    }
+    if !cmd.args.contains("--coverage") { cmd.args.push("--coverage") }
+    cmd.args.push("--json")
+    cmd.args.push("-")
+    cmd.stderr = .Inherit
+    let result = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => {
+            control_error("cannot start XCTest via ${cmd.program}", 127u8)
+            return
+        }
+    }
+    let code = command_exit(result.status)
+    if output == "-" || output == "" {
+        let _ = try { std.sys.Stdio.write_out(result.stdout)? } catch { _ => {} }
+    } else if !result.stdout.is_empty() {
+        // Never replace a previous test report with a help message or an
+        // empty response after a launch failure.
+        let document = std.json.Value.parse(result.stdout) ?? std.json.Value.Null
+        if document.is_object() {
+            try { std.sys.Fs.write_atomic(output, result.stdout)? } catch {
+                _ => { control_error("cannot write ${output}", if code != 0u8 { code } else { 1u8 }) }
+            }
+        } else {
+            std.sys.Stdio.eprintln(result.stdout)
+        }
+    }
+    if code != 0u8 { std.sys.Process.exit(code) }
+    coverage_verdict(result.stdout, minimum, false, true)
+}
+
+fn export_reports(dir: str, programs: Vec<str>, profiles: Vec<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let profdata = std.path.join(dir, "Coverage.profdata")
+    let merge = std.sys.command(std.sys.Env.var("LLVM_PROFDATA") ?? "llvm-profdata")
+    merge.stderr = .Inherit
+    merge.args.push("merge")
+    merge.args.push("-sparse")
+    merge.args.push("-o")
+    merge.args.push(profdata.clone())
+    append_args(mut merge, profiles, 0u64)
+    let code = command_exit(std.sys.Process.run_status(merge)?.status)
+    if code != 0u8 { return code }
+    let files = ["coverage.json", "report.txt", "lcov.info"]
+    for file in files {
+        let cmd = std.sys.command(std.sys.Env.var("LLVM_COV") ?? "llvm-cov")
+        cmd.stderr = .Inherit
+        cmd.args.push(if file == "report.txt" { "report" } else { "export" })
+        cmd.args.push("-instr-profile=${profdata}")
+        if file == "lcov.info" { cmd.args.push("-format=lcov") }
+        else if file == "coverage.json" { cmd.args.push("-summary-only") }
+        for i in 0u64..programs.len() {
+            if i > 0u64 { cmd.args.push("-object") }
+            cmd.args.push(programs[i].clone())
+        }
+        let result = std.sys.Process.run_status(cmd)?
+        let status = command_exit(result.status)
+        if status != 0u8 { return status }
+        if file == "coverage.json" {
+            let data = std.json.Value.parse(result.stdout) ?? std.json.Value.Null
+            if sim_ctl.coverage_summary(data).is_none() {
+                std.sys.Stdio.eprintln("no executable lines in the merged coverage report")
+                return 1u8
+            }
+        }
+        std.sys.Fs.write_atomic(std.path.join(dir, file), result.stdout)?
+    }
+    0u8
+}
+
+fn export_coverage(dir: str, programs: Vec<str>, profiles: Vec<str>) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
+} {
+    // Build in a new private sibling. Publish only a complete set of reports.
+    if std.sys.Fs.exists(dir) ?? true { control_error("coverage output directory already exists", 1u8) }
+    let staging = "${dir}.building-${std.sys.Process.pid()}"
+    try { std.sys.Fs.create_dir_mode(staging, 448u32)? } catch {
+        _ => { control_error("cannot create ${staging}", 1u8) }
+    }
+    let code = try { export_reports(staging, programs, profiles)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("check LLVM_PROFDATA, LLVM_COV and the output directory")
+            1u8
+        }
+    }
+    if code == 0u8 && !(std.sys.Fs.exists(dir) ?? true) {
+        let published = try {
+            std.sys.Fs.rename(staging, dir)?
+            true
+        } catch { _ => false }
+        if published { return }
+    }
+    try { std.sys.Fs.remove_tree(staging)? } catch {
+        _ => { std.sys.Stdio.eprintln("could not remove partial report ${staging}") }
+    }
+    control_error("coverage export failed", if code == 0u8 { 1u8 } else { code })
+}
+
+fn cmd_coverage() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = cli_args(1u64)
+    let action = arg_at(args, 0u64)
+    if action == "--help" || action == "help" || action == "-h" {
+        coverage_help()
+        return
+    }
+    let path = arg_at(args, 1u64)
+    let export = action == "export"
+    if path == "" || (!export && action != "summary") {
+        coverage_help()
+        std.sys.Process.exit(2u8)
+        return
+    }
+    let minimum: f64 = 0.0
+    let as_json = false
+    let programs = Vec.new<str>()
+    let profiles = Vec.new<str>()
+    let i = 2u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" || arg == "-j" { as_json = true }
+        else if arg == "--minimum" {
+            i = i + 1u64
+            minimum = coverage_minimum(arg_at(args, i))
+        } else if export && arg == "--object" {
+            i = i + 1u64
+            let object = arg_at(args, i)
+            if object == "" || object.starts_with("-") { control_error("--object requires a program path", 2u8) }
+            programs.push(object)
+        } else if !export || arg.starts_with("-") || arg == "" { control_error("unexpected coverage argument ${arg}", 2u8) }
+        else if programs.is_empty() { programs.push(arg.clone()) }
+        else { profiles.push(arg.clone()) }
+        i = i + 1u64
+    }
+    if export {
+        if programs.is_empty() || profiles.is_empty() {
+            control_error("coverage export NEW_DIR PROGRAM PROFILE...", 2u8)
+            return
+        }
+        export_coverage(path, programs, profiles)
+    }
+    coverage_verdict(read_coverage(path), minimum, as_json, false)
+}

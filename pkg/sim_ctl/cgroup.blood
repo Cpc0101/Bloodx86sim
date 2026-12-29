@@ -1,0 +1,55 @@
+namespace sim_ctl
+
+// Cgroup paths are kernel-supplied absolute paths within the cgroup v2
+// mount. Avoid accepting arbitrary file names from a command-line argument.
+pub fn cgroup_directory(group: str) -> Option<str> {
+    if !group.starts_with("/") { return .None }
+    for component in std.text.split_views(group, "/") {
+        if component == ".." || component == "." { return .None }
+    }
+    .Some(if group == "/" { "/sys/fs/cgroup" } else { "/sys/fs/cgroup${group}" })
+}
+
+pub fn own_cgroup() -> Option<str> needs { std.sys.Fs } {
+    let source = std.sys.Fs.read_text("/proc/self/cgroup") ?? ""
+    for line in source.lines() {
+        if line.starts_with("0::/") {
+            let group = line[3u64..line.len()].clone()
+            return cgroup_directory(group)
+        }
+    }
+    .None
+}
+
+pub fn cgroup_stats(dir: str) -> Map<str, std.json.Value> needs { std.sys.Fs } {
+    let fields = Map.new<str, std.json.Value>()
+    let counters = ["memory.current", "memory.max", "memory.high", "memory.peak",
+                    "memory.swap.current", "memory.swap.max", "pids.current", "pids.max"]
+    for key in counters {
+        let text = std.sys.Fs.read_text("${dir}/${key}") ?? ""
+        let value = text.trim()
+        if value == "max" { fields.insert(key.clone(), .Str("max")) }
+        else if value != "" {
+            let n = std.num.parse_u64(value) ?? 0u64
+            fields.insert(key.clone(), std.json.Value.from_u64(n))
+        }
+    }
+    let categories = ["memory.events", "cpu.stat", "cgroup.events"]
+    for category in categories {
+        let text = std.sys.Fs.read_text("${dir}/${category}") ?? ""
+        for line in text.lines() {
+            let pair = line.split(" ")
+            if pair.len() != 2u64 { continue }
+            let n = std.num.parse_u64(pair[1u64]) ?? 0u64
+            fields.insert("${category}.${pair[0u64]}", std.json.Value.from_u64(n))
+        }
+    }
+    fields
+}
+
+test "cgroup directory cannot escape the unified hierarchy" {
+    assert cgroup_directory("/") == .Some("/sys/fs/cgroup")
+    assert cgroup_directory("/user.slice/a.scope") == .Some("/sys/fs/cgroup/user.slice/a.scope")
+    assert cgroup_directory("/../../proc").is_none()
+    assert cgroup_directory("relative").is_none()
+}

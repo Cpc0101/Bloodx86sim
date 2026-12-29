@@ -30,6 +30,8 @@ pub const O_RDONLY: i32 = 0i32
 pub const SEEK_END: i32 = 2i32
 
 pub extern service LinuxVm {
+    fn query_vma(fd: i32, request: u64, @ptr mut query: [u64]) -> i32 = "ioctl"
+
     fn mmap(
         addr: u64
         len: std.ffi.CSize
@@ -49,6 +51,9 @@ pub extern service LinuxVm {
 
     fn sysconf(name: i32) -> std.ffi.CLong = "sysconf"
 
+    fn random(@ptr mut buf: [u8], len: u64, flags: u32) -> i64 = "getrandom"
+    fn wipe(@ptr mut buf: [u8], len: u64) = "explicit_bzero"
+
     fn getpid() -> i32 = "getpid"
 
     fn open_ro(path: std.ffi.CStr, flags: i32) -> i32 = "open"
@@ -58,11 +63,30 @@ pub extern service LinuxVm {
     fn lseek(fd: i32, offset: std.ffi.COff, whence: i32) -> std.ffi.COff = "lseek"
 }
 
+// Per-entry state passed in RSI. Code pages remain position independent.
+// Offsets in emit_chain must match this C layout.
+@repr(C)
+pub struct ChainContext {
+    pub dispatch: u64
+    pub mask: u64
+    pub remaining: u64
+    pub jit_begin: u64
+    pub jit_end: u64
+    pub aot_hits: u64
+    pub last_aot: u64
+    pub page_table: u64
+    pub fp_capabilities: u64
+    pub saved_mxcsr: u32
+    pub guest_mxcsr: u32
+    pub exceptions: u32
+    pub scratch: u32
+}
+
 // Indirect call into JIT/AOT-emitted x86-64 machine code.
 // System V AMD64 ABI: RDI = &mut GuestState, returns RAX = next guest PC.
 pub extern service JitExec {
     @indirect
-    fn enter(fp: u64, mut st: a64_core.GuestState) -> u64
+    fn enter(fp: u64, mut st: a64_core.GuestState, mut chain: ChainContext) -> u64
 }
 
 pub fn page_size() -> u64 needs { LinuxVm } {

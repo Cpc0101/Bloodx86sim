@@ -1,0 +1,49 @@
+namespace bloodx86sim
+
+// Observational mode only. Resource enforcement belongs to the scope's
+// cgroup, not to a signal sent to an arbitrary process from a PID argument.
+fn watch_devices() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let period = std.num.parse_u64(std.sys.Env.arg(2u64) ?? "") ?? 0u64
+    let budget = std.num.parse_u64(std.sys.Env.arg(3u64) ?? "") ?? 0u64
+    if period < 10u64 || period > 60000u64 || budget == 0u64 || budget > 1048576u64 || (std.sys.Env.arg(4u64) is .None) {
+        write_line("daemon watch INTERVAL_MS BUDGET_MiB PID [PID...]")
+        std.sys.Process.exit(2u8)
+        return
+    }
+    let ram = memory_limit()
+    let daemon = sim_ctl.GuardianDaemon.new(ram, 0u64, budget)
+    let index = 4u64
+    while true {
+        let .Some(arg) = std.sys.Env.arg(index) else { break }
+        let pid = std.num.parse_u64(arg) ?? 0u64
+        if pid == 0u64 || pid > 4194304u64 || !daemon.register_pid((index - 3u64).to_u32(), pid.to_u32(), budget, std.sys.Clock.now() / 1000000u64) {
+            write_line("invalid PID or device pool capacity exceeded")
+            std.sys.Process.exit(2u8)
+            return
+        }
+        index = index + 1u64
+    }
+    while daemon.watched.len() > 0u64 {
+        let events = daemon.tick(std.sys.Clock.now() / 1000000u64)
+        for event in events {
+            write_line("tick=${daemon.ticks} ${event}")
+        }
+        if daemon.watched.len() != 0u64 {
+            std.sys.Clock.sleep(std.time.millis(period.to_i64()))
+        }
+    }
+}
+
+fn guard_program() needs { sim_ctl.GuardianSys, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let period = std.num.parse_u64(std.sys.Env.arg(2u64) ?? "") ?? 0u64
+    let budget = std.num.parse_u64(std.sys.Env.arg(3u64) ?? "") ?? 0u64
+    let index = if (std.sys.Env.arg(4u64) ?? "") == "--" { 5u64 } else { 4u64 }
+    let program = std.sys.Env.arg(index) ?? ""
+    if period < 10u64 || period > 60000u64 || budget == 0u64 || budget > 1048576u64 || program == "" {
+        control_error("daemon run INTERVAL_MS BUDGET_MiB [--] PROGRAM [ARGS...]", 2u8)
+        return
+    }
+    let cmd = std.sys.command(program)
+    append_args(mut cmd, cli_args(index + 1u64), 0u64)
+    std.sys.Process.exit(sim_ctl.supervise(cmd, period, budget))
+}

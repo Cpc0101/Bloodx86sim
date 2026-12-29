@@ -1,0 +1,162 @@
+namespace x64_jit
+
+// Shared lowering for (S|U)XT[B/H/W/X]. Sign-extend before the optional
+// addressing shift, regardless of whether the final result is W or X.
+fn emit_extend(mut a: Asm, reg: u8, option: u8) {
+    let width = 8u8 << (option & 3u8)
+    if width == 64u8 { return }
+    if width == 32u8 && option < 4u8 {
+        a.mov_rr32(reg, reg)
+        return
+    }
+    a.shift_ri(4u8, reg, 64u8 - width, true)
+    a.shift_ri(if option >= 4u8 { 7u8 } else { 5u8 }, reg, 64u8 - width, true)
+}
+
+fn emit_select(mut a: Asm, i: a64_core.DecodedInsn) {
+    let cc = emit_saved_cond(mut a, i.ra)
+    let f = a.jcc_rel32(cc ^ 1u8, 0i32)
+    emit_load_x(mut a, RAX, i.rn, false)
+    let end = a.jmp_rel32(0i32)
+    a.patch_rel32(f, a.pos())
+    emit_load_x(mut a, RAX, i.rm, false)
+    match i.op {
+        .Csinc => a.add_ri(RAX, 1i32, i.is_64)
+        .Csinv => a.not_r(RAX, i.is_64)
+        .Csneg => a.neg_r(RAX, i.is_64)
+        _ => {}
+    }
+    a.patch_rel32(end, a.pos())
+    emit_store_x(mut a, i.rd, RAX, false, i.is_64)
+}
+
+fn emit_cond_compare(mut a: Asm, i: a64_core.DecodedInsn) {
+    let cc = emit_saved_cond(mut a, i.ra)
+    let f = a.jcc_rel32(cc ^ 1u8, 0i32)
+    emit_load_x(mut a, RAX, i.rn, false)
+    if i.shift == 1u8 { a.mov_ri64(RCX, i.rm.to_u64()) }
+    else { emit_load_x(mut a, RCX, i.rm, false) }
+    if i.op == .Ccmp { a.cmp_rr(RAX, RCX, i.is_64) }
+    else { a.add_rr(RAX, RCX, i.is_64) }
+    emit_save_nzcv(mut a, i.op == .Ccmp)
+    let done = a.jmp_rel32(0i32)
+    a.patch_rel32(f, a.pos())
+    a.mov_ri64(RAX, i.imm.to_u64())
+    a.mov_mr64(RDI, a64_core.OFF_NZCV, RAX)
+    a.patch_rel32(done, a.pos())
+}
+
+fn emit_carry(mut a: Asm, i: a64_core.DecodedInsn) {
+    let sub = i.op == .Sbc || i.op == .Sbcs
+    emit_load_x(mut a, RAX, i.rn, false)
+    emit_load_x(mut a, RCX, i.rm, false)
+    a.mov_rm32(RDX, RDI, a64_core.OFF_NZCV)
+    a.buf.push_byte(0x0fu8) // bt edx,29
+    a.buf.push_byte(0xbau8)
+    a.buf.push_byte(0xe2u8)
+    a.buf.push_byte(29u8)
+    if sub { a.buf.push_byte(0xf5u8) } // x86 SBB uses !C
+    a.alu_rr(if sub { 0x19u8 } else { 0x11u8 }, RAX, RCX, i.is_64)
+    emit_store_x(mut a, i.rd, RAX, false, i.is_64)
+    if i.op == .Sbcs || i.op == .Adcs { emit_save_nzcv(mut a, sub) }
+}
+
+fn emit_extended_add(mut a: Asm, i: a64_core.DecodedInsn) {
+    let sub = i.op == .SubExt || i.op == .SubsExt
+    let flags = i.op == .AddsExt || i.op == .SubsExt
+    emit_load_x(mut a, RAX, i.rn, true)
+    emit_load_x(mut a, RCX, i.rm, false)
+    emit_extend(mut a, RCX, i.shift)
+    if i.shift_amt > 0u8 { a.shift_ri(4u8, RCX, i.shift_amt, true) }
+    if sub { a.sub_rr(RAX, RCX, i.is_64) }
+    else { a.add_rr(RAX, RCX, i.is_64) }
+    emit_store_x(mut a, i.rd, RAX, !flags, i.is_64)
+    if flags { emit_save_nzcv(mut a, sub) }
+}
+
+fn emit_multiply_long(mut a: Asm, i: a64_core.DecodedInsn) {
+    emit_load_x(mut a, RAX, i.rn, false)
+    emit_load_x(mut a, RCX, i.rm, false)
+    if i.op == .Smulh || i.op == .Umulh {
+        a.buf.push_byte(0x48u8) // (i)mul rcx => rdx:rax
+        a.buf.push_byte(0xf7u8)
+        a.buf.push_byte(if i.op == .Smulh { 0xe9u8 } else { 0xe1u8 })
+    } else {
+        let ext = if i.op == .Smaddl || i.op == .Smsubl { 6u8 } else { 2u8 }
+        emit_extend(mut a, RAX, ext)
+        emit_extend(mut a, RCX, ext)
+        a.imul_rr(RAX, RCX, true)
+        emit_load_x(mut a, RDX, i.ra, false)
+        if i.op == .Smsubl || i.op == .Umsubl { a.sub_rr(RDX, RAX, true) }
+        else { a.add_rr(RDX, RAX, true) }
+    }
+    emit_store_x(mut a, i.rd, RDX, false, true)
+}
+
+// Both zero divisors and MIN / -1 are defined on AArch64. Avoid raising a
+// host #DE exception for either case, including when rd aliases an input.
+fn emit_divide(mut a: Asm, i: a64_core.DecodedInsn) {
+    emit_load_x(mut a, RAX, i.rn, false)
+    emit_load_x(mut a, RCX, i.rm, false)
+    a.test_rr(RCX, RCX, i.is_64)
+    let divide = a.jcc_rel32(CC_NE, 0i32)
+    a.mov_ri64(RAX, 0u64)
+    let zero = a.jmp_rel32(0i32)
+    a.patch_rel32(divide, a.pos())
+    if i.op == .Sdiv {
+        a.cmp_ri(RCX, -1i32, i.is_64)
+        let normal = a.jcc_rel32(CC_NE, 0i32)
+        a.neg_r(RAX, i.is_64)
+        let neg = a.jmp_rel32(0i32)
+        a.patch_rel32(normal, a.pos())
+        if i.is_64 { a.buf.push_byte(0x48u8) }
+        a.buf.push_byte(0x99u8) // CQO or CDQ
+        if i.is_64 { a.buf.push_byte(0x48u8) }
+        a.buf.push_byte(0xf7u8)
+        a.buf.push_byte(0xf9u8) // IDIV
+        a.patch_rel32(neg, a.pos())
+    } else {
+        a.mov_ri64(RDX, 0u64)
+        if i.is_64 { a.buf.push_byte(0x48u8) }
+        a.buf.push_byte(0xf7u8)
+        a.buf.push_byte(0xf1u8) // DIV
+    }
+    a.patch_rel32(zero, a.pos())
+    emit_store_x(mut a, i.rd, RAX, false, i.is_64)
+}
+
+fn emit_bitfield(mut a: Asm, i: a64_core.DecodedInsn) {
+    let width = if i.is_64 { 64u8 } else { 32u8 }
+    let r = i.shift
+    let s = i.shift_amt
+    emit_load_x(mut a, RAX, i.rn, false)
+    if i.op == .Extr {
+        emit_load_x(mut a, RCX, i.rm, false)
+        if i.is_64 { a.buf.push_byte(0x48u8) }
+        a.buf.push_byte(0x0fu8)
+        a.buf.push_byte(0xacu8) // SHRD rcx,rax,imm8
+        a.buf.push_byte(0xc1u8)
+        a.buf.push_byte(s)
+        emit_store_x(mut a, i.rd, RCX, false, i.is_64)
+        return
+    }
+    let dest = if r > s { width - r } else { 0u8 }
+    let start = if r > s { 0u8 } else { r }
+    if i.op == .Sbfm {
+        let left = width - 1u8 - s
+        if left != 0u8 { a.shift_ri(4u8, RAX, left, i.is_64) }
+        let right = left + start - dest
+        if right != 0u8 { a.shift_ri(7u8, RAX, right, i.is_64) }
+    } else {
+        let field = (0xffffffffffffffffu64 >> (63u8 - s + start).to_u64()) << dest.to_u64()
+        if start > 0u8 { a.shift_ri(5u8, RAX, start, i.is_64) }
+        if dest > 0u8 { a.shift_ri(4u8, RAX, dest, i.is_64) }
+        a.mov_ri64(RCX, field)
+        a.and_rr(RAX, RCX, i.is_64)
+        emit_load_x(mut a, RDX, i.rd, false)
+        a.not_r(RCX, i.is_64)
+        a.and_rr(RDX, RCX, i.is_64)
+        a.or_rr(RAX, RDX, i.is_64)
+    }
+    emit_store_x(mut a, i.rd, RAX, false, i.is_64)
+}

@@ -62,7 +62,7 @@ fn parse_hex_u64(s: str) -> Option<u64> {
     if bs.len >= 2u64 && bs[0u64] == 48u8 && (bs[1u64] == 120u8 || bs[1u64] == 88u8) {
         start = 2u64
     }
-    if start >= bs.len {
+    if start >= bs.len || bs.len - start > 16u64 {
         return .None
     }
     let acc: u64 = 0u64
@@ -119,7 +119,7 @@ pub fn parse_env_config(text: str, mut cfg: SimConfig) {
     }
 }
 
-// Parses a placement table ("<hex_addr> <macho_path>" per line) and computes its deterministic FNV-1a hash.
+// Parse legacy and current placement files, hashing the resolved address and path.
 @overflow(wrap)
 pub fn parse_placement_table(text: str) -> PlacementTable {
     let entries = Vec.with_capacity<PlacementEntry>(32u64)
@@ -130,12 +130,23 @@ pub fn parse_placement_table(text: str) -> PlacementTable {
         if line.len() == 0u64 || line.starts_with("#") {
             continue
         }
-        let parts = std.text.split_views(line, " ")
-        if parts.len() < 2u64 {
-            continue
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 2u64 { continue }
+        let .Some(addr) = parse_hex_u64(parts[0u64]) else { continue }
+        // x86Sim 0.23.0 includes reserved span, file length and mtime
+        // before the relative path. Older two-column maps are also valid.
+        let fields = if parts.len() >= 5u64 && (parse_hex_u64(parts[1u64]) is .Some(_)) &&
+            (std.num.parse_u64(parts[2u64]) ?? 0u64) != 0u64 && (std.num.parse_u64(parts[3u64]) ?? 0u64) != 0u64 {
+            4u64
+        } else { 1u64 }
+        let bytes: [u8] = line
+        let pos = 0u64
+        for _ in 0..fields {
+            while pos < bytes.len && bytes[pos] > 32u8 { pos = pos + 1u64 }
+            while pos < bytes.len && bytes[pos] <= 32u8 { pos = pos + 1u64 }
         }
-        let .Some(addr) = parse_hex_u64(parts[0u64].trim()) else { continue }
-        let path = parts[1u64].trim().clone()
+        let path = std.text.from_utf8_slice(bytes[pos..bytes.len]) ?? ""
+        if path.len() == 0u64 { continue }
         hash = (hash ^ addr) * 0x100000001b3u64
         hash = fnv1a_str(hash, path)
         entries.push(PlacementEntry { path, fixed_addr: addr })

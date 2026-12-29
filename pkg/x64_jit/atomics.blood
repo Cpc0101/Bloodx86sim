@@ -1,0 +1,74 @@
+namespace x64_jit
+
+// All memory forms here address [rsi+rdx] and use RCX as the register
+// operand. Prefix order is LOCK, operand-size, REX.W, opcode, ModRM, SIB.
+fn locked_op(mut a: Asm, size: u8, opcode: u8) {
+    let exchange = opcode == 0x86u8
+    if !exchange { a.buf.push_byte(0xf0u8) }
+    if size == 1u8 { a.buf.push_byte(0x66u8) }
+    if size == 3u8 { a.buf.push_byte(0x48u8) }
+    if !exchange { a.buf.push_byte(0x0fu8) }
+    a.buf.push_byte(if size == 0u8 { opcode } else { opcode + 1u8 })
+    a.buf.push_byte(0x0cu8)
+    a.buf.push_byte(0x16u8)
+}
+
+// AArch64 returns a zero-extended old value for every subword LSE operation.
+fn clear_high(mut a: Asm, reg: u8, size: u8) {
+    if size == 0u8 { a.and_ri(reg, 255i32, false) }
+    if size == 1u8 { a.and_ri(reg, 65535i32, false) }
+    if size == 2u8 { a.mov_rr32(reg, reg) }
+}
+
+fn emit_atomic(mut a: Asm, i: a64_core.DecodedInsn, pc: u64, completed: u64) {
+    emit_load_x(mut a, RAX, i.rn, true)
+    checked_address(mut a, pc, 1i32 << i.shift.to_i32(), completed, i.data_prot(), true)
+    a.mov_rr64(RDX, RAX)
+    if i.op == .Cas {
+        emit_load_x(mut a, RAX, i.rm, false)
+        emit_load_x(mut a, RCX, i.rd, false)
+        locked_op(mut a, i.shift, 0xb0u8) // CMPXCHG
+        clear_high(mut a, RAX, i.shift)
+        emit_store_x(mut a, i.rm, RAX, false, i.is_64)
+        return
+    }
+    if i.op == .Swp || i.ra == 0u8 {
+        emit_load_x(mut a, RCX, i.rm, false)
+        locked_op(mut a, i.shift, if i.op == .Swp { 0x86u8 } else { 0xc0u8 }) // XCHG or XADD
+        clear_high(mut a, RCX, i.shift)
+        emit_store_x(mut a, i.rd, RCX, false, i.is_64)
+        return
+    }
+    // CMPXCHG returns the observed value in RAX when another core won.
+    // The retry computes a fresh candidate using that observation.
+    a.load_sib(RAX, RSI, RDX, 0i32, i.shift)
+    let retry = a.pos()
+    emit_load_x(mut a, RCX, i.rm, false)
+    match i.ra {
+        1u8 => {
+            a.not_r(RCX, i.is_64)
+            a.and_rr(RCX, RAX, i.is_64)
+        }
+        2u8 => a.xor_rr(RCX, RAX, i.is_64)
+        3u8 => a.or_rr(RCX, RAX, i.is_64)
+        _ => {
+            let signed = i.ra < 6u8
+            let ext = if signed { 4u8 + i.shift } else { i.shift }
+            emit_extend(mut a, RCX, ext)
+            emit_extend(mut a, RAX, ext)
+            a.cmp_rr(RAX, RCX, true)
+            let cc = match i.ra {
+                4u8 => CC_G
+                5u8 => CC_L
+                6u8 => CC_A
+                _ => CC_B
+            }
+            a.cmovcc_rr(cc, RCX, RAX, true)
+        }
+    }
+    locked_op(mut a, i.shift, 0xb0u8)
+    let again = a.jcc_rel32(CC_NE, 0i32)
+    a.patch_rel32(again, retry)
+    clear_high(mut a, RAX, i.shift)
+    emit_store_x(mut a, i.rd, RAX, false, i.is_64)
+}

@@ -1,0 +1,78 @@
+namespace sim_ctl
+
+// The three formats use different names for the same integer line counts.
+// Recompute the percentage from the counts, even when a report rounded it.
+@derive(std.Json, Show)
+pub struct CoverageSummary {
+    pub covered: u64
+    pub executable: u64
+    pub percent: f64
+}
+
+fn coverage_counts(row: std.json.Value, numerator: str, denominator: str) -> Option<(u64, u64)> {
+    let .Some(c) = row.get_view(numerator) else { return .None }
+    let .Some(n) = row.get_view(denominator) else { return .None }
+    let .Some(covered) = c.as_u64() else { return .None }
+    let .Some(total) = n.as_u64() else { return .None }
+    if covered > total { return .None }
+    .Some((covered, total))
+}
+
+pub fn xccov_counts(row: std.json.Value) -> Option<(u64, u64)> {
+    coverage_counts(row, "coveredLines", "executableLines")
+}
+
+fn coverage_lines(row: std.json.Value) -> Option<(u64, u64)> {
+    if json_string(row, "error") != "" { return .None }
+    if row.get_view("lines") is .Some(lines) {
+        return coverage_counts(lines, "covered", "executable")
+    }
+    if row.get_view("data") is .Some(data) {
+        if !data.is_array() { return .None }
+        let covered = 0u64
+        let total = 0u64
+        for i in 0u64..data.len() {
+            let .Some(entry) = data.at_view(i) else { return .None }
+            let .Some(summary) = entry.get_view("totals") else { return .None }
+            let .Some(lines) = summary.get_view("lines") else { return .None }
+            let .Some((c, n)) = coverage_counts(lines, "covered", "count") else { return .None }
+            if n > std.u64.MAX - total { return .None }
+            covered = covered + c
+            total = total + n
+        }
+        return .Some((covered, total))
+    }
+    xccov_counts(row)
+}
+
+pub fn coverage_summary(document: std.json.Value) -> Option<CoverageSummary> {
+    let counts = if document.get_view("coverage") is .Some(coverage) {
+        coverage_lines(coverage)
+    } else {
+        coverage_lines(document)
+    }
+    let .Some((covered, executable)) = counts else { return .None }
+    if executable == 0u64 { return .None }
+    .Some(CoverageSummary {
+        covered
+        executable
+        percent: 100.0 * covered.to_f64() / executable.to_f64()
+    })
+}
+
+test "XCTest, xccov and LLVM line counts agree and malformed input fails" {
+    let fixtures = [
+        r#"{"coverage":{"lines":{"covered":3,"executable":4,"percent":0}}}"#
+        r#"{"coveredLines":3,"executableLines":4}"#
+        r#"{"data":[{"totals":{"lines":{"covered":1,"count":2}}},{"totals":{"lines":{"covered":2,"count":2}}}]}"#
+    ]
+    for text in fixtures {
+        let .Some(result) = coverage_summary(std.json.Value.parse(text)?) else {
+            assert false
+            return
+        }
+        assert result.covered == 3u64 && result.executable == 4u64 && result.percent == 75.0
+    }
+    assert coverage_summary(std.json.Value.parse(r#"{"coveredLines":5,"executableLines":4}"#)?).is_none()
+    assert coverage_summary(std.json.Value.parse(r#"{"coveredLines":0,"executableLines":0}"#)?).is_none()
+}

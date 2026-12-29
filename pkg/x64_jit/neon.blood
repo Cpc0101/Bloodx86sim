@@ -1,0 +1,147 @@
+namespace x64_jit
+
+// NEON lowering for baseline x86-64. Vn's two halves are separate in
+// GuestState. Gather all operands before modifying any destination lane.
+fn load_vector(mut a: Asm, dst: u8, reg: u8, q: bool) {
+    load_fp(mut a, dst, reg, false, q)
+}
+
+fn store_vector(mut a: Asm, src: u8, reg: u8, q: bool) {
+    let off = reg.to_i32() * 8i32
+    a.movsd_mx(RDI, a64_core.OFF_V_LO + off, src)
+    if q { a.movhpd_mx(RDI, a64_core.OFF_V_HI + off, src) }
+    else { a.mov_mi64(RDI, a64_core.OFF_V_HI + off, 0i32) }
+}
+
+fn shift_vector(mut a: Asm, reg: u8, opcode: u8, ext: u8, amount: u8) {
+    a.simd_rr(opcode, ext, reg)
+    a.buf.push_byte(amount)
+}
+
+fn shuffle_words(mut a: Asm, dst: u8, src: u8, order: u8) {
+    a.simd_rr(0x70u8, dst, src)
+    a.buf.push_byte(order)
+}
+
+fn lane_address(reg: u8, offset: u8) -> i32 {
+    (if offset >= 8u8 { a64_core.OFF_V_HI } else { a64_core.OFF_V_LO }) +
+        reg.to_i32() * 8i32 + (offset & 7u8).to_i32()
+}
+
+fn emit_vector_copy(mut a: Asm, i: a64_core.DecodedInsn) {
+    let insert = (i.raw & 0x20000000u32) != 0u32
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let bytes = 1u8 << i.shift
+    let bits = bytes * 8u8
+    if !insert && (i.ra == 1u8 || i.ra == 3u8) {
+        emit_load_x(mut a, RAX, i.rn, false)
+    } else {
+        let source = if insert { i.ra >> i.shift } else { i.shift_amt }
+        let offset = source * bytes
+        a.mov_rm64(RAX, RDI, lane_address(i.rn, offset & 8u8))
+        a.shift_ri(5u8, RAX, (offset & 7u8) * 8u8, true)
+    }
+    if insert || i.ra == 3u8 {
+        let dest = lane_address(i.rd, i.shift_amt * bytes)
+        if bytes == 8u8 {
+            a.mov_mr64(RDI, dest, RAX)
+        } else {
+            // MOV [RDI+disp], AL/AX/EAX. Leave all adjacent lanes intact.
+            if bytes == 2u8 { a.buf.push_byte(0x66u8) }
+            a.buf.push_byte(if bytes == 1u8 { 0x88u8 } else { 0x89u8 })
+            emit_mem_disp(mut a, RAX, RDI, dest)
+        }
+    } else if i.ra == 5u8 || i.ra == 7u8 {
+        emit_extend(mut a, RAX, i.shift | (if i.ra == 5u8 { 4u8 } else { 0u8 }))
+        emit_store_x(mut a, i.rd, RAX, false, i.is_64)
+    } else {
+        emit_extend(mut a, RAX, i.shift)
+        if !scalar && bits < 64u8 {
+            let mask = (1u64 << bits.to_u64()) - 1u64
+            a.mov_ri64(RCX, 0xffffffffffffffffu64 / mask)
+            a.imul_rr(RAX, RCX, true)
+        }
+        a.mov_mr64(RDI, lane_address(i.rd, 0u8), RAX)
+        if !scalar && i.is_64 { a.mov_mr64(RDI, lane_address(i.rd, 8u8), RAX) }
+        else { a.mov_mi64(RDI, lane_address(i.rd, 8u8), 0i32) }
+    }
+}
+
+fn emit_vector_constant(mut a: Asm, i: a64_core.DecodedInsn) {
+    // Constant-fold the interpreter's immediate expansion. For ORR/BIC
+    // use the identity element to extract the mask at translation time.
+    let mode = (i.raw >> 12u32) & 15u32
+    let combine = mode < 12u32 && (mode & 1u32) != 0u32
+    let clear = (i.raw & 0x20000000u32) != 0u32
+    let temp = a64_core.GuestState.new()
+    if combine && clear { temp.v_lo[i.rd.to_u64()] = 0xffffffffffffffffu64 }
+    let _ = a64_core.vector_immediate(mut temp, i)
+    let mask = temp.v_lo[i.rd.to_u64()]
+    a.mov_ri64(RAX, mask)
+    for part in 0..2u64 {
+        let dest = lane_address(i.rd, part.to_u8() * 8u8)
+        if part == 1u64 && !i.is_64 { a.mov_mi64(RDI, dest, 0i32) }
+        else if combine {
+            a.mov_rm64(RCX, RDI, dest)
+            if clear { a.and_rr(RCX, RAX, true) }
+            else { a.or_rr(RCX, RAX, true) }
+            a.mov_mr64(RDI, dest, RCX)
+        } else { a.mov_mr64(RDI, dest, RAX) }
+    }
+}
+
+fn unpack_opcode(size: u8, high: bool) -> u8 {
+    if size == 3u8 { if high { 0x6du8 } else { 0x6cu8 } }
+    else { (if high { 0x68u8 } else { 0x60u8 }) + size }
+}
+
+// Gather odd or even lanes of XMM0 and XMM1 in order. The selected
+// halves fit exactly in PACKUSWB / PACKSSDW after extension in place.
+fn unzip(mut a: Asm, size: u8, odd: bool) {
+    if size < 2u8 {
+        for j in 0..2u64 {
+            let x = j.to_u8()
+            let op = 0x71u8 + size
+            let shift = 8u8 << size
+            if !odd { shift_vector(mut a, x, op, 6u8, shift) }
+            shift_vector(mut a, x, op, if size == 0u8 { 2u8 } else { 4u8 }, shift)
+        }
+        a.simd_rr(if size == 0u8 { 0x67u8 } else { 0x6bu8 }, XMM0, XMM1)
+    } else if size == 2u8 {
+        a.buf.push_byte(0x0fu8)
+        a.buf.push_byte(0xc6u8) // SHUFPS
+        a.buf.push_byte(modrm(3u8, XMM0, XMM1))
+        a.buf.push_byte(if odd { 0xddu8 } else { 0x88u8 })
+    } else {
+        a.simd_rr(unpack_opcode(size, odd), XMM0, XMM1)
+    }
+}
+
+fn emit_vector_permute(mut a: Asm, i: a64_core.DecodedInsn) {
+    load_vector(mut a, XMM0, i.rn, i.is_64)
+    load_vector(mut a, XMM1, i.rm, i.is_64)
+    let op = i.ra & 3u8
+    let high = i.ra >= 4u8
+    if i.op == .NeonExtract {
+        if !i.is_64 { a.simd_rr(0x6cu8, XMM0, XMM1) }
+        shift_vector(mut a, XMM0, 0x73u8, 3u8, i.shift_amt) // PSRLDQ
+        if i.is_64 && i.shift_amt != 0u8 {
+            shift_vector(mut a, XMM1, 0x73u8, 7u8, 16u8 - i.shift_amt)
+            a.simd_rr(0xebu8, XMM0, XMM1)
+        }
+    } else if op == 3u8 {
+        if high && !i.is_64 {
+            shift_vector(mut a, XMM0, 0x73u8, 3u8, 4u8)
+            shift_vector(mut a, XMM1, 0x73u8, 3u8, 4u8)
+        }
+        a.simd_rr(unpack_opcode(i.shift, high && i.is_64), XMM0, XMM1)
+    } else {
+        if !i.is_64 { a.simd_rr(0x6cu8, XMM0, XMM1) }
+        unzip(mut a, i.shift, high)
+        if op == 2u8 && i.shift != 3u8 {
+            shuffle_words(mut a, XMM1, XMM0, if i.is_64 { 0xeeu8 } else { 0x55u8 })
+            a.simd_rr(unpack_opcode(i.shift, false), XMM0, XMM1)
+        }
+    }
+    store_vector(mut a, XMM0, i.rd, i.is_64)
+}

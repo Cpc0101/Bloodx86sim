@@ -1,0 +1,131 @@
+namespace a64_core
+
+// A page is the common protection unit of the Linux backing and the two
+// execution tiers. Darwin 16 KiB mappings span four entries. A zero-length
+// table selects the original contiguous memory interface.
+pub const PAGE_SHIFT: u64 = 12u64
+pub const PAGE_BYTES: u64 = 4096u64
+pub const READ: u8 = 1u8
+pub const WRITE: u8 = 2u8
+pub const EXEC: u8 = 4u8
+
+pub fn can_access(pages: [u8], start: u64, size: u64, required: u8) -> bool {
+    if size == 0u64 || pages.len == 0u64 { return true }
+    let addr = tbi_strip(start)
+    if size > TBI_MASK - addr + 1u64 { return false }
+    let first = addr >> PAGE_SHIFT
+    let last = (addr + size - 1u64) >> PAGE_SHIFT
+    if last >= pages.len { return false }
+    for i in first..(last + 1u64) {
+        if (pages[i] & required) != required { return false }
+    }
+    true
+}
+
+pub fn DecodedInsn.data_prot(i: DecodedInsn) -> u8 {
+    match i.op {
+        .LdrUoff | .LdrPre | .LdrPost | .LdrReg | .LdrSignedUoff | .LdrLit
+        | .Ldp | .LdpPre | .LdpPost | .LdrFpUoff | .LdrQ => READ
+        .StrUoff | .StrPre | .StrPost | .StrReg
+        | .Stp | .StpPre | .StpPost | .StrFpUoff | .StrQ => WRITE
+        .Mops => if i.shift == 2u8 { WRITE } else { READ | WRITE }
+        .NeonStructure | .Rcpc3 => if (i.raw & 0x00400000u32) != 0u32 { READ } else { WRITE }
+        .PacLoad | .Ldxr | .Ldxp | .LdAcquire => READ
+        .DcZva | .Stxr | .Stxp | .StRelease => WRITE
+        .Ldadd | .Swp | .Cas | .Casp | .LsePair => READ | WRITE
+        _ => 0u8
+    }
+}
+
+// Check both halves of a pair before updating registers or touching memory.
+@overflow(wrap)
+fn validate_access(mut st: GuestState, pages: [u8], size: u64, i: DecodedInsn) -> bool {
+    let prot = i.data_prot()
+    // LDRAA/B validate the effective address *after* authenticating Rn.
+    // MOPS validates a dynamic interval at each progress boundary.
+    if prot == 0u8 || i.op == .PacLoad || i.op == .Mops { return true }
+    let base = transfer_address(st, i)
+    let width = if i.op == .NeonStructure { i.imm.to_u64() }
+        else if i.mem_pair() { 2u64 << i.shift.to_u64() } else { 1u64 << i.shift.to_u64() }
+    if (i.atomic() && (base & (width - 1u64)) != 0u64) || base + width > size || !can_access(pages, base, width, prot) {
+        st.exit_reason = EXIT_FAULT
+        st.exit_imm = base
+        return false
+    }
+    true
+}
+
+@overflow(wrap)
+fn transfer_address(st: GuestState, i: DecodedInsn) -> u64 {
+    let rn = st.get_x_or_sp(i.rn)
+    let addr = match i.op {
+        .DcZva => st.get_x(i.rn) & 0xffffffffffffffc0u64
+        .LdrLit => st.pc + i.imm.to_u64()
+        .Rcpc3 => if !i.mem_vector() && i.data_prot() == READ { rn } else { rn + i.imm.to_u64() }
+        .NeonStructure | .LdrPost | .StrPost | .LdpPost | .StpPost | .Ldadd | .Swp | .Cas => rn
+        .LdrReg | .StrReg => rn + (extend_reg(st.get_x(i.rm), i.ra) << i.shift_amt.to_u64())
+        _ => rn + i.imm.to_u64()
+    }
+    tbi_strip(addr)
+}
+
+pub fn DecodedInsn.mem_pair(i: DecodedInsn) -> bool {
+    match i.op {
+        .Ldp | .LdpPre | .LdpPost | .Stp | .StpPre | .StpPost | .Casp | .Ldxp | .Stxp | .LsePair => true
+        .Rcpc3 => (i.raw & 0x04800000u32) == 0u32
+        _ => false
+    }
+}
+
+pub fn DecodedInsn.mem_vector(i: DecodedInsn) -> bool {
+    (i.raw & 0x04000000u32) != 0u32
+}
+
+pub fn DecodedInsn.mem_signed(i: DecodedInsn) -> bool {
+    if i.op == .LdAcquire { return (i.raw & 0x3f800000u32) == 0x19800000u32 }
+    if i.mem_vector() || i.atomic() { return false }
+    if i.op == .LdrLit { return (i.raw >> 30u32) == 2u32 }
+    if i.mem_pair() { return (i.raw >> 30u32) == 1u32 }
+    (i.raw & 0x00800000u32) != 0u32
+}
+
+@overflow(wrap)
+fn transfer(mut st: GuestState, mut mem: [u8], i: DecodedInsn) -> bool {
+    let base = transfer_address(st, i)
+    let count = if i.mem_pair() { 2u64 } else { 1u64 }
+    let width = 1u64 << i.shift.to_u64()
+    if base + count * width > mem.len {
+        st.exit_imm = base
+        st.exit_reason = EXIT_FAULT
+        return false
+    }
+    let next_base = st.get_x_or_sp(i.rn) + i.imm.to_u64()
+    let vector = i.mem_vector()
+    let load = i.data_prot() == READ
+    for k in 0..count {
+        let addr = base + k * width
+        let reg = if k == 0u64 { i.rd } else { i.ra }
+        let n = reg.to_u64()
+        if load {
+            let value = load_sized(mem, addr, i.shift) ?? 0u64
+            if vector {
+                st.v_lo[n] = value
+                st.v_hi[n] = if i.shift == 4u8 { mem_read_u64(mem, addr + 8u64) ?? 0u64 } else { 0u64 }
+            } else {
+                if i.mem_signed() { value = sign_extend(value, 8u8 << i.shift).to_u64() }
+                st.set_x(reg, if i.is_64 { value } else { value & 0xffffffffu64 })
+            }
+        } else {
+            let value = if vector { st.v_lo[n] } else { st.get_x(reg) }
+            let _ = store_sized(mut mem, addr, i.shift, value)
+            if i.shift == 4u8 { let _ = mem_write_u64(mut mem, addr + 8u64, st.v_hi[n]) }
+        }
+    }
+    match i.op {
+        .LdrPre | .LdrPost | .StrPre | .StrPost | .LdpPre | .LdpPost | .StpPre | .StpPost =>
+            st.set_x_or_sp(i.rn, next_base)
+        .Rcpc3 => if !vector && i.imm != 0i64 { st.set_x_or_sp(i.rn, next_base) }
+        _ => {}
+    }
+    true
+}

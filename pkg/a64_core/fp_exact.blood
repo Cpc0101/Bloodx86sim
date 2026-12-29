@@ -1,0 +1,256 @@
+namespace a64_core
+
+// Normal finite value = (-1)^negative * (hi:lo) * 2^(exp - 126).
+// Bit 126 is the implicit leading one. The carry bit and a sticky low
+// bit make it possible to add a 106-bit product and a full binary64
+// addend with only one rounding, including after near cancellation.
+@derive(Copy)
+struct FpWide {
+    hi: u64
+    lo: u64
+    exp: i64
+    negative: bool
+}
+
+const FP_ONE: u64 = 0x4000000000000000u64
+const FP_IOC: u32 = 1u32
+const FP_DZC: u32 = 2u32
+const FP_OFC: u32 = 4u32
+const FP_UFC: u32 = 8u32
+const FP_IXC: u32 = 16u32
+const FP_IDC: u32 = 128u32
+
+@inline(always)
+fn fp_sign(w: u8) -> u64 {
+    1u64 << (w - 1u8).to_u64()
+}
+
+@inline(always)
+fn fp_inf(w: u8) -> u64 {
+    fp_default_nan(w) ^ fp_quiet(w)
+}
+
+@inline(always)
+fn fp_bias(w: u8) -> i64 {
+    if w == 64u8 { 1023i64 } else if w == 32u8 { 127i64 } else { 15i64 }
+}
+
+@inline(always)
+fn fp_fz(w: u8, local: CpuLocal) -> bool {
+    let mask = if w == 16u8 { 0x00080000u32 } else { 0x01000000u32 }
+    (local.fpcr & mask) != 0u32
+}
+
+// Half-to-single/double FCVT ignores FZ16. Other half arithmetic observes
+// FZ16 but does not set IDC for inputs flushed to zero.
+fn fp_input(a: u64, w: u8, mut local: CpuLocal) -> u64 {
+    let sign = fp_sign(w)
+    let mag = a & (sign - 1u64)
+    if fp_fz(w, local) && mag != 0u64 && mag < (1u64 << fp_fraction(w)) {
+        if w != 16u8 { local.fpsr = local.fpsr | FP_IDC }
+        return a & sign
+    }
+    a
+}
+
+@inline(always)
+fn fp_invalid(w: u8, mut local: CpuLocal) -> u64 {
+    local.fpsr = local.fpsr | FP_IOC
+    fp_default_nan(w)
+}
+
+@overflow(wrap)
+fn fp_shift_jam(x: FpWide, n: u64) -> FpWide {
+    let v = x
+    if n == 0u64 { return x }
+    let discarded = 0u64
+    if n < 64u64 {
+        v.hi = x.hi >> n
+        v.lo = (x.hi << (64u64 - n)) | (x.lo >> n)
+        discarded = x.lo << (64u64 - n)
+    } else if n < 128u64 {
+        v.hi = 0u64
+        v.lo = x.hi >> (n - 64u64)
+        discarded = x.lo
+        if n > 64u64 { discarded = discarded | (x.hi << (128u64 - n)) }
+    } else {
+        v.hi = 0u64
+        v.lo = 0u64
+        discarded = x.hi | x.lo
+    }
+    if discarded != 0u64 { v.lo = v.lo | 1u64 }
+    v.exp = x.exp + n.to_i64()
+    v
+}
+
+@overflow(wrap)
+fn fp_normalize(x: FpWide) -> FpWide {
+    let v = x
+    if v.hi == 0u64 {
+        if v.lo == 0u64 { return v }
+        v.hi = v.lo
+        v.lo = 0u64
+        v.exp = v.exp - 64i64
+    }
+    if (v.hi >> 63u64) != 0u64 { return fp_shift_jam(v, 1u64) }
+    if v.hi >= FP_ONE { return v }
+    let n = 0u64
+    let step = 32u64
+    while step != 0u64 {
+        if (v.hi << n) <= (FP_ONE >> step) {
+            n = n + step
+        }
+        step = step >> 1u64
+    }
+    if (v.hi << n) < FP_ONE { n = n + 1u64 }
+    v.hi = (v.hi << n) | (v.lo >> (64u64 - n))
+    v.lo = v.lo << n
+    v.exp = v.exp - n.to_i64()
+    v
+}
+
+fn fp_unpack(a: u64, w: u8) -> FpWide {
+    let fraction = fp_fraction(w)
+    let sign = fp_sign(w)
+    let field = (a & (sign - 1u64)) >> fraction
+    let exponent = (if field == 0u64 { 1i64 } else { field.to_i64() }) - fp_bias(w)
+    let top = if field == 0u64 { 0u64 } else { FP_ONE }
+    let hi = top | ((a & lane_mask(fraction)) << (62u64 - fraction))
+    let x = FpWide { hi, lo: 0u64, exp: exponent, negative: (a & sign) != 0u64 }
+    if field == 0u64 { fp_normalize(x) } else { x }
+}
+
+@inline(always)
+fn fp_less_mag(a: FpWide, b: FpWide) -> bool {
+    if a.exp != b.exp { a.exp < b.exp }
+    else if a.hi != b.hi { a.hi < b.hi }
+    else { a.lo < b.lo }
+}
+
+@overflow(wrap)
+fn fp_add_wide(a: FpWide, b: FpWide, mode: u8) -> FpWide {
+    if a.hi == 0u64 && b.hi != 0u64 { return b }
+    if b.hi == 0u64 && a.hi != 0u64 { return a }
+    let swap = fp_less_mag(a, b)
+    let large = if swap { b } else { a }
+    let small = if swap { a } else { b }
+    let rhs = fp_shift_jam(small, (large.exp - small.exp).to_u64())
+    let v = large
+    if large.negative == small.negative {
+        v.lo = large.lo + rhs.lo
+        v.hi = large.hi + rhs.hi + (if v.lo < large.lo { 1u64 } else { 0u64 })
+    } else {
+        v.lo = large.lo - rhs.lo
+        v.hi = large.hi - rhs.hi - (if large.lo < rhs.lo { 1u64 } else { 0u64 })
+        if (v.lo | v.hi) == 0u64 { v.negative = mode == 2u8 }
+    }
+    fp_normalize(v)
+}
+
+// The two operands are unpacked formats with at most 53 significant bits.
+@overflow(wrap)
+fn fp_product_wide(a: FpWide, b: FpWide) -> FpWide {
+    let product = FpWide {
+        hi: mul_high(a.hi, b.hi, false)
+        lo: a.hi * b.hi
+        exp: a.exp + b.exp + 2i64
+        negative: a.negative != b.negative
+    }
+    fp_normalize(product)
+}
+
+@overflow(wrap)
+fn fp_quotient_wide(a: FpWide, b: FpWide) -> FpWide {
+    let rem = a.hi
+    let exp = a.exp - b.exp
+    if rem < b.hi {
+        rem = rem << 1u64
+        exp = exp - 1i64
+    }
+    let q = 0u64
+    let bit = FP_ONE
+    while bit != 0u64 && rem != 0u64 {
+        if rem >= b.hi {
+            rem = rem - b.hi
+            q = q | bit
+        }
+        rem = rem << 1u64
+        bit = bit >> 1u64
+    }
+    FpWide { hi: q, lo: rem, exp, negative: a.negative != b.negative }
+}
+
+// Round a finite value in the requested format. Mode 5 is round-to-odd
+// for FCVTXN. Conversion to half ignores FZ16 and may select Arm's
+// alternative half format (AHP). A 7-bit fraction with w=16 selects BF16.
+@overflow(wrap)
+fn fp_encode(x: FpWide, w: u8, frac: u64, mode: u8, convert: bool, mut local: CpuLocal) -> u64 {
+    let sign = if x.negative { fp_sign(w) } else { 0u64 }
+    if x.hi == 0u64 { return sign }
+    let bf = w == 16u8 && frac == 7u64
+    let bias = if bf { 127i64 } else { fp_bias(w) }
+    let alt = convert && !bf && w == 16u8 && (local.fpcr & 0x04000000u32) != 0u32
+    let minimum = 1i64 - bias
+    let tiny = x.exp < minimum
+    if tiny && (bf || w != 16u8 || !convert) && fp_fz(if bf { 32u8 } else { w }, local) {
+        local.fpsr = local.fpsr | FP_UFC
+        return sign
+    }
+    let v = if tiny { fp_shift_jam(x, (minimum - x.exp).to_u64()) } else { x }
+    let shift = 62u64 - frac
+    let rem = v.hi & lane_mask(shift)
+    let half = 1u64 << (shift - 1u64)
+    let kept = v.hi >> shift
+    let inexact = (rem | v.lo) != 0u64
+    let away = (mode == 1u8 && !x.negative) || (mode == 2u8 && x.negative)
+    if inexact {
+        let up = if mode == 0u8 {
+            rem > half || (rem == half && (v.lo != 0u64 || (kept & 1u64) != 0u64))
+        } else if mode == 5u8 { (kept & 1u64) == 0u64 }
+        else { away }
+        if up { kept = kept + 1u64 }
+    }
+    let encoded = ((v.exp + bias - 1i64).to_u64() << frac) + kept
+    let limit = if alt { 0x8000u64 } else if bf { 0x7f80u64 } else { fp_inf(w) }
+    if encoded >= limit {
+        if alt {
+            local.fpsr = local.fpsr | FP_IOC
+            return sign | (limit - 1u64)
+        }
+        local.fpsr = local.fpsr | FP_OFC | FP_IXC
+        return sign | (if mode == 0u8 || away { limit } else { limit - 1u64 })
+    }
+    if inexact {
+        local.fpsr = local.fpsr | FP_IXC
+        if tiny { local.fpsr = local.fpsr | FP_UFC }
+    }
+    sign | encoded
+}
+
+@inline(always)
+fn fp_finish(x: FpWide, w: u8, mut local: CpuLocal) -> u64 {
+    fp_encode(x, w, fp_fraction(w), fp_rmode(local), false, mut local)
+}
+
+@overflow(wrap)
+fn fp_from_int(raw: u64, bits: u8, unsigned: bool, scale: u8, w: u8, mut local: CpuLocal) -> u64 {
+    let sign = !unsigned && (raw & fp_sign(bits)) != 0u64
+    let hi = if sign { (0u64 - raw) & lane_mask(bits.to_u64()) } else { raw }
+    let x = FpWide { hi, lo: 0u64, exp: 62i64 - scale.to_i64(), negative: sign }
+    fp_finish(fp_normalize(x), w, mut local)
+}
+
+// The binary64 sqrt estimate is within half a binary64 ULP. Comparing its
+// exact square identifies which side of an exact value or rounding tie the
+// mathematical result lies on, including for directed rounding.
+@overflow(wrap)
+fn fp_root(a: u64, w: u8, mut local: CpuLocal) -> u64 {
+    if (a & (fp_sign(w) - 1u64)) == 0u64 || a == fp_inf(w) { return a }
+    if (a & fp_sign(w)) != 0u64 { return fp_invalid(w, mut local) }
+    let x = fp_unpack(a, w)
+    let root = fp_unpack(std.f64.to_bits(std.f64.sqrt(fp_read(a, w))), 64u8)
+    let square = fp_product_wide(root, root)
+    if fp_less_mag(square, x) { root.hi = root.hi + 1u64 }
+    else if fp_less_mag(x, square) { root.hi = root.hi - 1u64 }
+    fp_finish(fp_normalize(root), w, mut local)
+}

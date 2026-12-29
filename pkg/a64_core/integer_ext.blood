@@ -1,0 +1,75 @@
+namespace a64_core
+
+// One instruction consumes 1, 2, 4 or 8 bytes, low-order byte first.
+// The register contains the running CRC, without any initial/final XOR.
+@overflow(wrap)
+fn crc_update(accum: u32, value: u64, size: u8, castagnoli: bool) -> u32 {
+    let poly = if castagnoli { 0x82f63b78u32 } else { 0xedb88320u32 }
+    let remaining = 8u8 << size
+    let crc = accum
+    let input = value
+    while remaining > 0u8 {
+        let low = (crc ^ input.to_u32()) & 1u32
+        crc = (crc >> 1u32) ^ (poly & (0u32 - low))
+        input = input >> 1u64
+        remaining = remaining - 1u8
+    }
+    crc
+}
+
+@overflow(wrap)
+fn flag_op(mut st: GuestState, i: DecodedInsn) {
+    let nzcv = st.nzcv
+    if i.raw == 0xd500401fu32 {
+        st.nzcv = nzcv ^ FLAG_C
+    } else if i.raw == 0xd500405fu32 {
+        // AXFLAG converts Arm's unordered result to external carry/zero.
+        let z = (nzcv & (FLAG_Z | FLAG_V)) != 0u64
+        let c = (nzcv & (FLAG_C | FLAG_V)) == FLAG_C
+        st.nzcv = (if z { FLAG_Z } else { 0u64 }) | (if c { FLAG_C } else { 0u64 })
+    } else if i.raw == 0xd500403fu32 {
+        let z = (nzcv & FLAG_Z) != 0u64
+        let c = (nzcv & FLAG_C) != 0u64
+        st.nzcv = if !c && !z { FLAG_N } else if c && !z { FLAG_C }
+            else if c { FLAG_C | FLAG_Z } else { FLAG_C | FLAG_V }
+    } else if (i.raw & 0x80000000u32) != 0u32 {
+        let mask = (i.raw & 15u32).to_u64() << 28u64
+        let amt = ((i.raw >> 15u32) & 63u32).to_u8()
+        let value = apply_shift(st.get_x(i.rn), 3u8, amt, true) << 28u64
+        st.nzcv = nzcv ^ ((nzcv ^ value) & mask)
+    } else {
+        let sign = if (i.raw & 0x4000u32) != 0u32 { 32768u64 } else { 128u64 }
+        let a = st.get_x(i.rn)
+        let n = if (a & sign) != 0u64 { FLAG_N } else { 0u64 }
+        let z = if (a & (sign * 2u64 - 1u64)) == 0u64 { FLAG_Z } else { 0u64 }
+        let v = if ((a ^ (a >> 1u64)) & sign) != 0u64 { FLAG_V } else { 0u64 }
+        st.nzcv = n | z | (nzcv & FLAG_C) | v
+    }
+}
+
+// FEAT_CSSC integer bit counting, absolute value and min/max. A signed
+// immediate has eight bits. Destinations and sources use the ZR encoding.
+@overflow(wrap)
+fn cssc_op(mut st: GuestState, i: DecodedInsn) {
+    let bits = if i.is_64 { 64u64 } else { 32u64 }
+    let mask = lane_mask(bits)
+    let a = st.get_x(i.rn) & mask
+    let value = 0u64
+    if i.ra == 6u8 {
+        while value < bits && ((a >> value) & 1u64) == 0u64 { value = value + 1u64 }
+    } else if i.ra == 7u8 {
+        let x = a
+        while x != 0u64 {
+            x = x & (x - 1u64)
+            value = value + 1u64
+        }
+    } else if i.ra == 8u8 {
+        value = if (a >> (bits - 1u64)) != 0u64 { 0u64 - a } else { a }
+    } else {
+        let sign = if (i.ra & 1u8) == 0u8 { 1u64 << (bits - 1u64) } else { 0u64 }
+        let minimum = (i.ra & 2u8) != 0u8
+        let b = (if (i.raw & 0x08000000u32) != 0u32 { st.get_x(i.rm) } else { i.imm.to_u64() }) & mask
+        value = if ((a ^ sign) < (b ^ sign)) == minimum { a } else { b }
+    }
+    st.set_x(i.rd, value & mask)
+}

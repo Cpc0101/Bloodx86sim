@@ -1,0 +1,123 @@
+namespace a64_core
+
+// The H:L:M index uses M as Rm[4] on 32-bit elements. This also applies
+// to a block of four byte-sized multiplicands in the dot product forms.
+@inline(always)
+fn element_index(raw: u32, half: bool) -> u8 {
+    let hl = (((raw >> 10u32) & 2u32) | ((raw >> 21u32) & 1u32)).to_u8()
+    if half { (hl << 1u8) | ((raw >> 20u32) & 1u32).to_u8() } else { hl }
+}
+
+fn decode_vector_multiply(orig: DecodedInsn) -> DecodedInsn {
+    let i = orig
+    let raw = i.raw
+    let scalar = (raw & 0x10000000u32) != 0u32
+    let u = (raw & 0x20000000u32) != 0u32
+    let size = ((raw >> 22u32) & 3u32).to_u8()
+    let indexed = (raw & 0x01000000u32) != 0u32
+    let op = ((raw >> 12u32) & 15u32).to_u8()
+    i.shift = size
+    if indexed && !scalar && ((size == 2u8 && op == 14u8) ||
+        ((size == 0u8 || size == 2u8) && op == 15u8 && !u)) {
+        i.op = .NeonDot
+        i.shift_amt = element_index(raw, false)
+        // ra[0] and ra[1] select unsigned Rn and Rm elements respectively.
+        i.ra = if op == 14u8 { if u { 3u8 } else { 0u8 } } else if size == 2u8 { 1u8 } else { 2u8 }
+        return i
+    }
+    if !indexed && !scalar && size == 2u8 && (op == 9u8 || (op == 10u8 && i.is_64)) {
+        let mixed = (raw & 0x800u32) != 0u32
+        if mixed && u { return orig }
+        i.op = .NeonDot
+        i.ra = if mixed { 1u8 } else if u { 3u8 } else { 0u8 }
+        return i
+    }
+    if size == 0u8 || size == 3u8 { return orig }
+    if indexed {
+        let valid = match op {
+            0u8 | 4u8 => u && !scalar
+            8u8 => !u && !scalar
+            2u8 | 6u8 | 10u8 => !scalar
+            3u8 | 7u8 | 11u8 | 12u8 => !u
+            13u8 => true
+            15u8 => u
+            _ => false
+        }
+        if !valid { return orig }
+        i.shift_amt = element_index(raw, size == 1u8)
+        if size == 1u8 { i.rm = i.rm & 15u8 }
+        i.ra = op
+    } else {
+        if op != 8u8 || !u { return orig }
+        i.ra = if (raw & 0x800u32) != 0u32 { 15u8 } else { 13u8 }
+    }
+    i.op = .NeonMultiply
+    i
+}
+
+@overflow(wrap)
+fn vector_multiply(mut st: GuestState, i: DecodedInsn, mut local: CpuLocal) -> bool {
+    let indexed = (i.raw & 0x01000000u32) != 0u32
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let u = (i.raw & 0x20000000u32) != 0u32
+    let op = i.ra
+    let bits = 8u64 << i.shift.to_u64()
+    let long = op < 12u8 && (op & 2u8) != 0u8
+    let dst = if long { bits * 2u64 } else { bits }
+    let lanes = if long && !scalar { 64u64 / bits } else { vector_count(i, bits) }
+    let base = if long && i.is_64 && !scalar { lanes } else { 0u64 }
+    let out = LaneResult { lo: 0u64, hi: 0u64 }
+    for j in 0..lanes {
+        let x = vlane(st, i.rn, bits, j + base)
+        let y = vlane(st, i.rm, bits, if indexed { i.shift_amt.to_u64() } else { j })
+        let a = sign_extend(x, bits.to_u8()).to_u64()
+        let b = sign_extend(y, bits.to_u8()).to_u64()
+        let d = vlane(st, i.rd, dst, j)
+        let value = 0u64
+        if op >= 12u8 {
+            if u {
+                // SQRDMLAH/SH rounds and saturates only once, after adding
+                // the full product. Work one bit below twice the product
+                // to fit even the signed 32x32 corner case in 64 bits.
+                let accum = sign_extend(d, bits.to_u8()).to_u64() << (bits - 1u64)
+                let total = if op == 13u8 { accum + a * b } else { accum - a * b }
+                value = narrow_lane(total, bits, bits - 1u64, false, true, true, mut local)
+            } else { value = doubled_product(a, b, bits, op == 13u8, mut local) >> bits }
+        } else if (op & 1u8) != 0u8 {
+            let product = doubled_product(a, b, bits, false, mut local)
+            value = if op == 11u8 { product } else { sat_add(d, product, dst, false, op == 7u8, mut local) }
+        } else {
+            let product = if u { x * y } else { a * b }
+            value = if op >= 8u8 { product } else if op >= 4u8 { d - product } else { d + product }
+        }
+        out.put(j, dst, value)
+    }
+    out.store(mut st, i.rd)
+    true
+}
+
+// The 2x8 by 8x2 matrix form stores both vectors as consecutive groups
+// of eight bytes and has a row-major 2x2 32-bit accumulator.
+@overflow(wrap)
+fn vector_dot(mut st: GuestState, i: DecodedInsn) -> bool {
+    let indexed = (i.raw & 0x01000000u32) != 0u32
+    let matrix = !indexed && (i.raw & 0x0000f000u32) == 0x0000a000u32
+    let lanes = if i.is_64 { 4u64 } else { 2u64 }
+    let count = if matrix { 8u64 } else { 4u64 }
+    let out = LaneResult { lo: 0u64, hi: 0u64 }
+    for j in 0..lanes {
+        let left = if matrix { j / 2u64 } else { j }
+        let right = if matrix { j & 1u64 } else if indexed { i.shift_amt.to_u64() } else { j }
+        let accum = vlane(st, i.rd, 32u64, j)
+        for k in 0..count {
+            let a = vlane(st, i.rn, 8u64, left * count + k)
+            let b = vlane(st, i.rm, 8u64, right * count + k)
+            let x = if (i.ra & 1u8) != 0u8 { a } else { sign_extend(a, 8u8).to_u64() }
+            let y = if (i.ra & 2u8) != 0u8 { b } else { sign_extend(b, 8u8).to_u64() }
+            accum = accum + x * y
+        }
+        out.put(j, 32u64, accum)
+    }
+    out.store(mut st, i.rd)
+    true
+}

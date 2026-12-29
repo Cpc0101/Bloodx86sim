@@ -1,0 +1,73 @@
+namespace a64_core
+
+fn decode_bfloat(orig: DecodedInsn) -> DecodedInsn {
+    let i = orig
+    let raw = i.raw
+    if (raw & 0xffe0fc00u32) == 0x6e40ec00u32 { i.ra = 1u8 }
+    else if (raw & 0xbfe0fc00u32) == 0x2e40fc00u32 { i.ra = 0u8 }
+    else if (raw & 0xbfe0fc00u32) == 0x2ec0fc00u32 { i.ra = 2u8 }
+    else if (raw & 0xbfc0f400u32) == 0x0f40f000u32 {
+        i.ra = 0u8
+        i.shift_amt = element_index(raw, false)
+    } else if (raw & 0xbfc0f400u32) == 0x0fc0f000u32 {
+        i.ra = 2u8
+        i.shift_amt = element_index(raw, true)
+        i.rm = i.rm & 15u8
+    } else { return orig }
+    i.op = .NeonBfloat
+    i
+}
+
+// The original BF16 dot and matrix extensions round intermediate results
+// to odd, use default NaNs and flush subnormals independently of FPCR.
+// They do not modify FPSR. BFMLALB/T instead use ordinary single-precision
+// fused arithmetic with the caller's control and status registers.
+fn bf_op(left: u64, right: u64, multiply: bool, mut scratch: CpuLocal) -> u64 {
+    let a = fp_input(left, 32u8, mut scratch)
+    let b = fp_input(right, 32u8, mut scratch)
+    if (a & 0x7fffffffu64) >= 0x7f800000u64 || (b & 0x7fffffffu64) >= 0x7f800000u64 {
+        return fp_binary_lane(a, b, 0u64, 32u8, if multiply { 3u8 } else { 2u8 }, true, false, mut scratch)
+    }
+    let x = fp_unpack(a, 32u8)
+    let y = fp_unpack(b, 32u8)
+    let z = if multiply { fp_product_wide(x, y) } else { fp_add_wide(x, y, 0u8) }
+    if z.exp > 127i64 && z.hi != 0u64 { return if z.negative { 0xff800000u64 } else { 0x7f800000u64 } }
+    fp_encode(z, 32u8, 23u64, 5u8, false, mut scratch)
+}
+
+fn vector_bfloat(mut st: GuestState, i: DecodedInsn, mut local: CpuLocal) -> bool {
+    let indexed = (i.raw & 0x01000000u32) != 0u32
+    let matrix = i.ra == 1u8
+    let long = i.ra == 2u8
+    let count = if i.is_64 || long { 4u64 } else { 2u64 }
+    let index = i.shift_amt.to_u64()
+    let out = LaneResult { lo: 0u64, hi: 0u64 }
+    let scratch = CpuLocal.new()
+    scratch.fpcr = 0x03000000u32
+    for j in 0..count {
+        let d = vlane(st, i.rd, 32u64, j)
+        if long {
+            let offset = j * 2u64 + (if i.is_64 { 1u64 } else { 0u64 })
+            let a = vlane(st, i.rn, 16u64, offset) << 16u64
+            let b = vlane(st, i.rm, 16u64, if indexed { index } else { offset }) << 16u64
+            d = fp_mac(a, b, d, 32u8, mut local)
+        } else {
+            let left = if matrix { (j / 2u64) * 4u64 } else { 2u64 * j }
+            let right = if matrix { (j & 1u64) * 4u64 } else if indexed { 2u64 * index } else { left }
+            let pairs = if matrix { 2u64 } else { 1u64 }
+            for k in 0..pairs {
+                let n = left + 2u64 * k
+                let m = right + 2u64 * k
+                let x = bf_op(vlane(st, i.rn, 16u64, n) << 16u64,
+                    vlane(st, i.rm, 16u64, m) << 16u64, true, mut scratch)
+                let y = bf_op(vlane(st, i.rn, 16u64, n + 1u64) << 16u64,
+                    vlane(st, i.rm, 16u64, m + 1u64) << 16u64, true, mut scratch)
+                let pair = bf_op(x, y, false, mut scratch)
+                d = bf_op(d, pair, false, mut scratch)
+            }
+        }
+        out.put(j, 32u64, d)
+    }
+    out.store(mut st, i.rd)
+    true
+}

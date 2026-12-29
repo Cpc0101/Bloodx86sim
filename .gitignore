@@ -2,3 +2,5 @@ target/
 *.baot
 *.tmp.*
 .blood/
+__pycache__/
+/external/x86sim/

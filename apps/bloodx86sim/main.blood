@@ -5,7 +5,7 @@ namespace bloodx86sim
 //   bloodx86sim check       - Host Linux capability check (CPU, RAM, Darling, mtlvk, KSM)
 //   bloodx86sim bench       - Real end-to-end speed (Tier-0 Interp vs Tier-1 x86-64 JIT vs Tier-2 AOT) & memory trim benchmarks
 //   bloodx86sim pool [GB]   - Multi-instance 40+ iPhone RAM capacity planner with shared .baot slab
-//   bloodx86sim plan <UDID> - Print isolated Darling + metal2vulkan launch plan for a simulator
+//   bloodx86sim plan DEVICE - Print the backend argv for checking and starting a simulator
 
 fn enc_movz64(rd: u32, imm16: u32, hw: u32) -> u32 {
     0xd2800000u32 | ((hw & 3u32) << 21u32) | ((imm16 & 0xffffu32) << 5u32) | (rd & 31u32)
@@ -56,7 +56,7 @@ fn write_line(s: str) needs { std.sys.Stdio } {
 
 fn cmd_info() needs { std.sys.Stdio } {
     write_line("Bloodx86sim v0.1.0 -- Ultra-Fast, Low-Memory ARM64 Apple Simulator Engine in Blood")
-    write_line("  Codegen version : 0x00010001 (100% PIC x86-64, zero absolute host pointers)")
+    write_line("  Codegen version : 0x00010006 (100% PIC x86-64, zero absolute host pointers)")
     write_line("  GuestState size : 896 bytes (128-byte aligned, C ABI compatible)")
     write_line("  Execution tiers : Tier-2 Shared .baot AOT -> Tier-0 Cold Interp -> Tier-1 x86-64 JIT")
     write_line("  Memory defenses : MAP_NORESERVE slab, 256 KiB trimmable FastDispatch, MADV_DONTNEED, KSM, Jetsam")
@@ -99,21 +99,6 @@ fn cmd_check() needs { std.sys.Stdio, std.sys.Fs } {
         if lines.len() > 0u64 {
             write_line("  [info] ${lines[0u64]}")
         }
-    }
-}
-
-fn cmd_plan(udid: str) needs { std.sys.Stdio } {
-    let cfg = sim_ctl.SimConfig.default()
-    let dev = sim_ctl.make_device_instance(cfg, udid, "iPhone17,1", "24B8117", 1u32)
-    let plan = sim_ctl.build_backend_plan(cfg, dev)
-    write_line("Device Launch Plan (${dev.udid} / ${dev.model_id}):")
-    write_line("  Darling prefix : ${dev.darling_prefix}")
-    write_line("  Shared AOT     : ${dev.aot_image_path}")
-    write_line("  cgroup scope   : ${dev.cgroup_scope}")
-    write_line("  mtlvk command  : ${plan.mtlvk_cmd}")
-    write_line("  darling cmd    : ${plan.darling_cmd}")
-    for kv in plan.env_pairs {
-        write_line("  env ${kv.0}=${kv.1}")
     }
 }
 
@@ -208,7 +193,7 @@ fn cmd_bench() needs { std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitEx
     write_line("   Scan time    : ${(m1 - m0) / 1000u64} us (motion=${motion} permille, 0 heap allocs)")
 }
 
-fn cmd_run_macho(arg: str) needs { std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
+fn cmd_run_macho(arg: str, mode: str, file: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
     let raw_bytes: Vec<u8> = if arg == "--demo" {
         write_line("Running built-in ARM64 Darwin Mach-O demo on Bloodx86sim x86-64 JIT...")
         sim_ctl.build_demo_darwin_macho().into_vec()
@@ -219,24 +204,66 @@ fn cmd_run_macho(arg: str) needs { std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x
         } catch {
             _ => {
                 write_line("error: failed to read Mach-O file: ${arg}")
+                std.sys.Process.exit(1u8)
                 return
             }
         }
     }
 
+    if (mode != "" && mode != "--profile" && mode != "--aot") || (mode != "" && (file == "" || file == arg)) {
+        write_line("run-macho FILE [--profile FILE.live | --aot FILE.baot]")
+        std.sys.Process.exit(2u8)
+        return
+    }
+    let trace = std.bytes.Bytes.with_capacity(0u64)
+    let cache = if mode == "--aot" { file.clone() } else { "" }
     let res_pair = try {
-        sim_ctl.run_macho_bytes(raw_bytes, 0u32, true)?
+        sim_ctl.run_macho_cached(raw_bytes, 0u32, true, cache, mode == "--profile", mut trace)?
     } catch {
         _ => {
-            write_line("error: failed to parse or execute ARM64 Mach-O")
+            write_line("error: failed to load Mach-O, execute code or validate cache")
+            std.sys.Process.exit(1u8)
             return
         }
     }
     let res = res_pair.0
-    write_line("Mach-O exited: code=${res.exit_code}, blocks=${res.blocks_executed}, xnu_syscalls=${res.syscalls_handled}, jit_compiles=${res.jit_compiles}")
+    write_line("Mach-O exited: code=${res.exit_code}, blocks=${res.blocks_executed}, xnu_syscalls=${res.syscalls_handled}, jit_compiles=${res.jit_compiles}, aot_hits=${res.aot_hits}")
+    if res.exit_code != 0i32 {
+        std.sys.Process.exit((res.exit_code & 255i32).to_u8())
+        return
+    }
+    if mode == "--profile" {
+        try { std.sys.Fs.write_atomic(file, trace.view_of())? } catch {
+            _ => {
+                write_line("cannot write profile")
+                std.sys.Process.exit(1u8)
+            }
+        }
+    }
 }
 
-fn cmd_aot(action: str, path: str) needs { std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
+fn cmd_maintain(arg: str, profile: str, output: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if arg == "" || profile == "" || output == "" || arg == output || profile == output {
+        write_line("aot maintain MACHO FILE.live FILE.baot")
+        std.sys.Process.exit(2u8)
+        return
+    }
+    try {
+        let raw = if arg == "--demo" { sim_ctl.build_demo_darwin_macho().into_vec() } else { std.sys.Fs.read(arg)? }
+        let events = std.sys.Fs.read(profile)?
+        let old = std.sys.Fs.read(output) ?? Vec.with_capacity<u8>(0u64)
+        let (image, reused) = sim_ctl.maintain_macho(raw, events, old)?
+        std.sys.Fs.write_atomic(output, image.view_of())?
+        write_line("Updated ${output}, reused=${reused}")
+    } catch {
+        _ => {
+            write_line("cannot update cache, check Mach-O, profile identity and output permissions")
+            std.sys.Process.exit(1u8)
+        }
+    }
+}
+
+fn cmd_aot(action: str, path: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
     let key = x64_jit.compute_cache_key(0x78383673696du64, 0x24b8117u64, 0u64)
     if action == "build" {
         let kernel = build_loop_kernel(50000u32)
@@ -247,10 +274,11 @@ fn cmd_aot(action: str, path: str) needs { std.sys.Stdio, std.sys.Fs, x64_jit.Li
         let img = b.finish()
         let img_len = img.len()
         try {
-            std.sys.Fs.write(path, img.into_vec())?
+            std.sys.Fs.write_atomic(path, img.view_of())?
         } catch {
             _ => {
                 write_line("error: failed to write .baot image to ${path}")
+                std.sys.Process.exit(1u8)
                 return
             }
         }
@@ -261,6 +289,7 @@ fn cmd_aot(action: str, path: str) needs { std.sys.Stdio, std.sys.Fs, x64_jit.Li
         } catch {
             _ => {
                 write_line("error: failed to open/mmap .baot file: ${path}")
+                std.sys.Process.exit(1u8)
                 return
             }
         }
@@ -272,94 +301,109 @@ fn cmd_aot(action: str, path: str) needs { std.sys.Stdio, std.sys.Fs, x64_jit.Li
         write_line("  Code bytes  : ${mapping.header.code_size} bytes (at offset ${mapping.header.code_offset})")
         mapping.destroy()
     } else {
-        write_line("Usage: bloodx86sim aot <build <out.baot> | inspect <file.baot>>")
-    }
-}
-
-fn cmd_rss(pid_str: str) needs { std.sys.Stdio, std.sys.Fs } {
-    let .Some(pm) = sim_ctl.read_linux_proc_mem(pid_str) else {
-        write_line("error: could not read /proc/${pid_str}/statm")
-        return
-    }
-    write_line("Linux /proc/${pid_str}/statm:")
-    write_line("  Total RSS   : ${pm.rss_bytes / 1024u64} KiB")
-    write_line("  Shared      : ${pm.shared_bytes / 1024u64} KiB (page-cache / shared .baot / libs)")
-    write_line("  Private RSS : ${pm.private_bytes / 1024u64} KiB (per-instance memory cost)")
-    let cg = sim_ctl.read_cgroup_memory_current("/sys/fs/cgroup")
-    match cg {
-        .Some(v) => write_line("  cgroup cur  : ${v / (1024u64 * 1024u64)} MiB")
-        .None => {}
-    }
-}
-
-fn cmd_boot(udid: str, do_exec: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    let cfg = sim_ctl.SimConfig.default()
-    let dev = sim_ctl.make_device_instance(cfg, udid, "iPhone17,1", "24B8117", 1u32)
-    if do_exec {
-        let out = sim_ctl.exec_boot_device(cfg, dev)
-        write_line("Exec Boot ${dev.udid}: launched=${out.launched}, state_dir=${out.state_dir_created}")
-        write_line("  Detail      : ${out.detail}")
-        return
-    }
-    let st = sim_ctl.check_boot_readiness(cfg, dev)
-    write_line("Boot Check for ${dev.udid} (${dev.model_id}):")
-    write_line("  Darling     : ${if st.has_darling { "installed" } else { "missing" }}")
-    write_line("  metal2vulkan: ${if st.has_mtlvk { "installed" } else { "missing" }}")
-    write_line("  iOS Runtime : ${if st.has_runtime { "installed" } else { "missing" }}")
-    write_line("  Status      : ${st.message}")
-    if !st.ready {
-        write_line("")
-        cmd_plan(udid)
+        write_line("Usage: bloodx86sim aot build FILE | inspect FILE | images CACHE | maintain MACHO PROFILE OUTPUT")
+        std.sys.Process.exit(2u8)
     }
 }
 
 fn cmd_daemon() needs { std.sys.Stdio, std.sys.Fs } {
-    let d = sim_ctl.GuardianDaemon.new(32u64 * 1024u64 * 1024u64 * 1024u64, 512u64 * 1024u64 * 1024u64, 600u64)
+    let ram = memory_limit()
+    let d = sim_ctl.GuardianDaemon.new(ram, 512u64 * 1024u64 * 1024u64, 600u64)
     let _ = d.register_pid(1u32, 0u32, 600u64, 1000u64)
     let evs = d.tick(1000u64)
     let sum = d.pool.summary()
     write_line("Bloodx86sim Guardian Daemon (single-pass Linux /proc check):")
-    write_line("  Active devices : ${sum.active_devices} / max ${sum.max_recommended_devices} (32 GiB RAM)")
+    write_line("  Active devices : ${sum.active_devices} / max ${sum.max_recommended_devices} (${ram / 1048576u64} MiB available)")
     for ev in evs {
         write_line("  Event          : ${ev}")
     }
 }
 
-pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let sub = std.sys.Env.arg(0u64) ?? "info"
-    if sub == "info" {
+    if control_subcommand(sub) {
+        provide { std.sys.ProcSys } { backend(sub) }
+    } else if sub == "exec" {
+        let host = try {
+            std.path.join(std.path.parent(std.sys.Fs.read_link("/proc/self/exe")?)?, "arm64host")
+        } catch {
+            _ => {
+                write_line("cannot locate arm64host alongside bloodx86sim")
+                std.sys.Process.exit(127u8)
+                return
+            }
+        }
+        run_command(std.sys.command(host), 1u64)
+    } else if sub == "coverage" {
+        cmd_coverage()
+    } else if sub == "frame" {
+        provide { std.sys.ProcSys } { cmd_frame() }
+    } else if sub == "scope" {
+        provide { std.sys.ProcSys } { cmd_scope() }
+    } else if sub == "info" {
         cmd_info()
+    } else if sub == "check" && (std.sys.Env.arg(1u64) is .Some(_)) {
+        provide { std.sys.ProcSys } { backend(sub) }
     } else if sub == "check" {
         cmd_check()
+        provide { x64_jit.LinuxVm } {
+            let d = try { x64_jit.FastDispatch.create(8u32)? } catch { _ => return }
+            write_line(if d.query_mapping() { "  [ok]   PROCMAP_QUERY verified FastDispatch VMA" } else { "  [info] PROCMAP_QUERY unavailable for FastDispatch" })
+            d.destroy()
+        }
     } else if sub == "pool" {
         let gb_str = std.sys.Env.arg(1u64) ?? "32"
-        let gb = std.num.parse_u64(gb_str) ?? 32u64
-        cmd_pool(gb)
+        let gb = std.num.parse_u64(gb_str) ?? 0u64
+        if gb == 0u64 || gb > 1048576u64 { provide { std.sys.ProcSys } { backend(sub) } }
+        else { cmd_pool(gb) }
     } else if sub == "plan" {
-        let udid = std.sys.Env.arg(1u64) ?? "IPHONE-01"
-        cmd_plan(udid)
+        cmd_plan(cli_args(1u64))
     } else if sub == "rss" {
-        let pid = std.sys.Env.arg(1u64) ?? "self"
-        cmd_rss(pid)
+        rss_report(cli_args(1u64))
     } else if sub == "daemon" {
-        cmd_daemon()
-    } else if sub == "boot" {
-        let a1 = std.sys.Env.arg(1u64) ?? "IPHONE-01"
-        if a1 == "--exec" {
-            let udid = std.sys.Env.arg(2u64) ?? "IPHONE-01"
-            cmd_boot(udid, true)
+        if (std.sys.Env.arg(1u64) ?? "") == "run" {
+            provide { sim_ctl.GuardianSys, std.sys.Signals.Live } { guard_program() }
+        } else if (std.sys.Env.arg(1u64) ?? "") == "watch" {
+            watch_devices()
+        } else if std.sys.Env.arg(1u64) is .None {
+            cmd_daemon()
         } else {
-            cmd_boot(a1, false)
+            write_line("daemon watch INTERVAL_MS BUDGET_MiB PID [PID...]")
+            write_line("daemon run INTERVAL_MS BUDGET_MiB [--] PROGRAM [ARGS...]")
+            let action = std.sys.Env.arg(1u64) ?? ""
+            if action != "--help" && action != "-h" && action != "help" { std.sys.Process.exit(2u8) }
         }
+    } else if sub == "boot" {
+        provide { std.sys.ProcSys } { cmd_boot(cli_args(1u64)) }
     } else if sub == "run-macho" {
         let path = std.sys.Env.arg(1u64) ?? "--demo"
         provide { std.Unsafe } {
             provide { x64_jit.LinuxVm, x64_jit.JitExec } {
-                cmd_run_macho(path)
+                cmd_run_macho(path, std.sys.Env.arg(2u64) ?? "", std.sys.Env.arg(3u64) ?? "")
             }
         }
     } else if sub == "aot" {
         let act = std.sys.Env.arg(1u64) ?? "inspect"
+        if act == "version" {
+            write_line("${x64_jit.CODEGEN_VERSION}")
+            return
+        }
+        if act == "cache" || act == "catalog" {
+            cmd_catalog_worker()
+            return
+        }
+        if act == "shard" {
+            cmd_shard()
+            return
+        }
+        if act == "images" {
+            cmd_dyld(std.sys.Env.arg(2u64) ?? "")
+            return
+        }
+        if act == "maintain" {
+            cmd_maintain(std.sys.Env.arg(2u64) ?? "", std.sys.Env.arg(3u64) ?? "", std.sys.Env.arg(4u64) ?? "")
+            return
+        }
         let path = std.sys.Env.arg(2u64) ?? "/tmp/demo.baot"
         provide { std.Unsafe } {
             provide { x64_jit.LinuxVm, x64_jit.JitExec } {
@@ -373,6 +417,15 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } 
             }
         }
     } else {
-        write_line("Usage: bloodx86sim <info | check | bench | run-macho [--demo|FILE] | aot <build|inspect> FILE | rss [self|PID] | daemon | pool [RAM_GB] | plan [UDID] | boot [--exec] [UDID]>")
+        write_line("bloodx86sim COMMAND [ARGS...]")
+        write_line("  info | check [--json] | bench | plan [DEVICE] [--json] | boot [--exec] DEVICE")
+        write_line("  exec FILE [ARGS...] | run-macho [--demo|FILE] [--profile FILE.live | --aot FILE.baot]")
+        write_line("  aot build|inspect|images|maintain|cache|catalog|version [ARGS...]")
+        write_line("  simctl help | xcrun simctl ... | device | runtime | firmware | limits | pool [RAM_GB|ACTION]")
+        write_line("  dev | xcodebuild | xctest | xcresulttool | coverage | ax | inspect | net | flow | walk")
+        write_line("  mcp | serve | hub | frame [--phone DEVICE] info|publish|snapshot|stream|record")
+        write_line("  rss [self|PID] [--tree] [--json] | daemon watch|run | scope --help")
+        write_line("  --phone DEVICE COMMAND ... | upstream [ARGS...]")
+        if sub != "help" && sub != "-h" && sub != "--help" { std.sys.Process.exit(2u8) }
     }
 }

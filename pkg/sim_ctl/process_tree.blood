@@ -1,0 +1,132 @@
+namespace sim_ctl
+
+// The read-only path never requires the signal capability. The supervisor
+// opens a pidfd and proves current ancestry before it may act on a sample.
+@derive(Copy, Eq, Show)
+pub struct ProcessIdentity {
+    pub pid: u32
+    pub parent: u32
+    pub start_ticks: u64
+    pub band: mem_opt.JetsamBand
+}
+
+pub struct TreeSample {
+    pub processes: Vec<mem_opt.SimProc>
+    pub identities: Vec<ProcessIdentity>
+    pub rss_bytes: u64
+    pub shared_bytes: u64
+    pub private_bytes: u64
+}
+
+pub fn parse_identity(text: str) -> Option<ProcessIdentity> {
+    // In /proc/PID/stat, comm can contain spaces, newlines and ')' itself.
+    let bytes: [u8] = text
+    let right = bytes.len
+    while right > 0u64 && bytes[right - 1u64] != 41u8 { right = right - 1u64 }
+    let left = text.find(" (") ?? bytes.len
+    if left + 2u64 >= right || right + 2u64 >= bytes.len { return .None }
+    let pid = std.num.parse_u64(text[0u64..left]) ?? 0u64
+    let state = bytes[right + 1u64]
+    if state == 90u8 || state == 88u8 || pid == 0u64 || pid > 4194304u64 { return .None }
+    let comm = text[(left + 2u64)..(right - 1u64)]
+    let band = if comm == "launchd_sim" || comm == "iosurfaced" || comm == "metalhostd" || comm == "backboardd" {
+        mem_opt.JetsamBand.SystemDaemon
+    } else if comm == "SpringBoard" { mem_opt.JetsamBand.SpringBoard }
+    else if state == 84u8 || state == 116u8 { mem_opt.JetsamBand.SuspendedApp }
+    else if comm.ends_with(".appex") { mem_opt.JetsamBand.IdleExtension }
+    else { mem_opt.JetsamBand.BackgroundApp }
+    let begin = right + 3u64
+    let parent = 0u64
+    let ticks = 0u64
+    for field in 4u64..=22u64 {
+        let end = begin
+        while end < bytes.len && bytes[end] != 32u8 { end = end + 1u64 }
+        if begin >= end { return .None }
+        if field == 4u64 { parent = std.num.parse_u64(text[begin..end]) ?? 0u64 }
+        if field == 22u64 { ticks = std.num.parse_u64(text[begin..end]) ?? 0u64 }
+        begin = end + 1u64
+    }
+    if parent > 4194304u64 || ticks == 0u64 { return .None }
+    .Some(ProcessIdentity { pid: pid.to_u32(), parent: parent.to_u32(), start_ticks: ticks, band })
+}
+
+pub fn process_identity(pid: str) -> Option<ProcessIdentity> needs { std.sys.Fs } {
+    if !valid_pid(pid) { return .None }
+    let text = std.sys.Fs.read_text("/proc/${pid}/stat") ?? ""
+    parse_identity(text)
+}
+
+pub fn valid_pid(pid: str) -> bool {
+    if pid == "self" { return true }
+    let parsed = std.num.parse_u64(pid) ?? 0u64
+    parsed > 0u64 && parsed <= 4194304u64
+}
+
+// /proc/PID/task/TID/children is optional on Linux. Read the PPID field
+// for each process once even when the daemon watches multiple roots.
+pub fn process_table() -> Vec<ProcessIdentity> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/proc") ?? Vec.new<std.sys.DirEntry>()
+    let rows = Vec.with_capacity<ProcessIdentity>(entries.len())
+    for entry in entries {
+        if entry.name == "self" || !valid_pid(entry.name) { continue }
+        let .Some(identity) = process_identity(entry.name) else { continue }
+        rows.push(identity)
+    }
+    rows
+}
+
+pub fn process_tree(root: ProcessIdentity, table: Vec<ProcessIdentity>, include_root: bool) -> TreeSample needs { std.sys.Fs } {
+    let sample = TreeSample {
+        processes: Vec.new<mem_opt.SimProc>()
+        identities: Vec.new<ProcessIdentity>()
+        rss_bytes: 0u64
+        shared_bytes: 0u64
+        private_bytes: 0u64
+    }
+    let selected = Map.new<u32, u64>()
+    selected.insert(root.pid, root.start_ticks)
+    let members = Vec.new<ProcessIdentity>()
+    if include_root { members.push(root) }
+    let changed = true
+    while changed {
+        changed = false
+        for row in table {
+            let .Some(parent_ticks) = selected.get_view(row.parent) else { continue }
+            if row.start_ticks < parent_ticks || selected.contains(row.pid) { continue }
+            selected.insert(row.pid, row.start_ticks)
+            members.push(row)
+            changed = true
+        }
+    }
+    for row in members {
+        let pid = "${row.pid}"
+        let .Some(pm) = read_linux_proc_mem(pid) else { continue }
+        let .Some(live) = process_identity(pid) else { continue }
+        if live.start_ticks != row.start_ticks || live.parent != row.parent { continue }
+        sample.processes.push(mem_opt.SimProc {
+            pid: row.pid
+            band: live.band
+            rss_bytes: pm.rss_bytes
+            shared_bytes: pm.shared_bytes
+            private_bytes: pm.private_bytes
+        })
+        sample.identities.push(live)
+        sample.rss_bytes = sample.rss_bytes + pm.rss_bytes
+        sample.shared_bytes = sample.shared_bytes + pm.shared_bytes
+        sample.private_bytes = sample.private_bytes + pm.private_bytes
+    }
+    sample
+}
+
+test "parse Linux process identity with parentheses in comm and ignore zombie" {
+    let rest = " 7 5 4 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654 0"
+    let .Some(id) = parse_identity("9 (test ) name) T${rest}") else {
+        assert false
+        return
+    }
+    assert id.pid == 9u32 && id.parent == 7u32 && id.start_ticks == 987654u64
+    assert id.band == mem_opt.JetsamBand.SuspendedApp
+    assert parse_identity("9 (test) Z${rest}").is_none()
+    assert parse_identity("9 (test) R 7").is_none()
+    assert !valid_pid("1/../self")
+}

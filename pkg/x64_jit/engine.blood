@@ -7,10 +7,12 @@ namespace x64_jit
 //
 // Plus C-ABI @export symbols so Darling / external C++ harnesses can load Bloodx86sim as a cdylib.
 
+@repr(C)
 @derive(Copy, Eq, Show)
 pub struct EngineStats {
     pub aot_hits: u64
     pub jit_hits: u64
+    pub chained_blocks: u64
     pub interp_blocks: u64
     pub jit_compiles: u64
     pub self_loops_compiled: u64
@@ -27,17 +29,35 @@ pub struct JitEngine {
     pub max_block_insns: u32
     // Compact cold-block hit counter (guest_pc -> hits), cleared once promoted or trimmed.
     pub cold_hits: std.Map<u64, u32>
+    // Sparse second level for live slab entries displaced by hash aliases.
+    pub victims: std.Map<u64, u64>
+    pub queue: TranslationQueue
     // Optional pre-loaded AOT slab offset (in-memory) OR file-backed MAP_SHARED .baot mapping
     pub aot_base: u64
     pub aot_len: u64
+    pub catalog: AotCatalog
     pub shared_aot: Option<SharedAotMapping>
     pub aot_loaded_blocks: u64
+    pub fma_enabled: bool
+    // Local PACIMP keys belong to the guest task. They are never part of
+    // guest-accessible registers, a translation job, or a saved AOT image.
+    pac_keys: [u8; 80]
+    pac_len: u64
+    pub local: a64_core.CpuLocal
     pub stats: EngineStats
 }
 
 pub fn JitEngine.create(slab_bytes: u64, dispatch_bits: u32, jit_threshold: u32) -> JitEngine needs { LinuxVm } fails { SlabError } {
     let slab = CodeSlab.create(slab_bytes)?
-    let dispatch = FastDispatch.create(dispatch_bits)?
+    let dispatch = try { FastDispatch.create(dispatch_bits)? } catch {
+        err => {
+            slab.destroy()
+            fail err
+        }
+    }
+    let keys = [0u8; 80]
+    let available = LinuxVm.random(mut keys, 80u64, 0u32) == 80i64
+    if !available { LinuxVm.wipe(mut keys, 80u64) }
     JitEngine {
         slab
         dispatch
@@ -45,13 +65,21 @@ pub fn JitEngine.create(slab_bytes: u64, dispatch_bits: u32, jit_threshold: u32)
         jit_threshold
         max_block_insns: 64u32
         cold_hits: std.Map.new<u64, u32>()
+        victims: std.Map.new<u64, u64>()
+        queue: TranslationQueue.new()
         aot_base: 0u64
         aot_len: 0u64
+        catalog: AotCatalog.empty()
         shared_aot: .None
         aot_loaded_blocks: 0u64
+        fma_enabled: false
+        pac_keys: keys
+        pac_len: if available { 80u64 } else { 0u64 }
+        local: a64_core.CpuLocal.new()
         stats: EngineStats {
             aot_hits: 0u64
             jit_hits: 0u64
+            chained_blocks: 0u64
             interp_blocks: 0u64
             jit_compiles: 0u64
             self_loops_compiled: 0u64
@@ -65,6 +93,8 @@ pub fn JitEngine.create(slab_bytes: u64, dispatch_bits: u32, jit_threshold: u32)
 // Loads a serialized .baot image from a byte slice into the slab and seeds FastDispatch.
 pub fn JitEngine.load_aot(mut e: JitEngine, data: [u8], expected_key: u64) -> u64 needs { LinuxVm, std.Unsafe } fails { AotError } {
     let hdr = parse_aot_header(data, expected_key)?
+    if hdr.code_size > e.slab.capacity || hdr.block_count == 0u64 { fail .SlabFail }
+    try { e.recycle(true)? } catch { _ => fail .SlabFail }
     let code_slice = data[hdr.code_offset..(hdr.code_offset + hdr.code_size)]
     let aot_base = try {
         e.slab.append_code(code_slice)?
@@ -96,12 +126,73 @@ pub fn JitEngine.load_aot(mut e: JitEngine, data: [u8], expected_key: u64) -> u6
 // so 48+ simulator processes share 100% of AOT physical pages in the OS page cache!
 pub fn JitEngine.load_aot_file(mut e: JitEngine, path: str, expected_key: u64) -> u64 needs { LinuxVm, std.Unsafe } fails { AotError } {
     let mapping = SharedAotMapping.open(path, expected_key)?
+    if mapping.header.block_count == 0u64 {
+        mapping.destroy()
+        fail .Truncated
+    }
+    try { e.recycle(true)? } catch { _ => { mapping.destroy(); fail .SlabFail } }
     let loaded = mapping.seed_dispatch(e.dispatch)
     e.aot_base = mapping.base + mapping.header.code_offset
     e.aot_len = mapping.header.code_size
-    e.aot_loaded_blocks = e.aot_loaded_blocks + loaded
+    e.aot_loaded_blocks = loaded
     e.shared_aot = .Some(move mapping)
     loaded
+}
+
+fn JitEngine.enter_chain(mut e: JitEngine, entry: u64, mut st: a64_core.GuestState, mut mem: [u8], budget: u64, pages: [u8], page_table: u64) -> u64 needs { JitExec } {
+    let chain = e.view().chain(entry, budget, page_table, e.local.fpcr)
+    let _ = JitExec.enter(entry, mut st, mut chain)
+    e.local.fpsr = e.local.fpsr | mxcsr_flags(chain.exceptions)
+    let ran = budget - chain.remaining
+    let interpreted = 0u64
+    if st.exit_reason == NEEDS_GUEST_MEMORY {
+        st.exit_reason = a64_core.EXIT_NONE
+        let _ = a64_core.interp_authenticated(mut st, mut mem, e.max_block_insns.to_u64(), pages, mut e.local, e.pac_keys[0u64..e.pac_len])
+        e.stats.interp_blocks = e.stats.interp_blocks + 1u64
+        interpreted = 1u64
+        chain.aot_hits = chain.aot_hits - chain.last_aot
+    }
+    e.stats.chained_blocks = e.stats.chained_blocks + (ran - 1u64)
+    e.stats.aot_hits = e.stats.aot_hits + chain.aot_hits
+    e.stats.jit_hits = e.stats.jit_hits + (ran - chain.aot_hits - interpreted)
+    ran
+}
+
+// Called only between native chains. Remove all reachable code pointers
+// before reusing any slab byte. A capacity rollover retains the read-only
+// AOT file, whereas guest code modification also retires that mapping.
+fn JitEngine.recycle(mut e: JitEngine, discard_aot: bool) needs { LinuxVm } fails { SlabError } {
+    if e.dispatch.trim() == 0u64 { fail .MprotectFailed }
+    if discard_aot {
+        let _ = e.catalog.release()
+        let prev = std.mem.replace(mut e.shared_aot, .None)
+        if move prev is .Some(old) {
+            let mapping = move old
+            mapping.destroy()
+        }
+    }
+    if e.shared_aot is .None {
+        e.aot_base = 0u64
+        e.aot_len = 0u64
+        e.aot_loaded_blocks = 0u64
+    }
+    e.slab.used = 0u64
+    e.stats.code_bytes_used = 0u64
+    e.cold_hits.clear()
+    e.victims.clear()
+    e.queue.epoch = e.queue.epoch + 1u64
+    e.local.invalidate = 0u64
+}
+
+fn JitEngine.sync_icache(mut e: JitEngine, pages: [u8]) needs { LinuxVm } fails { SlabError } {
+    let line = e.local.invalidate
+    if line == 0u64 { return }
+    if line != 0xffffffffffffffffu64 && pages.len > 0u64 &&
+        !a64_core.can_access(pages, line & 0x00ffffffffffffc0u64, 1u64, a64_core.EXEC) {
+        e.local.invalidate = 0u64
+        return
+    }
+    e.recycle(true)?
 }
 
 // Runs guest execution using the 3-tier strategy until halt/svc/brk/fault or block_limit.
@@ -114,27 +205,58 @@ pub fn JitEngine.run(
     mem_base_ptr: u64
     block_limit: u64
 ) -> u64 needs { LinuxVm, JitExec, std.Unsafe } fails { SlabError } {
+    e.run_mapped(mut st, mut mem, mem_base_ptr, block_limit, [], 0u64)?
+}
+
+@overflow(wrap)
+pub fn JitEngine.run_mapped(
+    mut e: JitEngine
+    mut st: a64_core.GuestState
+    mut mem: [u8]
+    mem_base_ptr: u64
+    block_limit: u64
+    pages: [u8]
+    page_table: u64
+) -> u64 needs { LinuxVm, JitExec, std.Unsafe } fails { SlabError } {
     st.exit_reason = a64_core.EXIT_NONE
-    st.mem_base = mem_base_ptr
+    st.mem_base = if pages.len > 0u64 && page_table == 0u64 { 0u64 } else { mem_base_ptr }
     st.mem_size = mem.len
 
     let blocks_run: u64 = 0u64
     while blocks_run < block_limit {
+        if e.local.invalidate != 0u64 { e.sync_icache(pages)? }
         let pc = st.pc
+        if (pc & 3u64) != 0u64 || !a64_core.can_access(pages, pc, 4u64, a64_core.EXEC) ||
+            (pages.len != 0u64 && (pc >= mem.len || mem.len - pc < 4u64)) {
+            st.exit_reason = a64_core.EXIT_FAULT
+            st.exit_imm = pc
+            break
+        }
+        // A protected slice without a raw page table returns to Blood for
+        // every control transfer, retaining the same execute checks.
+        let budget = if pages.len > 0u64 && page_table == 0u64 { 1u64 } else { block_limit - blocks_run }
         // 1. O(1) FastDispatch hit (Tier-2 AOT or Tier-1 JIT)
         let entry = e.dispatch.lookup(pc)
+        if entry == 0u64 {
+            entry = e.victims.get(pc) ?? 0u64
+            if entry != 0u64 { e.cache_entry(pc, entry) }
+        }
+        if entry == 0u64 {
+            if e.shared_aot is .Some(mapping) {
+                entry = mapping.lookup(pc)
+                if entry != 0u64 { e.cache_entry(pc, entry) }
+            }
+        }
+        if entry == 0u64 && e.catalog.stats.ranges != 0u64 {
+            entry = e.catalog.lookup(pc, mem, pages)
+            if entry != 0u64 { e.cache_entry(pc, entry) }
+        }
         if entry != 0u64 {
             let is_aot = e.aot_base != 0u64 && entry >= e.aot_base && entry < e.aot_base + e.aot_len
             if !is_aot && !e.slab.is_exec {
                 e.slab.make_executable()?
             }
-            let _ = JitExec.enter(entry, mut st)
-            if is_aot {
-                e.stats.aot_hits = e.stats.aot_hits + 1u64
-            } else {
-                e.stats.jit_hits = e.stats.jit_hits + 1u64
-            }
-            blocks_run = blocks_run + 1u64
+            blocks_run = blocks_run + e.enter_chain(entry, mut st, mut mem, budget, pages, page_table)
             if st.exit_reason != a64_core.EXIT_NONE {
                 break
             }
@@ -142,10 +264,27 @@ pub fn JitEngine.run(
         }
 
         // 2. Cold-block tiering check (skip compiling 1-shot boot blocks!)
-        let hits: u32 = (e.cold_hits.get(pc) ?? 0u32) + 1u32
-        if hits <= e.jit_threshold {
-            let _ = e.cold_hits.insert(pc, hits)
-            let _ = a64_core.interp_block(mut st, mut mem, e.max_block_insns.to_u64())
+        let hits = e.cold_hits.get(pc) ?? 0u32
+        let interpret = hits == WAIT_FOR_COMPILER
+        if !interpret && hits < e.jit_threshold {
+            let _ = e.cold_hits.insert(pc, hits + 1u32)
+            interpret = true
+        }
+        if !interpret {
+            // Do not allocate an assembler for an instruction which always
+            // goes through the precise interpreter.
+            let op = a64_core.mem_read_u32(mem, pc)
+            interpret = match op {
+                .Some(word) => !is_jit_supported(a64_core.decode(word))
+                .None => true
+            }
+        }
+        if !interpret && e.queue.used < e.queue.limit && e.queue.issue(mem, pc) {
+            let _ = e.cold_hits.insert(pc, WAIT_FOR_COMPILER)
+            interpret = true
+        }
+        if interpret {
+            let _ = a64_core.interp_authenticated(mut st, mut mem, e.max_block_insns.to_u64(), pages, mut e.local, e.pac_keys[0u64..e.pac_len])
             e.stats.interp_blocks = e.stats.interp_blocks + 1u64
             blocks_run = blocks_run + 1u64
             if st.exit_reason != a64_core.EXIT_NONE {
@@ -158,9 +297,12 @@ pub fn JitEngine.run(
         e.asm.clear()
         let cr = compile_block(mem, pc, e.max_block_insns, mut e.asm)
         if cr.ok {
+            if align_up(e.slab.used, 16u64) + e.asm.buf.view_of().len > e.slab.capacity {
+                e.recycle(false)?
+            }
             let host_entry = e.slab.append_code(e.asm.buf.view_of())?
             e.slab.make_executable()?
-            e.dispatch.insert(pc, host_entry)
+            e.cache_entry(pc, host_entry)
             let _ = e.cold_hits.remove(pc)
             e.stats.jit_compiles = e.stats.jit_compiles + 1u64
             if cr.has_self_loop {
@@ -169,15 +311,13 @@ pub fn JitEngine.run(
             e.stats.code_bytes_used = e.slab.used
             e.stats.slab_committed_bytes = e.slab.committed_bytes()
 
-            let _ = JitExec.enter(host_entry, mut st)
-            e.stats.jit_hits = e.stats.jit_hits + 1u64
-            blocks_run = blocks_run + 1u64
+            blocks_run = blocks_run + e.enter_chain(host_entry, mut st, mut mem, budget, pages, page_table)
             if st.exit_reason != a64_core.EXIT_NONE {
                 break
             }
         } else {
             // Unsupported instruction falls back seamlessly to Tier-0 interpreter
-            let _ = a64_core.interp_block(mut st, mut mem, e.max_block_insns.to_u64())
+            let _ = a64_core.interp_authenticated(mut st, mut mem, e.max_block_insns.to_u64(), pages, mut e.local, e.pac_keys[0u64..e.pac_len])
             e.stats.interp_blocks = e.stats.interp_blocks + 1u64
             blocks_run = blocks_run + 1u64
             if st.exit_reason != a64_core.EXIT_NONE {
@@ -185,6 +325,7 @@ pub fn JitEngine.run(
             }
         }
     }
+    if e.local.invalidate != 0u64 { e.sync_icache(pages)? }
     blocks_run
 }
 
@@ -197,13 +338,18 @@ pub fn JitEngine.trim_idle(mut e: JitEngine) -> u64 needs { LinuxVm } {
         .None => 0u64
     }
     e.cold_hits.clear()
-    let total = d_freed + s_freed + a_freed
+    e.victims.clear()
+    let regions = if d_freed != 0u64 { e.catalog.release() } else { 0u64 }
+    let total = d_freed + s_freed + a_freed + regions
     e.stats.trimmed_bytes = e.stats.trimmed_bytes + total
     total
 }
 
 pub fn JitEngine.destroy(mut e: JitEngine) needs { LinuxVm } {
+    LinuxVm.wipe(mut e.pac_keys, 80u64)
+    e.pac_len = 0u64
     e.dispatch.destroy()
+    let _ = e.catalog.release()
     e.slab.destroy()
     let prev = std.mem.replace(mut e.shared_aot, .None)
     match move prev {
@@ -215,7 +361,7 @@ pub fn JitEngine.destroy(mut e: JitEngine) needs { LinuxVm } {
     }
 }
 
-// ---- C-ABI @export runtime symbols (Darling libblood_arm64jit.so cdylib drop-in) ----
+// Blood-specific C ABI. Each operation claims exclusive access to the handle.
 
 @export("bloodx86_key_scheme")
 pub fn export_key_scheme() -> u64 {
@@ -242,7 +388,7 @@ pub fn export_guest_state_size() -> u64 {
 pub fn export_engine_create(slab_bytes: u64, dispatch_bits: u32, jit_threshold: u32) -> u64 {
     provide { LinuxVm } {
         let eng = try { JitEngine.create(slab_bytes, dispatch_bits, jit_threshold)? } catch { _ => return 0u64 }
-        match std.hot.try_box_new(move eng) {
+        match std.hot.try_box_new_shared(move eng) {
             .Ok(h) => h
             .Err(e) => {
                 let ee = move e
@@ -264,6 +410,20 @@ pub fn export_engine_run(handle: u64, mut st: a64_core.GuestState, mut mem: [u8]
     }
     let _ = std.hot.try_box_put(handle, move eng)
     ran
+}
+
+// UTF-8 file path, no terminating NUL. Zero means busy, invalid or empty.
+@export("bloodx86_engine_load_aot")
+pub fn export_load_aot(handle: u64, path: [u8], key: u64) -> u64 {
+    let name = try { std.text.from_utf8_slice(path)? } catch { _ => return 0u64 }
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return 0u64 }
+    let loaded = provide { std.Unsafe } {
+        provide { LinuxVm } {
+            try { eng.load_aot_file(name, key)? } catch { _ => 0u64 }
+        }
+    }
+    let _ = std.hot.try_box_put(handle, move eng)
+    loaded
 }
 
 // Reclaims idle memory (MADV_DONTNEED) for a Darling-hosted engine handle.

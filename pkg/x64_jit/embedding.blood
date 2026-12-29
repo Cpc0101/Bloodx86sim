@@ -1,0 +1,158 @@
+namespace x64_jit
+
+// Two-pass Mach-O ABI. Querying first lets the host reserve a sparse address
+// range at the original __TEXT vmaddr without moving absolute guest pointers.
+@repr(C)
+pub struct MachOInfo {
+    pub text: u64
+    pub span: u64
+    pub entry: u64
+    pub slice_start: u64
+    pub slice_size: u64
+    pub dependencies: u32
+    pub segments: u32
+}
+
+@export("bloodx86_macho_info")
+pub fn export_macho_info(raw: [u8], mut info: MachOInfo) -> i32 {
+    let img = try { a64_core.parse_macho64(raw)? } catch { _ => return -1i32 }
+    let span = try { a64_core.macho_span(img)? } catch { _ => return -1i32 }
+    info.text = img.text_vmaddr
+    info.span = span
+    info.entry = img.text_vmaddr + img.entry_off
+    info.slice_start = img.slice_offset
+    info.slice_size = img.slice_size
+    info.dependencies = img.dylib_count
+    info.segments = img.segments.len().to_u32()
+    1i32
+}
+
+// The caller supplies a guest memory window beginning at __TEXT. This API
+// deliberately refuses to start programs with unresolved dylib dependencies.
+@export("bloodx86_macho_load")
+pub fn export_macho_load(raw: [u8], mut window: [u8], mut pages: [u8]) -> i32 {
+    let img = try { a64_core.parse_macho64(raw)? } catch { _ => return -1i32 }
+    if img.dylib_count != 0u32 { return -2i32 }
+    link_window(img, raw, mut window, mut pages, [])
+}
+
+@export("bloodx86_macho_link")
+pub fn export_macho_link(raw: [u8], mut window: [u8], mut pages: [u8], symbols: [u8]) -> i32 {
+    let img = try { a64_core.parse_macho64(raw)? } catch { _ => return -1i32 }
+    link_window(img, raw, mut window, mut pages, symbols)
+}
+
+fn link_window(img: a64_core.MachOImage, raw: [u8], mut window: [u8], mut pages: [u8], symbols: [u8]) -> i32 {
+    if (img.text_vmaddr & 4095u64) != 0u64 || pages.len < (window.len + 4095u64) / 4096u64 {
+        return -1i32
+    }
+    let _ = try {
+        a64_core.load_linked_macho(img, raw, mut window, 0u64, symbols)?
+    } catch {
+        a64_core.MachOError.NeedsDyld => return -2i32
+        _ => return -1i32
+    }
+    for i in 0..pages.len { pages[i] = 0u8 }
+    for seg in img.segments {
+        if seg.vmaddr < img.text_vmaddr || seg.vmsize == 0u64 { continue }
+        let start = seg.vmaddr - img.text_vmaddr
+        let end = (start + seg.vmsize + 4095u64) >> 12u64
+        for i in (start >> 12u64)..end {
+            pages[i] = pages[i] | (seg.initprot & 7u32).to_u8()
+            if (pages[i] & 6u8) == 6u8 { return -1i32 }
+        }
+    }
+    1i32
+}
+
+// Useful for debuggers, instruction tracing and independent ISA comparisons.
+// Stops after exactly one instruction even on a fused self-loop.
+@export("bloodx86_cpu_step")
+pub fn export_cpu_step(mut st: a64_core.GuestState, mut mem: [u8]) -> u64 {
+    st.exit_reason = a64_core.EXIT_NONE
+    st.mem_size = mem.len
+    a64_core.interp_block(mut st, mut mem, 1u64)
+}
+
+// One byte per 4096-byte page, R=1, W=2, X=4. Native bases must refer to the
+// supplied memory and page slices for the complete duration of this call.
+@export("bloodx86_engine_run_mapped")
+pub fn export_engine_run_mapped(handle: u64, mut st: a64_core.GuestState, mut mem: [u8], mem_base_ptr: u64, pages: [u8], page_table: u64, block_limit: u64) -> u64 {
+    if mem.len == 0u64 || (mem.len & 4095u64) != 0u64 || pages.len != mem.len / 4096u64 { return 0u64 }
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return 0u64 }
+    let ran = provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            try { eng.run_mapped(mut st, mut mem, mem_base_ptr, block_limit, pages, page_table)? } catch { _ => 0u64 }
+        }
+    }
+    let _ = std.hot.try_box_put(handle, move eng)
+    ran
+}
+
+@export("bloodx86_cpu_step_mapped")
+pub fn export_cpu_step_mapped(mut st: a64_core.GuestState, mut mem: [u8], pages: [u8]) -> u64 {
+    if pages.len == 0u64 { return 0u64 }
+    st.exit_reason = a64_core.EXIT_NONE
+    st.mem_size = mem.len
+    a64_core.interp_mapped(mut st, mut mem, 1u64, pages)
+}
+
+@export("bloodx86_macho_key")
+pub fn export_macho_key(raw: [u8], base: u64) -> u64 {
+    macho_cache_key(raw, base)
+}
+
+@export("bloodx86_engine_stats")
+pub fn export_stats(handle: u64, mut out: EngineStats) -> i32 {
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return -1i32 }
+    out = eng.stats
+    let _ = std.hot.try_box_put(handle, move eng)
+    1i32
+}
+
+// Switchable CPU state for a shared translation cache. The scheduler holds
+// the guest memory exclusively for the duration of this bounded dispatch.
+// A zero block budget selects one precise instruction for the debugger.
+@export("bloodx86_engine_run_vcpu")
+pub fn export_engine_run_vcpu(handle: u64, mut st: a64_core.GuestState, mut local: a64_core.CpuLocal,
+    mut mem: [u8], mem_base_ptr: u64, pages: [u8], page_table: u64, blocks: u64) -> u64 {
+    if mem.len == 0u64 || (mem.len & 4095u64) != 0u64 || pages.len != mem.len / 4096u64 { return 0u64 }
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return 0u64 }
+    eng.local = local
+    let ran = provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            if blocks == 0u64 {
+                st.exit_reason = a64_core.EXIT_NONE
+                st.mem_size = mem.len
+                let steps = a64_core.interp_authenticated(mut st, mut mem, 1u64, pages, mut eng.local, eng.pac_keys[0u64..eng.pac_len])
+                try { eng.sync_icache(pages)?; steps } catch { _ => 0u64 }
+            } else {
+                try { eng.run_mapped(mut st, mut mem, mem_base_ptr, blocks, pages, page_table)? } catch { _ => 0u64 }
+            }
+        }
+    }
+    local = eng.local
+    eng.local = a64_core.CpuLocal.new()
+    let _ = std.hot.try_box_put(handle, move eng)
+    ran
+}
+
+@export("bloodx86_engine_invalidate")
+pub fn export_invalidate(handle: u64) -> i32 {
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return -1i32 }
+    let rc = provide { LinuxVm } {
+        try { eng.recycle(true)?; 1i32 } catch { _ => -1i32 }
+    }
+    let _ = std.hot.try_box_put(handle, move eng)
+    rc
+}
+
+// A trusted embedding host may opt in after checking CPU and OS AVX
+// support. Default off keeps the same AOT file usable on baseline x86-64.
+@export("bloodx86_engine_enable_fma")
+pub fn export_fma(handle: u64, enable: i32) -> i32 {
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return -1i32 }
+    eng.fma_enabled = enable != 0i32
+    let _ = std.hot.try_box_put(handle, move eng)
+    1i32
+}

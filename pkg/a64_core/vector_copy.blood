@@ -1,0 +1,198 @@
+namespace a64_core
+
+fn decode_vector(orig: DecodedInsn, rd: u8, rn: u8, rm: u8) -> DecodedInsn {
+    let i = orig
+    let raw = i.raw
+    let scalar = (raw & 0x10000000u32) != 0u32
+    let q = (raw & 0x40000000u32) != 0u32
+    let u = (raw & 0x20000000u32) != 0u32
+    i.is_64 = q
+    i.rd = rd
+    i.rn = rn
+    i.rm = rm
+    if (raw & 0x8f2e0c00u32) == 0x0e200800u32 {
+        let misc = decode_misc_vector(i)
+        if misc.op != .Unknown { return misc }
+    }
+    if (raw & 0x8f000400u32) == 0x0f000000u32 || (raw & 0x8f208400u32) == 0x0e008400u32 {
+        let product = decode_vector_multiply(i)
+        if product.op != .Unknown { return product }
+    }
+    if !scalar {
+        if (raw & 0xe000u32) == 0xe000u32 {
+            let bf = decode_bfloat(i)
+            if bf.op != .Unknown { return bf }
+        }
+        let multiply = decode_fp_multiply(i)
+        if multiply.op != .Unknown { return multiply }
+    }
+    let more = decode_integer_vector(i)
+    if more.op != .Unknown { return more }
+    if (raw & 0x8fe08400u32) == 0x0e000400u32 {
+        if (rm & 15u8) == 0u8 { return orig }
+        let size = if (rm & 1u8) != 0u8 { 0u8 } else if (rm & 2u8) != 0u8 { 1u8 }
+            else if (rm & 4u8) != 0u8 { 2u8 } else { 3u8 }
+        i.shift = size
+        i.shift_amt = rm >> (size + 1u8)
+        i.ra = ((raw >> 11u32) & 15u32).to_u8()
+        if scalar && (u || i.ra != 0u8) { return orig }
+        if u && !q { return orig }
+        if !u {
+            let valid = match i.ra {
+                0u8 | 1u8 => q || size != 3u8
+                3u8 => q
+                5u8 => size < (if q { 3u8 } else { 2u8 })
+                7u8 => q == (size == 3u8)
+                _ => false
+            }
+            if !valid { return orig }
+        }
+        i.op = .NeonCopy
+        return i
+    }
+    if (raw & 0x9ff80400u32) == 0x0f000400u32 {
+        let high = (raw & 0xf000u32) == 0xf000u32
+        if ((raw & 0x800u32) != 0u32 && (!high || u)) || (high && u && !q) { return orig }
+        i.op = .NeonImmediate
+        return i
+    }
+    // Floating-point vector by indexed element. H:L:M selects one of
+    // eight half-precision lanes. S and D forms repurpose M as Rm[4].
+    if (raw & 0x8f003400u32) == 0x0f001000u32 {
+        let op = (raw >> 12u32) & 15u32
+        let size = (raw >> 22u32) & 3u32
+        if size == 1u32 || op == 13u32 || (op != 9u32 && u) { return orig }
+        let h = (raw >> 11u32) & 1u32
+        let l = (raw >> 21u32) & 1u32
+        if size == 3u32 && (!q || l != 0u32) { return orig }
+        i.shift = if size == 0u32 { 16u8 } else if size == 2u32 { 32u8 } else { 64u8 }
+        let hl = (h << 1u32) | l
+        i.shift_amt = if size == 0u32 { ((hl << 1u32) | ((raw >> 20u32) & 1u32)).to_u8() }
+            else if size == 2u32 { hl.to_u8() } else { h.to_u8() }
+        if size == 0u32 { i.rm = rm & 15u8 }
+        i.ra = if op == 9u32 { 3u8 } else { 1u8 }
+        i.op = .NeonFp
+        return i
+    }
+    let half3 = (raw & 0x8f60c400u32) == 0x0e400400u32
+    let half2 = (raw & 0x8f7e0c00u32) == 0x0e780800u32
+    let reduction = (raw & 0x8f3f0c00u32) == 0x0e300800u32
+    let half = half3 || half2 || (reduction && !u)
+    let sz = (raw & 0x00400000u32) != 0u32
+    i.shift = if half { 16u8 } else if sz { 64u8 } else { 32u8 }
+    if !q && i.shift == 64u8 { return orig }
+    let opcode = ((raw >> 12u32) & 15u32).to_u8()
+    let alt = (raw & 0x800000u32) != 0u32
+    if half3 || (raw & 0x8f20c400u32) == 0x0e20c400u32 {
+        let op = ((raw >> 11u32) & 7u32).to_u8()
+        // Scalar ADD, MUL, DIV, extrema and FMA live in separate FP
+        // classes. Their vector encodings do not acquire scalar forms
+        // by setting bit 28. FMULX, FABD and estimate steps do.
+        let valid = match op {
+            0u8 | 6u8 => !scalar
+            1u8 => !scalar && !u
+            2u8 => !scalar || (u && alt)
+            3u8 => !alt && (!scalar || !u)
+            4u8 => u || !alt
+            5u8 => u
+            _ => !u || (!alt && !scalar)
+        }
+        if !valid { return orig }
+        i.ra = op
+        i.op = .NeonFp
+    } else if half2 || (raw & 0x8f3e0c00u32) == 0x0e200800u32 {
+        let one = (raw & 0x10000u32) != 0u32
+        if !one && (!alt || opcode < 12u8 || (opcode == 14u8 && u) || (opcode == 15u8 && scalar)) {
+            return orig
+        }
+        if one && (opcode < 8u8 || (scalar && opcode < 10u8) || opcode == 14u8 ||
+            (opcode == 15u8 && (!alt || scalar == u)) || (opcode == 12u8 && alt) ||
+            (opcode == 8u8 && alt && u)) { return orig }
+        i.ra = opcode
+        i.op = .NeonFpUnary
+    } else if reduction && (opcode == 12u8 || opcode == 15u8 || (opcode == 13u8 && scalar)) {
+        if (!u && sz) || (!scalar && u && (!q || sz)) || (opcode == 13u8 && alt) { return orig }
+        i.ra = opcode
+        i.op = .NeonFpReduce
+    }
+    i
+}
+
+@inline(always)
+@overflow(wrap)
+fn broadcast(value: u64, bits: u64) -> u64 {
+    value * (0xffffffffffffffffu64 / lane_mask(bits))
+}
+
+// Read the source before changing any destination lane. INS permits
+// overlapping operands, including copies within a single vector.
+@overflow(wrap)
+fn vector_copy(mut st: GuestState, i: DecodedInsn) -> bool {
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let insert = (i.raw & 0x20000000u32) != 0u32
+    let bits = 8u64 << i.shift.to_u64()
+    let n = i.rn.to_u64()
+    let d = i.rd.to_u64()
+    let index = i.shift_amt.to_u64()
+    let src = if insert { (i.ra >> i.shift).to_u64() } else { index }
+    let value = if !insert && (i.ra == 1u8 || i.ra == 3u8) {
+        st.get_x(i.rn) & lane_mask(bits)
+    } else { lane_bits(st.v_lo[n], st.v_hi[n], bits, src) }
+    if insert || i.ra == 3u8 {
+        if !i.is_64 { return false }
+        let offset = index * bits
+        let shift = offset & 63u64
+        let mask = (lane_mask(bits) << shift) ^ 0xffffffffffffffffu64
+        if offset < 64u64 { st.v_lo[d] = (st.v_lo[d] & mask) | (value << shift) }
+        else { st.v_hi[d] = (st.v_hi[d] & mask) | (value << shift) }
+    } else if i.ra == 0u8 || i.ra == 1u8 {
+        if !i.is_64 && bits == 64u64 { return false }
+        let part = if scalar { value } else { broadcast(value, bits) }
+        st.v_lo[d] = part
+        st.v_hi[d] = if scalar || !i.is_64 { 0u64 } else { part }
+    } else if i.ra == 5u8 || i.ra == 7u8 {
+        if i.ra == 5u8 && (bits == 64u64 || (!i.is_64 && bits == 32u64)) { return false }
+        if i.ra == 7u8 && i.is_64 != (bits == 64u64) { return false }
+        let v = if i.ra == 5u8 { sign_extend(value, bits.to_u8()).to_u64() } else { value }
+        st.set_x(i.rd, if i.is_64 { v } else { v & 0xffffffffu64 })
+    } else { return false }
+    true
+}
+
+pub fn vector_immediate(mut st: GuestState, i: DecodedInsn) -> bool {
+    let raw = i.raw
+    let inv = (raw & 0x20000000u32) != 0u32
+    let cmode = ((raw >> 12u32) & 15u32).to_u64()
+    let o2 = (raw & 0x800u32) != 0u32
+    let imm = (((raw >> 11u32) & 224u32) | ((raw >> 5u32) & 31u32)).to_u64()
+    let d = i.rd.to_u64()
+    if o2 && (cmode != 15u64 || inv) { return false }
+    let v = 0u64
+    if cmode < 8u64 {
+        v = broadcast(imm << ((cmode >> 1u64) * 8u64), 32u64)
+    } else if cmode < 12u64 {
+        v = broadcast(imm << ((cmode & 2u64) * 4u64), 16u64)
+    } else if cmode < 14u64 {
+        let shift = if cmode == 12u64 { 8u64 } else { 16u64 }
+        v = broadcast((imm << shift) | lane_mask(shift), 32u64)
+    } else if cmode == 14u64 {
+        if inv {
+            for j in 0..8u64 {
+                if ((imm >> j) & 1u64) != 0u64 { v = v | (255u64 << (j * 8u64)) }
+            }
+        } else { v = broadcast(imm, 8u64) }
+    } else {
+        if inv && !i.is_64 { return false }
+        let w = if o2 { 16u8 } else if inv { 64u8 } else { 32u8 }
+        v = broadcast(fp_imm(imm, w), w.to_u64())
+    }
+    if cmode < 14u64 && inv { v = v ^ 0xffffffffffffffffu64 }
+    if cmode < 12u64 && (cmode & 1u64) != 0u64 {
+        st.v_lo[d] = if inv { st.v_lo[d] & v } else { st.v_lo[d] | v }
+        st.v_hi[d] = if !i.is_64 { 0u64 } else if inv { st.v_hi[d] & v } else { st.v_hi[d] | v }
+    } else {
+        st.v_lo[d] = v
+        st.v_hi[d] = if i.is_64 { v } else { 0u64 }
+    }
+    true
+}
