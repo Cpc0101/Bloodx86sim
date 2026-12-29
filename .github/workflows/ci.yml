@@ -10,8 +10,10 @@ jobs:
   build-and-test:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout Bloodx86sim
-        uses: actions/checkout@v4
+      - name: Checkout Bloodx86sim (SHA-256 native)
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME:-main}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git checkout "${GITHUB_SHA}"
 
       - name: Install Clang
         run: |
@@ -29,4 +31,5 @@ jobs:
           make all
           ./target/bloodx86sim info
           ./target/bloodx86sim run-macho --demo
+          ./target/bloodx86sim daemon
           ./target/bloodx86sim bench
