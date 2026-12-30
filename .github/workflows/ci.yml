@@ -24,6 +24,7 @@ jobs:
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_TOOLCHAIN_AUTO=1" >> "$GITHUB_ENV"
           "$HOME/.blood/bin/blood" --version
 
       - name: Check, Test, Build, and C-ABI Harness
@@ -31,5 +32,6 @@ jobs:
           make all
           ./target/bloodx86sim info
           ./target/bloodx86sim run-macho --demo
+          ./target/bloodx86sim run-apk --demo
           ./target/bloodx86sim daemon
           ./target/bloodx86sim bench
