@@ -432,7 +432,7 @@ fn cmd_run_dex(arg: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
     write_line("DEX v0${hdr.version_num} executed: returned=${res.returned}, ret_val=${res.ret_val}, dalvik_ops=${res.insns_executed}, aosp_shims=${res.shim_calls}")
 }
 
-fn cmd_inspect_apk(arg: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+fn cmd_inspect_apk(arg: str, as_json: bool) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
     let raw_bytes: Vec<u8> = if arg == "--demo" {
         android_rt.build_demo_apk().into_vec()
     } else {
@@ -454,6 +454,42 @@ fn cmd_inspect_apk(arg: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs 
             std.sys.Process.exit(1u8)
             return
         }
+    }
+    if as_json {
+        let perms = Vec.new<str>()
+        for p in sum.manifest.permissions { perms.push(p.clone()) }
+        let acts = Vec.new<str>()
+        for a in sum.manifest.activities { acts.push(a.clone()) }
+        let meths = Vec.new<str>()
+        for m in sum.defined_methods { meths.push("${m.class_desc}->${m.name}") }
+        let libs = Vec.new<str>()
+        for l in sum.arm64_libs { libs.push(l.clone()) }
+        let jnis = Vec.new<str>()
+        for s in sum.exported_jni_symbols { jnis.push(s.clone()) }
+        let report = ApkInspectJson {
+            total_entries: sum.total_entries,
+            has_manifest: sum.has_manifest,
+            has_binary_axml: sum.has_binary_axml,
+            package: sum.manifest.package_name.clone(),
+            version_name: sum.manifest.version_name.clone(),
+            version_code: sum.manifest.version_code.to_u64(),
+            min_sdk: sum.manifest.min_sdk.to_u64(),
+            target_sdk: sum.manifest.target_sdk.to_u64(),
+            main_activity: sum.manifest.main_activity.clone(),
+            permissions: move perms,
+            activities: move acts,
+            dex_count: sum.dex_count,
+            dex_version: sum.dex_version.to_u64(),
+            dex_classes: sum.dex_classes.to_u64(),
+            dex_methods: sum.dex_methods.to_u64(),
+            methods: move meths,
+            arm64_libs: move libs,
+            jni_symbols: move jnis,
+            relocations: sum.relocations_applied,
+            cross_lib: sum.cross_lib_relocs,
+        }
+        write_line(std.json.encode(report))
+        return
     }
     write_line("Bloodx86sim APK Inspection:")
     write_line("  ZIP entries        : ${sum.total_entries}")
@@ -481,12 +517,59 @@ fn cmd_inspect_apk(arg: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs 
     }
 }
 
-fn cmd_run_apk(arg: str, method: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
+@derive(std.Json)
+struct ApkInspectJson {
+    total_entries: u64
+    has_manifest: bool
+    has_binary_axml: bool
+    package: str
+    version_name: str
+    version_code: u64
+    min_sdk: u64
+    target_sdk: u64
+    main_activity: str
+    permissions: Vec<str>
+    activities: Vec<str>
+    dex_count: u64
+    dex_version: u64
+    dex_classes: u64
+    dex_methods: u64
+    methods: Vec<str>
+    arm64_libs: Vec<str>
+    jni_symbols: Vec<str>
+    relocations: u64
+    cross_lib: u64
+}
+
+@derive(std.Json)
+struct ApkRunJson {
+    package: str
+    entry_class: str
+    entry_method: str
+    returned: bool
+    ret_val: i64
+    dalvik_ops: u64
+    jni_calls: u64
+    jni_env_callbacks: u64
+    aosp_shims: u64
+    native_arm64_insns: u64
+    jit_compiles: u64
+    self_loops: u64
+    relocations: u64
+    cross_lib: u64
+    ctors: u64
+    slab_committed_bytes: u64
+    elapsed_us: u64
+}
+
+fn cmd_run_apk(arg: str, method: str, as_json: bool) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
     let raw_bytes: Vec<u8> = if arg == "--demo" {
-        write_line("Running built-in Android APK (ZIP+DEFLATE -> AXML -> classes.dex -> JNI -> ARM64 .so on x64_jit)...")
+        if !as_json {
+            write_line("Running built-in Android APK (ZIP+DEFLATE -> AXML -> classes.dex -> JNI -> ARM64 .so on x64_jit)...")
+        }
         android_rt.build_demo_apk().into_vec()
     } else {
-        write_line("Loading Android APK: ${arg}")
+        if !as_json { write_line("Loading Android APK: ${arg}") }
         try {
             std.sys.Fs.read(arg)?
         } catch {
@@ -497,6 +580,7 @@ fn cmd_run_apk(arg: str, method: str) needs { std.sys.Process, std.sys.Stdio, st
             }
         }
     }
+    let t0 = std.perf.now_ns()
     let res = try {
         android_rt.run_apk_bytes(raw_bytes, method)?
     } catch {
@@ -505,6 +589,31 @@ fn cmd_run_apk(arg: str, method: str) needs { std.sys.Process, std.sys.Stdio, st
             std.sys.Process.exit(1u8)
             return
         }
+    }
+    let t1 = std.perf.now_ns()
+    let elapsed_us = if t1 > t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    if as_json {
+        let report = ApkRunJson {
+            package: res.package_name.clone(),
+            entry_class: res.entry_class.clone(),
+            entry_method: res.entry_method.clone(),
+            returned: res.returned,
+            ret_val: res.ret_val.to_i64(),
+            dalvik_ops: res.dalvik_ops,
+            jni_calls: res.jni_calls,
+            jni_env_callbacks: res.jni_env_callbacks,
+            aosp_shims: res.aosp_shims,
+            native_arm64_insns: res.native_arm64_insns,
+            jit_compiles: res.jit_compiles,
+            self_loops: res.self_loops_compiled,
+            relocations: res.relocations_applied,
+            cross_lib: res.cross_lib_relocs,
+            ctors: res.init_calls_run,
+            slab_committed_bytes: res.slab_committed_bytes,
+            elapsed_us: elapsed_us,
+        }
+        write_line(std.json.encode(report))
+        return
     }
     write_line("APK [${res.package_name}] executed ${res.entry_class}->${res.entry_method}: returned=${res.returned}, ret_val=${res.ret_val}")
     write_line("  dalvik_ops=${res.dalvik_ops}, jni_calls=${res.jni_calls}, jni_env_callbacks=${res.jni_env_callbacks}, aosp_shims=${res.aosp_shims}, native_arm64_insns=${res.native_arm64_insns}")
@@ -554,6 +663,20 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         } catch {
             _ => {
                 write_line("cannot locate app_control.py alongside bloodx86sim")
+                std.sys.Process.exit(127u8)
+                return
+            }
+        }
+        let cmd = std.sys.command("python3")
+        cmd.args.push(helper)
+        append_args(mut cmd, cli_args(1u64), 0u64)
+        provide { std.sys.ProcSys } { dispatch(cmd) }
+    } else if sub == "studio" {
+        let helper = try {
+            std.path.join(std.path.parent(std.sys.Fs.read_link("/proc/self/exe")?)?, "studio.py")
+        } catch {
+            _ => {
+                write_line("cannot locate studio.py alongside bloodx86sim")
                 std.sys.Process.exit(127u8)
                 return
             }
@@ -624,15 +747,31 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
     } else if sub == "run-dex" {
         let path = std.sys.Env.arg(1u64) ?? "--demo"
         cmd_run_dex(path)
+    } else if sub == "build-demo-apk" {
+        let out_path = std.sys.Env.arg(1u64) ?? "target/BloodDemo.apk"
+        let apk = android_rt.build_demo_apk()
+        try {
+            std.sys.Fs.write_atomic(out_path, apk.view_of())?
+            write_line("Wrote demo APK: ${out_path} (${apk.len()} bytes)")
+        } catch {
+            _ => {
+                write_line("error: failed to write ${out_path}")
+                std.sys.Process.exit(1u8)
+            }
+        }
     } else if sub == "inspect-apk" {
         let path = std.sys.Env.arg(1u64) ?? "--demo"
-        cmd_inspect_apk(path)
+        let as_json = (std.sys.Env.arg(2u64) ?? "") == "--json"
+        cmd_inspect_apk(path, as_json)
     } else if sub == "run-apk" {
         let path = std.sys.Env.arg(1u64) ?? "--demo"
-        let method = std.sys.Env.arg(2u64) ?? ""
+        let a2 = std.sys.Env.arg(2u64) ?? ""
+        let a3 = std.sys.Env.arg(3u64) ?? ""
+        let as_json = a2 == "--json" || a3 == "--json"
+        let method = if a2 == "--json" { "" } else { a2 }
         provide { std.Unsafe } {
             provide { x64_jit.LinuxVm, x64_jit.JitExec } {
-                cmd_run_apk(path, method)
+                cmd_run_apk(path, method, as_json)
             }
         }
     } else if sub == "aot" {
@@ -675,8 +814,10 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         write_line("  exec [--darling PREFIX] [--runtime-root DIR] [--load-dylib LIB] [--app] FILE [ARGS...]")
         write_line("  app build -o BUNDLE.app|TESTS.xctest SOURCE... [--resources DIR]")
         write_line("  app capture|tree|serve|mcp BUNDLE.app [ARGS...] | app test TESTS.xctest [--host BUNDLE.app]")
+        write_line("  studio [--listen HOST:PORT] [--data-dir DIR]")
         write_line("  run-macho [--demo|FILE] [--profile FILE.live | --aot FILE.baot]")
-        write_line("  run-elf [--demo|FILE] | run-dex [--demo|FILE] | inspect-apk [--demo|FILE] | run-apk [--demo|FILE] [METHOD]")
+        write_line("  run-elf [--demo|FILE] | run-dex [--demo|FILE] | build-demo-apk [OUT.apk]")
+        write_line("  inspect-apk [--demo|FILE] [--json] | run-apk [--demo|FILE] [METHOD] [--json]")
         write_line("  android-pool [RAM_GB] [IOS_COUNT]")
         write_line("  runtime inspect PATH | runtime import PATH [--data X86SIM_DATA] [--no-build-cache]")
         write_line("  aot build|inspect|images|maintain|cache|catalog|version [ARGS...]")

@@ -20,11 +20,16 @@ LICENSE docs/APPS.md docs/RUNTIME.md docs/CONTROL.md docs/DEVELOPMENT.md docs/AR
 target/bloodx86sim target/arm64host target/simfb target/blood_arm64jit.h target/libblood_arm64jit.so
 runtime/arm64host.h runtime/sfbr.h runtime/LZFSE-LICENSE
 target/app_build.py target/app_coverage.py target/app_session.py target/app_control.py target/app_viewer.html target/test_bundle.py
+target/studio.py target/studio.html
 target/guest_app.py target/dyld_aot.py target/runtime_image.py target/simulator_runtime.py
 target/guest/libobjc.A.dylib target/guest/libxpc.dylib target/guest/libsystem_blocks.dylib target/guest/libunwind.dylib
 target/guest/Foundation target/guest/CoreFoundation target/guest/CoreGraphics target/guest/IOSurface
 target/guest/UIKit target/guest/XCTest target/guest/xctest.sim
 target/Tide.app/Tide target/Tide.app/Info.plist target/TideTests.xctest/TideTests target/TideTests.xctest/Info.plist
+target/Controls.app/Controls target/Controls.app/Info.plist
+target/Form.app/Form target/Form.app/Info.plist
+target/Notes.app/Notes target/Notes.app/Info.plist
+target/demo_apks/BloodDemo.apk target/demo_apks/MultiSoJni.apk
 guest/coverage.c guest/errno.h guest/fcntl.h guest/unistd.h guest/spawn.h guest/sys/types.h guest/sys/wait.h
 guest/DejaVu-LICENSE guest/compression.h guest/libSystem.tbd guest/libcompression.tbd guest/guest.h guest/cf.h guest/surface.h
 guest/objc/runtime.h guest/dispatch/dispatch.h guest/xpc/xpc.h guest/Foundation/Foundation.h guest/CoreGraphics/CoreGraphics.h

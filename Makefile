@@ -12,7 +12,7 @@ check:
 test:
 	$(BLOOD) test --engine native
 
-APP_TOOLS := target/app_build.py target/app_coverage.py target/test_bundle.py target/app_control.py target/app_session.py target/app_viewer.html
+APP_TOOLS := target/app_build.py target/app_coverage.py target/test_bundle.py target/app_control.py target/app_session.py target/app_viewer.html target/studio.py target/studio.html
 $(APP_TOOLS) target/dyld_aot.py target/simulator_runtime.py target/runtime_image.py target/guest_app.py: target/%: tools/%
 	mkdir -p target
 	cp $< $@.new
@@ -211,9 +211,16 @@ guest-xctest: build
 app-build-test: app-sdk
 	python3 tests/app_build.py
 
-.PHONY: package package-test
-package: build
+.PHONY: studio-apps package package-test
+studio-apps: build
 	$(MAKE) -C guest test-bundles
+	rm -rf target/Controls.app target/Form.app target/Notes.app
+	./target/bloodx86sim app build -o target/Controls.app tests/guest/controls.m
+	./target/bloodx86sim app build -o target/Form.app tests/guest/form.m
+	./target/bloodx86sim app build -o target/Notes.app tests/guest/navigation.m
+	python3 tools/build_demo_apks.py
+
+package: studio-apps
 	python3 tools/package.py
 
 package-test: package

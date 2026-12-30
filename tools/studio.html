@@ -1,0 +1,838 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bloodx86sim Studio — 多开 iOS & Android 云控台</title>
+<style>
+:root {
+  --bg: #0b0f17;
+  --panel: #121826;
+  --panel2: #182133;
+  --border: #263248;
+  --text: #e6edf7;
+  --muted: #8b9bb8;
+  --accent: #3b82f6;
+  --accent2: #60a5fa;
+  --green: #10b981;
+  --amber: #f59e0b;
+  --red: #ef4444;
+  --purple: #8b5cf6;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--border); background: var(--panel2); border-radius: 7px; padding: 6px 11px; transition: .12s background, .12s border-color; }
+button:hover { background: #22304a; border-color: #3a4d70; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+button.primary:hover { background: #2563eb; }
+button.green { background: rgba(16,185,129,.15); border-color: rgba(16,185,129,.45); color: #6ee7b7; }
+button.green:hover { background: rgba(16,185,129,.25); }
+button.purple { background: rgba(139,92,246,.16); border-color: rgba(139,92,246,.45); color: #c4b5fd; }
+button.purple:hover { background: rgba(139,92,246,.28); }
+button.danger { background: rgba(239,68,68,.12); border-color: rgba(239,68,68,.35); color: #fca5a5; }
+button.sm { padding: 3px 8px; font-size: 12px; border-radius: 5px; }
+
+.app { display: grid; grid-template-rows: 54px 1fr; height: 100vh; }
+.topbar { display: flex; align-items: center; gap: 12px; padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border); }
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 15px; white-space: nowrap; }
+.brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
+.pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+.pill.ios { background: rgba(59,130,246,.14); border-color: rgba(59,130,246,.4); color: #93c5fd; }
+.pill.and { background: rgba(16,185,129,.14); border-color: rgba(16,185,129,.4); color: #6ee7b7; }
+.pill.warn { background: rgba(245,158,11,.14); border-color: rgba(245,158,11,.4); color: #fcd34d; }
+.pill.ok { background: rgba(16,185,129,.16); border-color: rgba(16,185,129,.45); color: #6ee7b7; }
+.spacer { flex: 1; }
+.host-bar { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
+.meter { width: 84px; height: 6px; border-radius: 3px; background: #1e293b; overflow: hidden; }
+.meter > i { display: block; height: 100%; background: linear-gradient(90deg, var(--green), var(--accent)); transition: width .3s; }
+
+.main { display: grid; grid-template-columns: 300px 1fr 320px; min-height: 0; }
+.col { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--panel); }
+.col:last-child { border-right: 0; border-left: 1px solid var(--border); }
+.sec-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 13px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.scroll { overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; }
+
+.card { background: var(--panel2); border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; transition: .12s border-color, .12s background; }
+.card.clickable { cursor: pointer; }
+.card.clickable:hover { border-color: #3e547a; }
+.card.active { border-color: var(--accent); background: rgba(59,130,246,.12); box-shadow: inset 0 0 0 1px rgba(59,130,246,.25); }
+.row { display: flex; align-items: center; gap: 8px; }
+.row.between { justify-content: space-between; }
+.title { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sub { font-size: 11px; color: var(--muted); margin-top: 3px; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.stage { display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding: 12px 18px; background: radial-gradient(circle at 50% 0%, #162036 0%, var(--bg) 68%); overflow-y: auto; min-height: 0; }
+.stage-bar { width: 100%; max-width: 680px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; padding: 8px 12px; background: rgba(18,24,38,.9); border: 1px solid var(--border); border-radius: 10px; }
+
+.bezel { background: #070a10; border: 2px solid #2a364e; border-radius: 28px; padding: 12px; box-shadow: 0 20px 60px rgba(0,0,0,.55); display: flex; flex-direction: column; align-items: center; }
+.notch { width: 88px; height: 14px; background: #141c2c; border-radius: 99px; margin-bottom: 8px; }
+.screen-wrap { position: relative; border-radius: 18px; overflow: hidden; background: #0f172a; line-height: 0; user-select: none; }
+.screen-img { display: block; max-height: calc(100vh - 255px); max-width: 390px; width: auto; height: auto; cursor: pointer; touch-action: none; }
+.screen-tap { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; border: 2px solid var(--accent2); border-radius: 50%; pointer-events: none; animation: ripple .35s ease-out forwards; }
+@keyframes ripple { from { transform: scale(.4); opacity: 1; } to { transform: scale(1.7); opacity: 0; } }
+
+.input-bar { width: 100%; max-width: 440px; display: flex; gap: 6px; margin-top: 10px; }
+.input-bar input { flex: 1; background: var(--panel); border: 1px solid var(--border); border-radius: 7px; padding: 6px 10px; outline: none; }
+.input-bar input:focus { border-color: var(--accent); }
+
+.android-phone { width: 390px; max-width: 100%; min-height: 540px; background: #0d1320; border-radius: 18px; padding: 14px; display: flex; flex-direction: column; gap: 11px; }
+.metrics { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.metric { background: #141d30; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.metric .k { font-size: 11px; color: var(--muted); }
+.metric .v { font-family: var(--mono); font-size: 15px; font-weight: 700; color: #6ee7b7; margin-top: 2px; }
+.logbox { background: #060911; border: 1px solid #1e293b; border-radius: 8px; padding: 8px; font: 11px/1.45 var(--mono); color: #a7f3d0; max-height: 155px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; }
+
+.ctrl-item { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.kv { display: grid; grid-template-columns: 110px 1fr; gap: 4px 8px; font-size: 12px; }
+.kv .k { color: var(--muted); }
+.kv .v { font-family: var(--mono); word-break: break-all; }
+
+.dropzone { position: fixed; inset: 0; background: rgba(11,15,23,.86); backdrop-filter: blur(4px); z-index: 90; display: none; align-items: center; justify-content: center; }
+.dropzone.show { display: flex; }
+.dropzone-box { border: 2px dashed var(--accent2); border-radius: 18px; padding: 44px 56px; text-align: center; background: rgba(24,33,51,.9); }
+
+.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.68); z-index: 80; display: none; align-items: center; justify-content: center; padding: 20px; }
+.modal-bg.show { display: flex; }
+.modal { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; width: 780px; max-width: 96vw; max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 24px 80px rgba(0,0,0,.6); }
+.modal-head { display: flex; align-items: center; justify-content: space-between; padding: 13px 16px; border-bottom: 1px solid var(--border); font-weight: 700; font-size: 14px; }
+.modal-body { padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+pre.code { margin: 0; background: #070b12; border: 1px solid var(--border); border-radius: 8px; padding: 11px; font: 11.5px/1.45 var(--mono); color: #cbd5e1; white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow-y: auto; }
+
+.toast { position: fixed; right: 18px; bottom: 18px; z-index: 99; background: #1e293b; border: 1px solid var(--accent); color: #fff; padding: 10px 14px; border-radius: 9px; font-size: 12.5px; box-shadow: 0 10px 30px rgba(0,0,0,.45); display: none; max-width: 420px; }
+.toast.err { border-color: var(--red); background: #2c1519; }
+.toast.show { display: block; }
+@media (max-width: 1080px) {
+  .main { grid-template-columns: 260px 1fr; }
+  .col:last-child { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>Bloodx86sim Studio</span>
+      <span class="pill ios">iOS ARM64</span>
+      <span class="pill and">Android APK/JNI</span>
+    </div>
+    <div class="host-bar" id="hostBar">
+      <span id="hostRam">RAM: --</span>
+      <div class="meter"><i id="ramBar" style="width:0%"></i></div>
+      <span class="pill ok" id="fleetRss">实例私有内存: 0 MiB</span>
+    </div>
+    <div class="spacer"></div>
+    <input type="file" id="fileInput" accept=".apk,.zip,.ipa,.tgz,.gz" style="display:none">
+    <button class="primary" onclick="document.getElementById('fileInput').click()">＋ 安装 .apk / .app.zip / .ipa</button>
+    <button class="green" onclick="quickMultiLaunch()">⚡ 一键4开多实例</button>
+    <button class="purple" onclick="openSimModal()">🍎 完整 iOS 桌面 (Darling)</button>
+    <button onclick="openBenchModal()">🚀 性能跑分</button>
+  </header>
+
+  <div class="main">
+    <!-- Left Sidebar: Running Fleet + Installed App Library -->
+    <aside class="col">
+      <div class="sec-head">
+        <span>运行中实例 (<b id="instCount">0</b>)</span>
+        <button class="sm" onclick="refreshOverview()">刷新</button>
+      </div>
+      <div class="scroll" style="flex: 0 0 44%;" id="fleetList"></div>
+
+      <div class="sec-head">
+        <span>应用库 (.app / .apk)</span>
+        <button class="sm" onclick="document.getElementById('fileInput').click()">安装</button>
+      </div>
+      <div class="scroll" style="flex: 1;" id="catalogList"></div>
+    </aside>
+
+    <!-- Center Stage -->
+    <main class="stage" id="stage">
+      <div class="stage-bar" id="stageBar">
+        <span class="title" id="activeTitle">请选择或启动一个实例</span>
+        <span class="pill" id="activeMeta">--</span>
+        <div class="spacer"></div>
+        <button class="sm" id="btnBg" style="display:none" onclick="toggleBackground()">后台/前台</button>
+        <button class="sm" id="btnShot" style="display:none" onclick="downloadScreenshot()">保存截图</button>
+        <button class="sm danger" id="btnStop" style="display:none" onclick="stopActive()">关闭实例</button>
+      </div>
+
+      <!-- iOS Live Phone View -->
+      <div id="iosStage" style="display:none; flex-direction:column; align-items:center;">
+        <div class="bezel">
+          <div class="notch"></div>
+          <div class="screen-wrap" id="screenWrap">
+            <img id="screenImg" class="screen-img" alt="iOS Live Screen" draggable="false">
+          </div>
+        </div>
+        <div class="input-bar">
+          <input id="textInput" placeholder="向当前聚焦输入框发送文本 (回车提交)..." onkeydown="if(event.key==='Enter') sendText(true)">
+          <button class="sm primary" onclick="sendText(false)">输入</button>
+          <button class="sm" onclick="sendIosEvent('key',{name:'backspace'})">退格</button>
+          <button class="sm" onclick="sendIosEvent('key',{name:'return'})">回车</button>
+        </div>
+      </div>
+
+      <!-- Android Live Micro-Instance View -->
+      <div id="androidStage" style="display:none; flex-direction:column; align-items:center; width:100%;">
+        <div class="bezel">
+          <div class="notch"></div>
+          <div class="android-phone" id="androidPhone"></div>
+        </div>
+      </div>
+
+      <div id="emptyStage" style="margin-top:80px; color:var(--muted); text-align:center;">
+        <div style="font-size:18px; color:var(--text); margin-bottom:8px;">尚未选中运行中的实例</div>
+        <div>从左侧应用库启动任意 iOS <code>.app</code> 或 Android <code>.apk</code>，或直接拖入安装包。</div>
+      </div>
+    </main>
+
+    <!-- Right Inspector -->
+    <aside class="col">
+      <div class="sec-head">
+        <span id="inspectorTitle">交互控件 & 诊断</span>
+        <span class="pill" id="inspectorBadge">实时</span>
+      </div>
+      <div class="scroll" id="inspectorBody"></div>
+    </aside>
+  </div>
+</div>
+
+<!-- Drag & Drop Overlay -->
+<div class="dropzone" id="dropzone">
+  <div class="dropzone-box">
+    <div style="font-size:22px; font-weight:700; margin-bottom:8px;">释放文件即可安装到 Bloodx86sim</div>
+    <div style="color:var(--muted);">支持 Android <code>.apk</code>、iOS Simulator <code>.app.zip</code> / <code>.tar.gz</code> 及 <code>.ipa</code>（自动解包并校验 Mach-O / AXML / DEX / ARM64 .so）</div>
+  </div>
+</div>
+
+<!-- Benchmark Modal -->
+<div class="modal-bg" id="benchModal" onclick="if(event.target===this) this.classList.remove('show')">
+  <div class="modal">
+    <div class="modal-head">
+      <span>🚀 宿主机实时性能基准测试 (Bloodx86sim Bench)</span>
+      <button class="sm" onclick="document.getElementById('benchModal').classList.remove('show')">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="row between">
+        <span style="color:var(--muted);">在当前云服务器实时运行 Tier-0 解释器 vs Tier-1 x86-64 JIT vs Idle Trim vs 4 KiB 压缩 vs Android Dalvik VM</span>
+        <button class="primary sm" onclick="runBench()">重新跑分</button>
+      </div>
+      <pre class="code" id="benchOutput">准备就绪...</pre>
+    </div>
+  </div>
+</div>
+
+<!-- Full iOS Simulator / Darling Modal -->
+<div class="modal-bg" id="simModal" onclick="if(event.target===this) this.classList.remove('show')">
+  <div class="modal">
+    <div class="modal-head">
+      <span>🍎 完整 iOS 桌面 & 零售 Simulator 运行时 (Darling + x86Sim + Blood JIT)</span>
+      <button class="sm" onclick="document.getElementById('simModal').classList.remove('show')">关闭</button>
+    </div>
+    <div class="modal-body" id="simModalBody">正在检测 Darling / x86Sim / Apple Simulator Runtime 状态...</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+let overview = { host: {}, instances: [], catalog: { ios: [], android: [] } };
+let activeId = null;
+let sse = null;
+let activeIosMeta = { width: 390, height: 844, background: false, seq: 0 };
+let pointerDown = null;
+let busyEvent = false;
+
+function toast(msg, isErr = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = "toast show" + (isErr ? " err" : "");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 4200);
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, opts);
+  const text = await res.text();
+  let data = {};
+  try { data = JSON.parse(text); } catch { data = { error: text }; }
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+function fmtMB(kb) { return (kb / 1024).toFixed(1) + " MiB"; }
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+async function refreshOverview() {
+  try {
+    overview = await api("/api/overview");
+    renderTopbar();
+    renderFleet();
+    renderCatalog();
+    if (!activeId && overview.instances.length > 0) {
+      selectInstance(overview.instances[0].id);
+    } else if (activeId && !overview.instances.some(i => i.id === activeId)) {
+      selectInstance(overview.instances[0] ? overview.instances[0].id : null);
+    } else if (activeId) {
+      const cur = overview.instances.find(i => i.id === activeId);
+      if (cur && cur.kind === "android") renderAndroidStage(cur);
+    }
+  } catch (e) {
+    toast("刷新失败: " + e.message, true);
+  }
+}
+
+function renderTopbar() {
+  const h = overview.host || {};
+  const pct = h.total_mb ? Math.min(100, Math.round((h.used_mb / h.total_mb) * 100)) : 0;
+  document.getElementById("hostRam").textContent = `宿主机 ${h.cpus||0}C · RAM ${h.used_mb||0}/${h.total_mb||0} MiB`;
+  document.getElementById("ramBar").style.width = pct + "%";
+  const privKb = (overview.instances || []).reduce((a, b) => a + ((b.rss && b.rss.private_kb) || 0), 0);
+  document.getElementById("fleetRss").textContent = `${overview.instances.length} 实例总私有内存: ${fmtMB(privKb)}`;
+  document.getElementById("instCount").textContent = overview.instances.length;
+}
+
+function renderFleet() {
+  const el = document.getElementById("fleetList");
+  if (!overview.instances.length) {
+    el.innerHTML = `<div style="color:var(--muted);padding:10px;text-align:center;">暂无运行中实例</div>`;
+    return;
+  }
+  el.innerHTML = overview.instances.map(inst => {
+    const active = inst.id === activeId ? "active" : "";
+    const badge = inst.kind === "ios"
+      ? `<span class="pill ios">iOS</span>`
+      : `<span class="pill and">APK</span>`;
+    const sub = inst.kind === "ios"
+      ? `RSS ${fmtMB(inst.rss.private_kb)} · #${inst.seq} · ${inst.render_ms}ms`
+      : `RSS ${fmtMB(inst.rss.private_kb)} · ${inst.render_ms}ms · ${inst.package||inst.app}`;
+    return `<div class="card clickable ${active}" onclick="selectInstance('${esc(inst.id)}')">
+      <div class="row between">
+        <div class="row" style="min-width:0">${badge}<span class="title">${esc(inst.name)}</span></div>
+        <button class="sm danger" onclick="event.stopPropagation();stopInstance('${esc(inst.id)}')">×</button>
+      </div>
+      <div class="sub">${esc(sub)}</div>
+    </div>`;
+  }).join("");
+}
+
+function renderCatalog() {
+  const el = document.getElementById("catalogList");
+  let html = "";
+  for (const app of (overview.catalog.ios || [])) {
+    const runBadge = app.offline_runnable
+      ? `<span class="pill ok">直跑</span>`
+      : `<span class="pill warn">需 Apple Runtime</span>`;
+    const btn = app.offline_runnable
+      ? `<button class="sm primary" onclick="launchApp('ios','${esc(app.path.split('/').pop())}')">启动</button>`
+      : `<button class="sm" onclick='showIosInspect(${JSON.stringify(app).replace(/'/g,"&#39;")})'>诊断</button>`;
+    html += `<div class="card">
+      <div class="row between">
+        <div class="row" style="min-width:0"><span class="pill ios">iOS</span><span class="title">${esc(app.name)}</span></div>
+        ${btn}
+      </div>
+      <div class="row between" style="margin-top:5px">
+        <span class="sub" style="margin:0">${esc(app.bundle_id)} · v${esc(app.version)}</span>
+        ${runBadge}
+      </div>
+    </div>`;
+  }
+  for (const apk of (overview.catalog.android || [])) {
+    const soCnt = (apk.arm64_libs || []).length;
+    const jniCnt = (apk.jni_symbols || []).length;
+    html += `<div class="card">
+      <div class="row between">
+        <div class="row" style="min-width:0"><span class="pill and">APK</span><span class="title">${esc(apk.filename)}</span></div>
+        <button class="sm green" onclick="launchApp('android','${esc(apk.filename)}')">启动</button>
+      </div>
+      <div class="sub">${esc(apk.package || "dex")} · ${soCnt} .so · ${jniCnt} JNI · ${(apk.size_bytes/1024).toFixed(1)} KB</div>
+    </div>`;
+  }
+  el.innerHTML = html || `<div style="color:var(--muted);padding:10px;">无应用</div>`;
+}
+
+function showIosInspect(app) {
+  const m = app.macho || {};
+  document.getElementById("inspectorTitle").textContent = "Mach-O / Bundle 诊断";
+  document.getElementById("inspectorBadge").textContent = app.offline_runnable ? "可直跑" : "需 Apple Runtime";
+  document.getElementById("inspectorBody").innerHTML = `
+    <div class="card"><div class="kv">
+      <span class="k">名称</span><span class="v">${esc(app.name)}</span>
+      <span class="k">Bundle ID</span><span class="v">${esc(app.bundle_id)}</span>
+      <span class="k">可执行文件</span><span class="v">${esc(app.executable)}</span>
+      <span class="k">架构</span><span class="v">${esc(m.arch)}</span>
+      <span class="k">平台</span><span class="v">${esc(m.platform)}</span>
+      <span class="k">离线直跑</span><span class="v">${app.offline_runnable ? "是 (Bloodx86sim 访客 UIKit)" : "否 (需要 Apple Simulator Runtime + Darling)"}</span>
+    </div></div>
+    <div class="card">
+      <div class="title" style="margin-bottom:6px">缺失的 Apple 系统框架 (${(m.missing_offline_dylibs||[]).length})</div>
+      <pre class="code">${esc((m.missing_offline_dylibs||[]).join("\n") || "无")}</pre>
+    </div>
+    <div class="card">
+      <div class="title" style="margin-bottom:6px">全部依赖 Dylib (${(m.dylibs||[]).length})</div>
+      <pre class="code">${esc((m.dylibs||[]).join("\n") || "无")}</pre>
+    </div>`;
+  toast(`已显示 ${app.name} 的 Mach-O ABI 诊断信息`);
+}
+
+function closeSse() {
+  if (sse) { try { sse.close(); } catch {} sse = null; }
+}
+
+function selectInstance(id) {
+  closeSse();
+  activeId = id;
+  renderFleet();
+  const inst = overview.instances.find(i => i.id === id);
+  const iosEl = document.getElementById("iosStage");
+  const andEl = document.getElementById("androidStage");
+  const empEl = document.getElementById("emptyStage");
+  const btnBg = document.getElementById("btnBg");
+  const btnShot = document.getElementById("btnShot");
+  const btnStop = document.getElementById("btnStop");
+
+  if (!inst) {
+    iosEl.style.display = andEl.style.display = "none";
+    empEl.style.display = "block";
+    btnBg.style.display = btnShot.style.display = btnStop.style.display = "none";
+    document.getElementById("activeTitle").textContent = "请选择或启动一个实例";
+    document.getElementById("activeMeta").textContent = "--";
+    return;
+  }
+  empEl.style.display = "none";
+  btnStop.style.display = "inline-block";
+  document.getElementById("activeTitle").textContent = inst.name;
+
+  if (inst.kind === "ios") {
+    iosEl.style.display = "flex";
+    andEl.style.display = "none";
+    btnBg.style.display = btnShot.style.display = "inline-block";
+    activeIosMeta = { width: inst.width, height: inst.height, background: inst.background, seq: inst.seq };
+    updateIosMetaBar(inst.seq, inst.render_ms, inst.rss, inst.background);
+    // Immediate frame + SSE push stream (zero idle polling!)
+    document.getElementById("screenImg").src = `/api/instances/${inst.id}/frame?t=${Date.now()}`;
+    api(`/api/instances/${inst.id}/tree`).then(t => renderIosInspector(t, inst.rss)).catch(() => {});
+    sse = new EventSource(`/api/instances/${inst.id}/stream`);
+    sse.addEventListener("frame", ev => {
+      try {
+        const d = JSON.parse(ev.data);
+        applyIosFramePayload(d);
+      } catch {}
+    });
+  } else {
+    iosEl.style.display = "none";
+    andEl.style.display = "flex";
+    btnBg.style.display = btnShot.style.display = "none";
+    renderAndroidStage(inst);
+  }
+}
+
+function updateIosMetaBar(seq, renderMs, rss, bg) {
+  const rtxt = rss ? `私有 RSS ${fmtMB(rss.private_kb)}` : "";
+  document.getElementById("activeMeta").textContent =
+    `iOS · 帧 #${seq} · ${renderMs}ms · ${rtxt}${bg ? " · 后台挂起" : " · SSE 实时"}`;
+  document.getElementById("btnBg").textContent = bg ? "切回前台" : "切到后台";
+}
+
+function applyIosFramePayload(d) {
+  if (d.frame_b64 && d.mime) {
+    document.getElementById("screenImg").src = `data:${d.mime};base64,${d.frame_b64}`;
+  }
+  activeIosMeta.width = d.width || activeIosMeta.width;
+  activeIosMeta.height = d.height || activeIosMeta.height;
+  activeIosMeta.background = !!d.background;
+  activeIosMeta.seq = d.seq || activeIosMeta.seq;
+  updateIosMetaBar(d.seq, d.render_ms ?? 0, d.rss, d.background);
+  if (d.tree) renderIosInspector(d.tree, d.rss);
+  // Sync local overview rss/seq
+  const inst = overview.instances.find(i => i.id === activeId);
+  if (inst && d.rss) {
+    inst.rss = d.rss; inst.seq = d.seq; inst.render_ms = d.render_ms ?? inst.render_ms;
+    renderTopbar(); renderFleet();
+  }
+}
+
+function renderIosInspector(tree, rss) {
+  document.getElementById("inspectorTitle").textContent = "iOS 实时控件树 & 内存";
+  const elems = Array.isArray(tree) ? tree : (tree.elements || tree.items || []);
+  document.getElementById("inspectorBadge").textContent = `${elems.length} 个元素`;
+  let html = "";
+  if (rss) {
+    html += `<div class="card"><div class="kv">
+      <span class="k">Private RSS</span><span class="v" style="color:#6ee7b7">${fmtMB(rss.private_kb)}</span>
+      <span class="k">Shared RSS</span><span class="v">${fmtMB(rss.shared_kb)}</span>
+      <span class="k">Total RSS</span><span class="v">${fmtMB(rss.total_kb)}</span>
+      <span class="k">Idle Trim</span><span class="v">2000 ms (MADV_DONTNEED)</span>
+    </div></div>`;
+  }
+  for (const el of elems) {
+    const id = el.id || el.identifier || "";
+    const role = el.role || el.type || el.class || "view";
+    const label = el.label || el.title || el.text || el.value || id || role;
+    const rl = String(role).toLowerCase();
+    const isInteractive = ["button","switch","slider","textfield","tab","cell","control"].some(k => rl.includes(k));
+    if (!isInteractive && !id && !el.text && !el.label) continue;
+    let actionHtml = "";
+    if (rl.includes("slider") && id) {
+      actionHtml = `<input type="range" min="0" max="1" step="0.05" value="0.5" style="width:90px" onchange="sendIosEvent('adjust',{id:'${esc(id)}',position:parseFloat(this.value)})">`;
+    } else if (id && isInteractive) {
+      actionHtml = `<button class="sm primary" onclick="sendIosEvent('press',{id:'${esc(id)}'})">触发</button>`;
+    } else if (el.frame && isInteractive) {
+      const f = el.frame;
+      const cx = Math.round((f.x || 0) + (f.w || f.width || 0) / 2);
+      const cy = Math.round((f.y || 0) + (f.h || f.height || 0) / 2);
+      actionHtml = `<button class="sm primary" onclick="sendIosEvent('tap',{x:${cx},y:${cy}})">点击</button>`;
+    }
+    html += `<div class="ctrl-item">
+      <div class="row between">
+        <span class="title">${esc(label)}</span>
+        <span class="pill">${esc(role)}</span>
+      </div>
+      <div class="row between">
+        <span class="sub" style="margin:0">${esc(id)}${el.value !== undefined && el.value !== "" ? " · val=" + esc(el.value) : ""}</span>
+        ${actionHtml}
+      </div>
+    </div>`;
+  }
+  document.getElementById("inspectorBody").innerHTML = html || `<div style="color:var(--muted)">无可见控件</div>`;
+}
+
+async function sendIosEvent(action, payload = {}) {
+  if (!activeId || busyEvent) return;
+  busyEvent = true;
+  const t0 = performance.now();
+  try {
+    const res = await api(`/api/instances/${activeId}/event`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, ...payload }),
+    });
+    const rtt = Math.round(performance.now() - t0);
+    res.render_ms = `${res.render_ms}ms / RTT ${rtt}ms`;
+    applyIosFramePayload(res);
+  } catch (e) {
+    toast("事件发送失败: " + e.message, true);
+  } finally {
+    busyEvent = false;
+  }
+}
+
+function toggleBackground() {
+  sendIosEvent(activeIosMeta.background ? "foreground" : "background");
+}
+
+async function sendText(withReturn) {
+  const inp = document.getElementById("textInput");
+  const txt = inp.value;
+  inp.value = "";
+  if (txt) await sendIosEvent("type", { text: txt });
+  if (withReturn) await sendIosEvent("key", { name: "return" });
+}
+
+function downloadScreenshot() {
+  if (!activeId) return;
+  const a = document.createElement("a");
+  a.href = `/api/instances/${activeId}/frame?dl=1`;
+  a.download = `${activeId}-screen.png`;
+  a.click();
+}
+
+// Screen click / swipe / wheel -> single-RTT POST /event
+const screenImg = document.getElementById("screenImg");
+function imgCoords(ev) {
+  const r = screenImg.getBoundingClientRect();
+  const x = Math.round(((ev.clientX - r.left) / r.width) * activeIosMeta.width);
+  const y = Math.round(((ev.clientY - r.top) / r.height) * activeIosMeta.height);
+  return {
+    x: Math.max(0, Math.min(activeIosMeta.width - 1, x)),
+    y: Math.max(0, Math.min(activeIosMeta.height - 1, y)),
+    rx: ev.clientX - r.left,
+    ry: ev.clientY - r.top,
+  };
+}
+function showRipple(rx, ry) {
+  const dot = document.createElement("div");
+  dot.className = "screen-tap";
+  dot.style.left = rx + "px";
+  dot.style.top = ry + "px";
+  document.getElementById("screenWrap").appendChild(dot);
+  setTimeout(() => dot.remove(), 380);
+}
+screenImg.addEventListener("pointerdown", ev => {
+  pointerDown = imgCoords(ev);
+  screenImg.setPointerCapture(ev.pointerId);
+});
+screenImg.addEventListener("pointerup", ev => {
+  if (!pointerDown) return;
+  const up = imgCoords(ev);
+  const dist = Math.hypot(up.x - pointerDown.x, up.y - pointerDown.y);
+  showRipple(up.rx, up.ry);
+  if (dist < 10) {
+    sendIosEvent("tap", { x: up.x, y: up.y });
+  } else {
+    sendIosEvent("swipe", { x: pointerDown.x, y: pointerDown.y, x2: up.x, y2: up.y });
+  }
+  pointerDown = null;
+});
+screenImg.addEventListener("wheel", ev => {
+  ev.preventDefault();
+  const p = imgCoords(ev);
+  sendIosEvent("scroll", { x: p.x, y: p.y, dy: ev.deltaY > 0 ? -90 : 90 });
+}, { passive: false });
+
+// Android Micro-Instance rendering
+function renderAndroidStage(inst) {
+  const ins = inst.inspect || {};
+  const run = inst.last_run || {};
+  document.getElementById("activeMeta").textContent =
+    `Android APK · ${ins.package || inst.app} · SDK ${ins.min_sdk||"?"}..${ins.target_sdk||"?"} · ${inst.render_ms}ms`;
+
+  const methods = (ins.methods || []).filter(m => !m.includes("Landroid/"));
+  const methodBtns = (methods.length ? methods : ["main"]).map(m => {
+    const shortName = m.includes("->") ? m.split("->")[1] : m;
+    return `<button class="sm green" onclick="runAndroidMethod('${esc(inst.id)}','${esc(shortName)}')">▶ ${esc(shortName)}()</button>`;
+  }).join("");
+
+  document.getElementById("androidPhone").innerHTML = `
+    <div class="card" style="background:#111b2e">
+      <div class="row between">
+        <span class="title" style="font-size:14px">${esc(ins.package || inst.app)}</span>
+        <span class="pill and">v${esc(ins.version_name || "1.0")}</span>
+      </div>
+      <div class="sub">Activity: ${esc(ins.main_activity || "com.blood.Demo")} · SDK ${ins.min_sdk||0}→${ins.target_sdk||0}</div>
+      <div style="margin-top:6px; display:flex; flex-wrap:wrap; gap:5px;">
+        ${(ins.arm64_libs||[]).map(l => `<span class="pill ios">${esc(l.split('/').pop())}</span>`).join("")}
+        ${(ins.permissions||[]).map(p => `<span class="pill">${esc(p.split('.').pop())}</span>`).join("")}
+      </div>
+    </div>
+    <div>
+      <div style="font-size:11px; color:var(--muted); margin-bottom:5px;">点击触发 DEX 方法 (Dalvik → ARM64 .so JNI → x86-64 JIT):</div>
+      <div style="display:flex; flex-wrap:wrap; gap:6px;">${methodBtns}</div>
+    </div>
+    <div class="metrics">
+      <div class="metric"><div class="k">返回值 (ret_val)</div><div class="v">${esc(run.ret_val ?? "--")}</div></div>
+      <div class="metric"><div class="k">执行耗时</div><div class="v">${esc(run.elapsed_us ?? 0)} μs</div></div>
+      <div class="metric"><div class="k">Dalvik Ops / JNI</div><div class="v">${esc(run.dalvik_ops ?? 0)} / ${esc(run.jni_calls ?? 0)}</div></div>
+      <div class="metric"><div class="k">JNIEnv 回调 / 构造</div><div class="v">${esc(run.jni_env_callbacks ?? 0)} / ${esc(run.ctors ?? 0)}</div></div>
+      <div class="metric"><div class="k">ARM64 指令 / 重定位</div><div class="v">${esc(run.native_arm64_insns ?? 0)} / ${esc(run.relocations ?? 0)}</div></div>
+      <div class="metric"><div class="k">跨 .so 解析 / Slab</div><div class="v">${esc(run.cross_lib ?? 0)} / ${Math.round((run.slab_committed_bytes||0)/1024)} KiB</div></div>
+    </div>
+    <div style="font-size:11px; color:var(--muted);">实时执行日志 (零 Docker / 零 QEMU):</div>
+    <div class="logbox">${esc((inst.logs || []).join("\n") || "暂无日志")}</div>
+  `;
+
+  document.getElementById("inspectorTitle").textContent = "APK 二进制解析详情";
+  document.getElementById("inspectorBadge").textContent = `${(ins.jni_symbols||[]).length} JNI`;
+  document.getElementById("inspectorBody").innerHTML = `
+    <div class="card">
+      <div class="title" style="margin-bottom:6px">导出 JNI 符号</div>
+      <pre class="code">${esc((ins.jni_symbols||[]).join("\n") || "无")}</pre>
+    </div>
+    <div class="card">
+      <div class="title" style="margin-bottom:6px">DEX 类与方法 (${(ins.methods||[]).length})</div>
+      <pre class="code">${esc((ins.methods||[]).join("\n") || "无")}</pre>
+    </div>
+    <div class="card">
+      <div class="title" style="margin-bottom:6px">最近一次 JIT 运行遥测</div>
+      <pre class="code">${esc(JSON.stringify(run, null, 2))}</pre>
+    </div>`;
+}
+
+async function runAndroidMethod(instId, method) {
+  try {
+    const res = await api(`/api/instances/${instId}/run-method`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method }),
+    });
+    if (!res.ok) throw new Error(res.error);
+    toast(`${method}() => ret=${res.result.ret_val} (${res.result.elapsed_us} μs)`);
+    await refreshOverview();
+  } catch (e) {
+    toast("执行失败: " + e.message, true);
+  }
+}
+
+async function launchApp(kind, appName) {
+  try {
+    toast(`正在启动 ${appName}...`);
+    const inst = await api("/api/instances", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind, app: appName }),
+    });
+    await refreshOverview();
+    selectInstance(inst.id);
+    toast(`已启动 ${inst.name} (私有 RSS ${fmtMB(inst.rss.private_kb)})`);
+  } catch (e) {
+    toast("启动失败: " + e.message, true);
+  }
+}
+
+async function stopInstance(id) {
+  try {
+    await api(`/api/instances/${id}`, { method: "DELETE" });
+    if (activeId === id) { closeSse(); activeId = null; }
+    await refreshOverview();
+    toast("已停止实例");
+  } catch (e) {
+    toast("停止失败: " + e.message, true);
+  }
+}
+function stopActive() { if (activeId) stopInstance(activeId); }
+
+async function quickMultiLaunch() {
+  const ios = (overview.catalog.ios || []).filter(a => a.offline_runnable).slice(0, 2);
+  const and = (overview.catalog.android || []).slice(0, 2);
+  toast(`正在并发启动 ${ios.length} 个 iOS + ${and.length} 个 Android 实例...`);
+  const tasks = [
+    ...ios.map(a => api("/api/instances", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ kind:"ios", app: a.path.split("/").pop() }) })),
+    ...and.map(a => api("/api/instances", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ kind:"android", app: a.filename }) })),
+  ];
+  await Promise.allSettled(tasks);
+  await refreshOverview();
+  toast("多实例并发启动完成！查看顶部总私有内存占用。");
+}
+
+// File upload (.apk / .app.zip / .tar.gz / .ipa)
+async function uploadFile(file) {
+  if (!file) return;
+  toast(`正在上传并解析 ${file.name} (${(file.size/1024).toFixed(1)} KB)...`);
+  try {
+    const res = await api("/api/install", {
+      method: "POST",
+      headers: { "X-Filename": encodeURIComponent(file.name) },
+      body: file,
+    });
+    await refreshOverview();
+    if (res.kind === "android") {
+      toast(`已安装 Android APK: ${res.installed_as}，正在启动...`);
+      await launchApp("android", res.installed_as);
+    } else if (res.offline_runnable) {
+      toast(`已安装 iOS Bundle: ${res.installed_as}，正在启动...`);
+      await launchApp("ios", res.installed_as);
+    } else {
+      toast(`已安装 ${res.installed_as} (检测到需要 Apple Simulator Runtime / Darling，右侧已展示 Mach-O 诊断)`, true);
+      showIosInspect(res.app);
+    }
+  } catch (e) {
+    toast("安装失败: " + e.message, true);
+  }
+}
+
+document.getElementById("fileInput").addEventListener("change", ev => {
+  if (ev.target.files && ev.target.files[0]) uploadFile(ev.target.files[0]);
+  ev.target.value = "";
+});
+
+// Global drag & drop
+let dragDepth = 0;
+window.addEventListener("dragenter", e => { e.preventDefault(); dragDepth++; document.getElementById("dropzone").classList.add("show"); });
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("dragleave", () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) document.getElementById("dropzone").classList.remove("show"); });
+window.addEventListener("drop", e => {
+  e.preventDefault(); dragDepth = 0;
+  document.getElementById("dropzone").classList.remove("show");
+  if (e.dataTransfer.files && e.dataTransfer.files[0]) uploadFile(e.dataTransfer.files[0]);
+});
+
+// Benchmark modal
+function openBenchModal() {
+  document.getElementById("benchModal").classList.add("show");
+  runBench();
+}
+async function runBench() {
+  const out = document.getElementById("benchOutput");
+  out.textContent = "正在宿主机运行 Bloodx86sim 原生基准测试（约 1~3 秒）...";
+  try {
+    const res = await api("/api/bench", { method: "POST" });
+    out.textContent = res.output || res.stderr || "完成";
+  } catch (e) {
+    out.textContent = "跑分失败: " + e.message;
+  }
+}
+
+// Full iOS Simulator / Darling modal
+async function openSimModal() {
+  document.getElementById("simModal").classList.add("show");
+  const body = document.getElementById("simModalBody");
+  body.innerHTML = `<div style="color:var(--muted)">正在检测 Darling、Bloodx86sim JIT、VROOOM CPU Vulkan 和 Apple Simulator Runtimes...</div>`;
+  try {
+    const st = await api("/api/simulator/status");
+    const badge = (ok, t, f) => ok ? `<span class="pill ok">${t}</span>` : `<span class="pill warn">${f}</span>`;
+    body.innerHTML = `
+      <div class="card"><div class="kv">
+        <span class="k">x86Sim 后端</span><span class="v">${badge(st.backend_installed, "已安装", "未安装")} ${esc(st.backend_path)}</span>
+        <span class="k">Darling 容器层</span><span class="v">${badge(st.darling_blood_staged, "已就绪", "未安装")} ${esc(st.darling_prefix)}</span>
+        <span class="k">ARM64 JIT 内核</span><span class="v">${badge(st.darling_jit_is_blood, "Bloodx86sim JIT (1.7 MiB)", "兼容 JIT")}</span>
+        <span class="k">图形后端 (GPU)</span><span class="v">${badge(st.vrooom_cpu_vulkan, "mtlvk + VROOOM CPU Vulkan 可用", "未检测")}</span>
+        <span class="k">已安装 iOS Runtime</span><span class="v">${st.runtimes.length ? st.runtimes.map(r=>r.name).join(", ") : "无 (需 ~45 GB 磁盘拉取/解包 Apple iOS 26/27 Runtime)"}</span>
+        <span class="k">服务器剩余磁盘</span><span class="v">root: ${st.disk_root_free_gb} GB · data: ${st.disk_data_free_gb} GB</span>
+      </div></div>
+      <div class="row">
+        <button class="primary sm" onclick="runSimCheck()">运行完整 x86sim check</button>
+        <button class="sm" onclick="runSimctlList()">查看 simctl 设备</button>
+      </div>
+      <div>
+        <div style="font-size:12px; color:var(--muted); margin-bottom:4px;">可用 Apple iOS Simulator Runtime 目录 (x86sim runtime list):</div>
+        <pre class="code" id="simCheckOut">${esc(st.runtimes_output || "暂无输出")}</pre>
+      </div>
+      <div class="card" style="border-color:rgba(245,158,11,.35); background:rgba(245,158,11,.07)">
+        <div class="title" style="color:#fcd34d; margin-bottom:4px;">关于在本机启动完整 Apple iOS SpringBoard 桌面</div>
+        <div style="color:#e2e8f0; font-size:12px;">
+          本机已完成 <b>x86Sim 0.23.0 + Darling + Bloodx86sim JIT + VROOOM CPU Vulkan</b> 全套底层部署。
+          若要进一步下载并解包完整 Apple iOS 26/27 Simulator Runtime（单版本 DMG ~8 GB，解包后 ~30 GB，拉取+解包共需 <b>≥45 GB</b> 磁盘空间），只需在 ≥50 GB 磁盘的机器上执行：
+          <code>x86sim runtime fetch 23A343 &amp;&amp; x86sim device create --model "iPhone 17 Pro" main</code> 即可直接启动完整 iOS 桌面并安装零售 Simulator <code>.app</code>。
+        </div>
+      </div>`;
+  } catch (e) {
+    body.innerHTML = `<div style="color:#fca5a5">检测失败: ${esc(e.message)}</div>`;
+  }
+}
+
+async function runSimCheck() {
+  const out = document.getElementById("simCheckOut");
+  out.textContent = "正在执行 x86sim check...";
+  try {
+    const res = await api("/api/simulator/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "check" }),
+    });
+    out.textContent = (res.stdout || "") + (res.stderr ? "\n" + res.stderr : "");
+  } catch (e) {
+    out.textContent = e.message;
+  }
+}
+async function runSimctlList() {
+  const out = document.getElementById("simCheckOut");
+  out.textContent = "正在执行 simctl list...";
+  try {
+    const res = await api("/api/simulator/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "simctl", args: ["list"] }),
+    });
+    out.textContent = (res.stdout || "") + (res.stderr ? "\n" + res.stderr : "");
+  } catch (e) {
+    out.textContent = e.message;
+  }
+}
+
+// Initial load & gentle host telemetry sync every 5s (frames come via SSE, NOT polling!)
+refreshOverview();
+setInterval(() => {
+  api("/api/overview").then(d => {
+    overview.host = d.host;
+    overview.instances = d.instances;
+    renderTopbar();
+    renderFleet();
+  }).catch(() => {});
+}, 5000);
+</script>
+</body>
+</html>

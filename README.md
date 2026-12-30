@@ -82,6 +82,7 @@ make bench    # 运行 Tier-0 / Tier-1 JIT / MADV_DONTNEED / FrameRing / 冷页�
 ./target/bloodx86sim run-dex --demo             # 直接以零堆分配 Dalvik VM 解析并运行 Android DEX (dex\n035\0)
 ./target/bloodx86sim inspect-apk --demo         # 解包真实 APK (ZIP+DEFLATE) 并查看 AndroidManifest/DEX 类方法与 ARM64 .so JNI 符号
 ./target/bloodx86sim run-apk --demo             # 端到端运行真实 APK：DEFLATE 解压 -> classes.dex Dalvik -> JNI -> ARM64 .so 原生 JIT 执行
+./target/bloodx86sim studio --listen 0.0.0.0:8080 # 启动低延迟多开 iOS/Android 云控台（支持 .apk / .app.zip / .ipa 上传安装、SSE 实时画面、Darling 诊断）
 ./target/bloodx86sim aot build /tmp/demo.baot   # 构建跨进程 MAP_SHARED 共享 PIC .baot 镜像
 ./target/bloodx86sim aot inspect /tmp/demo.baot # 以 MAP_SHARED PROT_READ|PROT_EXEC 校验 .baot 镜像
 ./target/bloodx86sim rss self                   # 查看 Linux /proc/<pid>/statm 共享/私有 RSS 明细
