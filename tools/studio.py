@@ -567,7 +567,7 @@ class ManagedAndroidVmInstance:
 
     def __init__(
         self, inst_id: str, name: str, slot_dir: Path, meta: dict, adb_bin: str, adb_env: dict,
-        idle_pause_s: float = 300.0, auto_wake: bool = False,
+        idle_pause_s: float = 300.0, auto_wake: bool = False, on_wake=None,
     ):
         self.id = inst_id
         self.kind = "android-vm"
@@ -581,6 +581,7 @@ class ManagedAndroidVmInstance:
         self.adb_bin = adb_bin
         self.adb_env = adb_env
         self.idle_pause_s = float(idle_pause_s)
+        self.on_wake = on_wake
         self.width = 360
         self.height = 640
         self.created_at = time.time()
@@ -724,6 +725,11 @@ class ManagedAndroidVmInstance:
     def _ensure_running(self):
         self.last_active = time.monotonic()
         if self.paused or self._qmp_status() != "running":
+            if self.on_wake is not None:
+                try:
+                    self.on_wake(self.id)
+                except Exception:
+                    pass
             self._qmp("cont")
             self.paused = False
             time.sleep(0.12)
@@ -880,10 +886,11 @@ class ManagedAndroidVmInstance:
 
 
 class StudioState:
-    def __init__(self, data_root: Path, android_only: bool = False, idle_pause_s: float = 300.0):
+    def __init__(self, data_root: Path, android_only: bool = False, idle_pause_s: float = 300.0, max_active: int = 0):
         self.data_root = data_root
         self.android_only = android_only
         self.idle_pause_s = idle_pause_s
+        self.max_active = int(max_active)
         self.ios_store = data_root / "ios"
         self.android_store = data_root / "android"
         self.persist_store = data_root / "persist"
@@ -894,6 +901,51 @@ class StudioState:
         self.catalog_ios = {}
         self.catalog_android = {}
         self._seed_builtins()
+
+    def enforce_max_active(self, waking_id: str):
+        if self.max_active <= 0:
+            return
+        with self.lock:
+            active = [
+                inst for inst in self.instances.values()
+                if isinstance(inst, ManagedAndroidVmInstance) and inst.id != waking_id and not inst.paused
+            ]
+        active.sort(key=lambda x: x.last_active)
+        while len(active) >= self.max_active:
+            victim = active.pop(0)
+            try:
+                victim._close_touchd()
+                victim._qmp("stop")
+                victim.paused = True
+            except Exception:
+                pass
+
+    def pool_summary(self) -> dict:
+        vms = [i for i in self.instances.values() if isinstance(i, ManagedAndroidVmInstance)]
+        active_vms = sum(1 for v in vms if not v.paused)
+        paused_vms = len(vms) - active_vms
+        ksm_base = Path("/sys/kernel/mm/ksm")
+        ksm_run = 0
+        ksm_saved_mb = 0.0
+        pages_sharing = 0
+        if ksm_base.is_dir():
+            try:
+                ksm_run = int((ksm_base / "run").read_text().strip())
+                pages_sharing = int((ksm_base / "pages_sharing").read_text().strip())
+                zero_p = int((ksm_base / "ksm_zero_pages").read_text().strip()) if (ksm_base / "ksm_zero_pages").is_file() else 0
+                page_kb = os.sysconf("SC_PAGE_SIZE") // 1024
+                ksm_saved_mb = round(((pages_sharing + zero_p) * page_kb) / 1024.0, 1)
+            except Exception:
+                pass
+        return {
+            "total_vms": len(vms),
+            "active_vms": active_vms,
+            "paused_vms": paused_vms,
+            "max_active": self.max_active,
+            "ksm_run": ksm_run,
+            "ksm_saved_mb": ksm_saved_mb,
+            "pages_sharing": pages_sharing,
+        }
 
     def _seed_builtins(self):
         # 1. Auto-attach live Android-x86 9.0 QEMU VMs (Bloodx86sim native slots + HiQA slots)
@@ -960,6 +1012,7 @@ class StudioState:
                     inst_id, f"Android 9.0 真机 #{vm_idx}", slot, meta, adb_bin or "", adb_env,
                     idle_pause_s=self.idle_pause_s,
                     auto_wake=(self.android_only and vm_idx == 1),
+                    on_wake=self.enforce_max_active,
                 )
                 self.instances[inst_id] = inst
             except Exception as e:
@@ -1372,6 +1425,7 @@ def make_handler(state: StudioState):
                 return self.send_json(200, {
                     "mode": "android-only" if state.android_only else "multi",
                     "host": host_memory_info(),
+                    "pool": state.pool_summary(),
                     "instances": insts,
                     "catalog": {"ios": ios_apps, "android": and_apps},
                 })
@@ -1581,11 +1635,12 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=HERE.parent / "studio-data", help="Storage for installed apps")
     parser.add_argument("--android-only", action="store_true", help="Focus on live Android devices and auto-wake VM #1")
     parser.add_argument("--idle-pause-s", type=float, default=300.0, help="Seconds before idle Android VM auto-pauses (0=off)")
+    parser.add_argument("--max-active", type=int, default=0, help="Max simultaneously awake Android VMs (LRU auto-pause others, 0=unlimited)")
     args = parser.parse_args()
 
     host, port_s = args.listen.rsplit(":", 1)
     port = int(port_s)
-    state = StudioState(args.data_dir, android_only=args.android_only, idle_pause_s=args.idle_pause_s)
+    state = StudioState(args.data_dir, android_only=args.android_only, idle_pause_s=args.idle_pause_s, max_active=args.max_active)
     srv = ThreadingHTTPServer((host, port), make_handler(state))
     print(f"Bloodx86sim Studio listening on http://{host}:{port}/ (mode={'android-only' if args.android_only else 'multi'})", flush=True)
     try:
