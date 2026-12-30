@@ -155,10 +155,11 @@ class StudioTests(unittest.TestCase):
                 self.assertEqual(inst_ios["kind"], "ios")
                 self.assertTrue(inst_ios["offline_runnable"])
 
-                # 6. Simulator backend status endpoint works cleanly
+                # 6. Simulator backend status endpoint works cleanly (including SquashFS info)
                 _, sim_st = http_json(f"{base}/api/simulator/status")
                 self.assertIn("darling_kernel_ok", sim_st)
                 self.assertIn("disk_root_free_gb", sim_st)
+                self.assertIn("sqfs", sim_st)
 
                 # 7. Cleanly stop instances
                 for iid in (tide_id, and_inst["id"]):
@@ -170,6 +171,47 @@ class StudioTests(unittest.TestCase):
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+
+    def test_ios_runtime_squashfs_packer(self):
+        with tempfile.TemporaryDirectory(prefix="bx-sqfs-test-") as td:
+            rt = Path(td) / "RuntimeRoot"
+            (rt / "System/Library/CoreServices").mkdir(parents=True)
+            (rt / "System/Library/CoreServices/SystemVersion.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict>'
+                '<key>ProductName</key><string>iPhone OS</string>'
+                '<key>ProductVersion</key><string>26.0</string>'
+                '<key>ProductBuildVersion</key><string>23A343</string>'
+                '</dict></plist>\n',
+                encoding="utf-8",
+            )
+            # Keep zh_CN / en locales, trim fr.lproj + Wallpaper + Voices
+            for rel, sz in (
+                ("System/Library/Frameworks/UIKit.framework/zh_CN.lproj/Main.strings", 1024),
+                ("System/Library/Frameworks/UIKit.framework/fr.lproj/Main.strings", 4096),
+                ("Library/Wallpaper/big.heic", 8192),
+                ("System/Library/Speech/Voices/en_heavy.bin", 16384),
+            ):
+                p = rt / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"\x55" * sz)
+
+            out_sqfs = Path(td) / "ios26.sqfs"
+            res = json.loads(subprocess.check_output(
+                [str(BIN), "runtime", "pack", str(rt), "-o", str(out_sqfs), "--trim", "--dry-run"],
+                text=True,
+            ))
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["meta"]["name"], "ios-26.0-23A343-arm64")
+            self.assertEqual(res["excluded_entries"], 3)
+            self.assertGreaterEqual(res["trimmed_bytes"], 4096 + 8192 + 16384)
+
+            st = json.loads(subprocess.check_output(
+                [str(BIN), "runtime", "sqfs-status", "--data", td],
+                text=True,
+            ))
+            self.assertTrue(st["ok"])
+            self.assertIn("kernel_squashfs", st)
 
 
 if __name__ == "__main__":

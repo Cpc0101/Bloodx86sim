@@ -581,6 +581,9 @@ class ManagedAndroidVmInstance:
         self.paused = True
         self.packages = ["io.appium.android.apis", "com.android.chrome", "com.android.settings"]
         self.dump_file = Path(f"/tmp/bx-qmp-{self.id}.ppm")
+        self._touch_proc = None
+        self._touch_pushed = False
+        self.input_mode = "uinput"
         # Initial QMP query + frame capture (works even while paused!)
         try:
             st = self._qmp_status()
@@ -592,6 +595,69 @@ class ManagedAndroidVmInstance:
         self._stop_guard = False
         self._guard = threading.Thread(target=self._idle_loop, daemon=True)
         self._guard.start()
+
+    def _close_touchd(self):
+        proc = self._touch_proc
+        self._touch_proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.stdin.write("quit\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _ensure_touchd(self) -> bool:
+        """Maintains a persistent `adb shell su -c /data/local/tmp/bx-touchd` pipe (~50 ms per tap/key)."""
+        if self._touch_proc is not None and self._touch_proc.poll() is None:
+            return True
+        touchd_bin = HERE / "bx-touchd"
+        if not self.adb_bin or not touchd_bin.is_file():
+            self.input_mode = "adb"
+            return False
+        try:
+            if not self._touch_pushed:
+                self._adb("push", str(touchd_bin), "/data/local/tmp/bx-touchd", timeout=15)
+                self._adb("shell", "chmod", "755", "/data/local/tmp/bx-touchd", timeout=8)
+                self._touch_pushed = True
+            cmd = [
+                self.adb_bin, "-P", str(self.adb_port), "-s", self.serial,
+                "shell", f"su -c '/data/local/tmp/bx-touchd {self.width} {self.height} 800 600 231 337'",
+            ]
+            proc = subprocess.Popen(
+                cmd, env=self.adb_env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, bufsize=1,
+            )
+            ready = proc.stdout.readline().strip()
+            if ready.startswith("READY"):
+                self._touch_proc = proc
+                self.input_mode = "uinput (~50ms)"
+                return True
+            proc.kill()
+        except Exception:
+            pass
+        self.input_mode = "adb"
+        return False
+
+    def _send_touchd(self, line: str) -> bool:
+        for _attempt in range(2):
+            if not self._ensure_touchd():
+                return False
+            try:
+                self._touch_proc.stdin.write(line + "\n")
+                self._touch_proc.stdin.flush()
+                reply = self._touch_proc.stdout.readline().strip()
+                if reply == "OK":
+                    return True
+            except Exception:
+                pass
+            self._close_touchd()
+        return False
 
     def _idle_loop(self):
         while not self._stop_guard:
@@ -607,6 +673,7 @@ class ManagedAndroidVmInstance:
 
     def close(self):
         self._stop_guard = True
+        self._close_touchd()
         try:
             self.dump_file.unlink(missing_ok=True)
         except Exception:
@@ -641,7 +708,7 @@ class ManagedAndroidVmInstance:
         if self.paused or self._qmp_status() != "running":
             self._qmp("cont")
             self.paused = False
-            time.sleep(0.18)
+            time.sleep(0.12)
 
     def _adb(self, *args, timeout: int = 12) -> str:
         if not self.adb_bin:
@@ -688,8 +755,9 @@ class ManagedAndroidVmInstance:
                 note = "已休眠省电 (0% CPU)"
             elif action == "resume":
                 self._ensure_running()
+                self._ensure_touchd()
                 self._refresh_packages()
-                note = "已唤醒 Android 9.0"
+                note = f"已唤醒 Android 9.0 ({self.input_mode})"
             else:
                 self._ensure_running()
                 w_max, h_max = self.width - 1, self.height - 1
@@ -697,34 +765,37 @@ class ManagedAndroidVmInstance:
                 def cy(v): return max(0, min(h_max, int(round(float(v)))))
 
                 if action == "tap":
-                    self._adb("shell", "input", "tap", str(cx(data.get("x", 180))), str(cy(data.get("y", 320))))
+                    tx, ty = cx(data.get("x", 180)), cy(data.get("y", 320))
+                    if not self._send_touchd(f"tap {tx} {ty}"):
+                        self._adb("shell", "input", "tap", str(tx), str(ty))
                 elif action == "swipe":
-                    self._adb(
-                        "shell", "input", "swipe",
-                        str(cx(data.get("x", 180))), str(cy(data.get("y", 400))),
-                        str(cx(data.get("x2", 180))), str(cy(data.get("y2", 160))),
-                        "220",
-                    )
+                    x1, y1 = cx(data.get("x", 180)), cy(data.get("y", 400))
+                    x2, y2 = cx(data.get("x2", 180)), cy(data.get("y2", 160))
+                    if not self._send_touchd(f"swipe {x1} {y1} {x2} {y2} 160"):
+                        self._adb("shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), "200")
                 elif action == "scroll":
-                    x = cx(data.get("x", 180))
-                    y = cy(data.get("y", 320))
-                    dy = int(data.get("dy", -120))
-                    self._adb("shell", "input", "swipe", str(x), str(y), str(x), str(cy(y + dy)), "180")
+                    x, y = cx(data.get("x", 180)), cy(data.get("y", 320))
+                    y2 = cy(y + int(data.get("dy", -120)))
+                    if not self._send_touchd(f"swipe {x} {y} {x} {y2} 140"):
+                        self._adb("shell", "input", "swipe", str(x), str(y), str(x), str(y2), "180")
                 elif action in ("type", "text"):
-                    raw_t = str(data.get("text", ""))
-                    safe_t = re.sub(r"[^A-Za-z0-9._:/@+-]", "%s", raw_t.replace(" ", "%s"))
-                    if safe_t:
-                        self._adb("shell", "input", "text", safe_t)
+                    raw_t = str(data.get("text", "")).replace("\n", " ").replace("\r", "")
+                    if raw_t:
+                        if not self._send_touchd(f"type {raw_t}"):
+                            safe_t = re.sub(r"[^A-Za-z0-9._:/@+-]", "%s", raw_t.replace(" ", "%s"))
+                            if safe_t:
+                                self._adb("shell", "input", "text", safe_t)
                 elif action == "key":
-                    keymap = {"home": "3", "back": "4", "recents": "187", "return": "66", "delete": "67", "power": "26"}
-                    code = keymap.get(str(data.get("name", "")).lower(), "3")
-                    self._adb("shell", "input", "keyevent", code)
+                    kname = str(data.get("name", "home")).lower()
+                    if not self._send_touchd(f"key {kname}"):
+                        keymap = {"home": "3", "back": "4", "recents": "187", "return": "66", "delete": "67", "power": "26"}
+                        self._adb("shell", "input", "keyevent", keymap.get(kname, "3"))
                 elif action == "launch_pkg":
                     pkg = re.sub(r"[^A-Za-z0-9._]", "", str(data.get("package", "")))
                     if not pkg:
                         raise ValueError("missing package")
                     self._adb("shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", timeout=15)
-                    time.sleep(0.6)
+                    time.sleep(0.55)
                     note = f"已启动 {pkg}"
                 elif action == "install_apk":
                     apk_path = Path(str(data.get("path", "")))
@@ -741,7 +812,7 @@ class ManagedAndroidVmInstance:
                     note = f"ADB 安装完成: {out.splitlines()[-1] if out else 'Success'}"
                 else:
                     raise ValueError(f"unknown android-vm action: {action}")
-                time.sleep(0.22)
+                time.sleep(0.08)
 
             self._qmp("screendump", {"filename": str(self.dump_file)})
             ppm = self.dump_file.read_bytes()
@@ -759,6 +830,7 @@ class ManagedAndroidVmInstance:
                 "width": self.width,
                 "height": self.height,
                 "paused": self.paused,
+                "input_mode": self.input_mode,
                 "note": note,
                 "render_ms": round(elapsed_ms, 2),
                 "mime": "image/png",
@@ -774,6 +846,7 @@ class ManagedAndroidVmInstance:
             "name": self.name,
             "app": "Android 9.0 (x86_64)",
             "serial": self.serial,
+            "input_mode": self.input_mode,
             "pid": self.guest_pid,
             "alive": self._alive(),
             "paused": self.paused,
@@ -1049,6 +1122,29 @@ class StudioState:
                     else:
                         devices_raw = str(e)
 
+        # Check SquashFS / OverlayFS runtime packer status
+        sqfs_info = {"kernel_squashfs": False, "kernel_overlayfs": False, "mksquashfs": False, "images": [], "mounted": []}
+        try:
+            fs_txt = Path("/proc/filesystems").read_text()
+            sqfs_info["kernel_squashfs"] = "squashfs" in fs_txt
+            sqfs_info["kernel_overlayfs"] = "overlay" in fs_txt
+            sqfs_info["mksquashfs"] = bool(shutil.which("mksquashfs"))
+            if rt_dir.is_dir():
+                for sq in sorted(rt_dir.glob("*.sqfs")):
+                    sqfs_info["images"].append({"name": sq.stem, "path": str(sq), "size_gb": round(sq.stat().st_size / (1024 ** 3), 2)})
+                for ro in sorted(rt_dir.glob(".sqfs-*-ro")):
+                    sqfs_info["mounted"].append(ro.name[len(".sqfs-"):-len("-ro")])
+        except Exception:
+            pass
+
+        # Discover created Apple Simulator devices (var/device-a64*)
+        sim_devices = []
+        var_dir = x86_data / "var"
+        if var_dir.is_dir():
+            for d in sorted(var_dir.glob("device-a64*")):
+                if d.is_dir():
+                    sim_devices.append({"name": d.name, "path": str(d)})
+
         du_root = shutil.disk_usage("/")
         du_data = shutil.disk_usage(self.data_root)
         return {
@@ -1063,6 +1159,8 @@ class StudioState:
             "runtimes": runtimes,
             "runtimes_output": runtimes_raw,
             "devices_output": devices_raw,
+            "sim_devices": sim_devices,
+            "sqfs": sqfs_info,
             "x86sim_data": str(x86_data),
             "disk_root_free_gb": round(du_root.free / (1024 ** 3), 2),
             "disk_data_free_gb": round(du_data.free / (1024 ** 3), 2),
@@ -1083,9 +1181,42 @@ class StudioState:
         if action == "darling_selftest":
             if not st["darling_prefix"]:
                 return {"ok": False, "error": "Blood-powered Darling prefix not staged yet"}
-            # Run a quick ARM64 Mach-O hello check inside Darling or check --darling
             p = subprocess.run([str(BLOOD_BIN), "check", "--darling"], capture_output=True, text=True, timeout=15, env=env)
             return {"ok": p.returncode == 0, "stdout": p.stdout, "stderr": p.stderr, "darling_prefix": st["darling_prefix"]}
+        if action == "mount_sqfs":
+            img = str(params.get("image", "")).strip()
+            if not img:
+                return {"ok": False, "error": "Missing .sqfs runtime image path"}
+            cmd = [str(BLOOD_BIN), "runtime", "mount", img, "--data", str(params.get("data_dir") or st["x86sim_data"])]
+            if params.get("name"):
+                cmd.extend(["--name", str(params["name"])])
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
+            return {"ok": p.returncode == 0, "stdout": p.stdout, "stderr": p.stderr}
+        if action == "unmount_sqfs":
+            nm = str(params.get("name", "")).strip()
+            if not nm:
+                return {"ok": False, "error": "Missing runtime name"}
+            p = subprocess.run(
+                [str(BLOOD_BIN), "runtime", "unmount", nm, "--data", str(params.get("data_dir") or st["x86sim_data"])],
+                capture_output=True, text=True, timeout=30, env=env,
+            )
+            return {"ok": p.returncode == 0, "stdout": p.stdout, "stderr": p.stderr}
+        if action == "create_device":
+            if not backend:
+                return {"ok": False, "error": "x86Sim backend not installed"}
+            model = str(params.get("model") or "iPhone 17 Pro")
+            name = re.sub(r"[^A-Za-z0-9._-]", "", str(params.get("name") or "main")) or "main"
+            p = subprocess.run([backend, "device", "create", "--model", model, name], capture_output=True, text=True, timeout=60, env=env)
+            return {"ok": p.returncode == 0, "stdout": p.stdout, "stderr": p.stderr}
+        if action in ("boot_device", "stop_device", "pause_device", "resume_device"):
+            if not backend:
+                return {"ok": False, "error": "x86Sim backend not installed"}
+            verb = {"boot_device": "start", "stop_device": "stop", "pause_device": "pause", "resume_device": "resume"}[action]
+            name = re.sub(r"[^A-Za-z0-9._-]", "", str(params.get("name") or "main"))
+            if not name:
+                return {"ok": False, "error": "Missing device name"}
+            p = subprocess.run([backend, verb, name], capture_output=True, text=True, timeout=90, env=env)
+            return {"ok": p.returncode == 0, "stdout": p.stdout, "stderr": p.stderr}
         if action == "import_runtime":
             rt_path = str(params.get("path", "")).strip()
             if not rt_path:

@@ -255,6 +255,22 @@ fn local_runtime(args: Vec<str>) needs { std.sys.ProcSys, std.sys.Env, std.sys.P
     dispatch(cmd)
 }
 
+fn local_runtime_pack(args: Vec<str>) needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let worker = try {
+        std.path.join(std.path.parent(std.sys.Fs.read_link("/proc/self/exe")?)?, "ios_runtime_pack.py")
+    } catch {
+        _ => {
+            control_error("cannot locate ios_runtime_pack.py next to bloodx86sim", 127u8)
+            return
+        }
+    }
+    let cmd = std.sys.command("python3")
+    cmd.args.push(worker)
+    cmd.args.push(if args[1u64] == "sqfs-status" { "status" } else { args[1u64].clone() })
+    append_args(mut cmd, args, 2u64)
+    dispatch(cmd)
+}
+
 fn simctl(args: Vec<str>) needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
     let action = arg_at(args, 0u64)
     let first = arg_at(args, 1u64)
@@ -273,6 +289,10 @@ fn simctl(args: Vec<str>) needs { std.sys.ProcSys, std.sys.Env, std.sys.Process,
     }
     let cmd = backend_command()
     if action == "runtime" {
+        if first == "pack" || first == "mount" || first == "unmount" || first == "sqfs-status" {
+            local_runtime_pack(args)
+            return
+        }
         if first == "installed" || first == "list" {
             let listing = Vec.new<str>()
             listing.push("list")
