@@ -1,0 +1,235 @@
+namespace android_rt
+
+// Lightweight zero-copy ELF64 AArch64 (Android / Linux Bionic) loader.
+//
+// Designed for dense single-host multi-instance Android execution with zero QEMU/Docker overhead:
+//   - Parses ELF64 little-endian AArch64 (EM_AARCH64 = 183) executables & PIE binaries.
+//   - Loads PT_LOAD segments with exact page permissions (PF_R / PF_W / PF_X) and zero-filled .bss.
+//   - Includes `build_minimal_arm64_elf` so tests and CLI demos can synthesize real ELF64 binaries.
+
+pub const ELF_MAGIC0: u8 = 0x7fu8
+pub const ELF_MAGIC1: u8 = 0x45u8 // 'E'
+pub const ELF_MAGIC2: u8 = 0x4cu8 // 'L'
+pub const ELF_MAGIC3: u8 = 0x46u8 // 'F'
+
+pub const ELFCLASS64: u8 = 2u8
+pub const ELFDATA2LSB: u8 = 1u8
+pub const EM_AARCH64: u16 = 183u16
+pub const PT_LOAD: u32 = 1u32
+
+pub const PF_X: u32 = 1u32
+pub const PF_W: u32 = 2u32
+pub const PF_R: u32 = 4u32
+
+pub const ELF64_EHDR_SIZE: u64 = 64u64
+pub const ELF64_PHDR_SIZE: u64 = 56u64
+
+@derive(Copy, Eq, Show)
+pub enum ElfError {
+    TooSmall
+    BadMagic
+    NotElf64Le
+    NotArm64
+    BadProgramHeaders
+    NoLoadSegments
+    SegmentOutOfBounds
+    ImageTooLarge
+}
+
+@derive(Copy, Eq, Show)
+pub struct Elf64Segment {
+    pub vaddr: u64
+    pub offset: u64
+    pub filesz: u64
+    pub memsz: u64
+    pub flags: u32
+}
+
+pub struct Elf64Image {
+    pub e_type: u16
+    pub entry_vaddr: u64
+    pub min_vaddr: u64
+    pub max_vaddr: u64
+    pub segments: Vec<Elf64Segment>
+}
+
+pub struct LoadedElf64 {
+    pub base_vaddr: u64
+    pub entry_offset: u64
+    pub image_end: u64
+    pub stack_top: u64
+    pub brk_start: u64
+    pub mem: std.bytes.Bytes
+}
+
+pub fn parse_elf64(data: [u8]) -> Elf64Image fails { ElfError } {
+    if data.len < ELF64_EHDR_SIZE {
+        fail .TooSmall
+    }
+    if data[0u64] != ELF_MAGIC0 || data[1u64] != ELF_MAGIC1
+        || data[2u64] != ELF_MAGIC2 || data[3u64] != ELF_MAGIC3 {
+        fail .BadMagic
+    }
+    if data[4u64] != ELFCLASS64 || data[5u64] != ELFDATA2LSB {
+        fail .NotElf64Le
+    }
+    let e_type = a64_core.mem_read_u16(data, 16u64) ?? 0u16
+    let e_machine = a64_core.mem_read_u16(data, 18u64) ?? 0u16
+    if e_machine != EM_AARCH64 {
+        fail .NotArm64
+    }
+    let e_entry = a64_core.mem_read_u64(data, 24u64) ?? 0u64
+    let e_phoff = a64_core.mem_read_u64(data, 32u64) ?? 0u64
+    let e_phentsize = (a64_core.mem_read_u16(data, 54u64) ?? 0u16).to_u64()
+    let e_phnum = (a64_core.mem_read_u16(data, 56u64) ?? 0u16).to_u64()
+
+    if e_phentsize < ELF64_PHDR_SIZE || e_phnum == 0u64 || e_phnum > 128u64 {
+        fail .BadProgramHeaders
+    }
+    if e_phoff + (e_phentsize * e_phnum) > data.len {
+        fail .BadProgramHeaders
+    }
+
+    let segments = Vec.new<Elf64Segment>()
+    let min_va: u64 = 0xffffffffffffffffu64
+    let max_va: u64 = 0u64
+
+    for i in 0..e_phnum {
+        let off = e_phoff + (i * e_phentsize)
+        let p_type = a64_core.mem_read_u32(data, off) ?? 0u32
+        if p_type != PT_LOAD {
+            continue
+        }
+        let p_flags = a64_core.mem_read_u32(data, off + 4u64) ?? 0u32
+        let p_offset = a64_core.mem_read_u64(data, off + 8u64) ?? 0u64
+        let p_vaddr = a64_core.mem_read_u64(data, off + 16u64) ?? 0u64
+        let p_filesz = a64_core.mem_read_u64(data, off + 32u64) ?? 0u64
+        let p_memsz = a64_core.mem_read_u64(data, off + 40u64) ?? 0u64
+
+        if p_memsz < p_filesz || p_offset + p_filesz > data.len {
+            fail .SegmentOutOfBounds
+        }
+        if p_vaddr < min_va {
+            min_va = p_vaddr
+        }
+        let seg_end = p_vaddr + p_memsz
+        if seg_end > max_va {
+            max_va = seg_end
+        }
+        segments.push(Elf64Segment {
+            vaddr: p_vaddr
+            offset: p_offset
+            filesz: p_filesz
+            memsz: p_memsz
+            flags: p_flags
+        })
+    }
+
+    if segments.len() == 0u64 {
+        fail .NoLoadSegments
+    }
+
+    Elf64Image {
+        e_type
+        entry_vaddr: e_entry
+        min_vaddr: min_va
+        max_vaddr: max_va
+        segments
+    }
+}
+
+// Loads a parsed AArch64 ELF64 binary into a flat guest arena (image + heap + stack).
+pub fn load_elf64_arena(data: [u8], stack_bytes: u64, heap_bytes: u64) -> LoadedElf64 fails { ElfError } {
+    let img = parse_elf64(data)?
+    let base_vaddr = img.min_vaddr & 0xfffffffffffff000u64
+    let span = x64_jit.align_up(img.max_vaddr - base_vaddr, 4096u64)
+    if span == 0u64 || span > 64u64 * 1024u64 * 1024u64 {
+        fail .ImageTooLarge
+    }
+    if img.entry_vaddr < base_vaddr || img.entry_vaddr >= base_vaddr + span {
+        fail .SegmentOutOfBounds
+    }
+
+    let heap_sz = x64_jit.align_up(if heap_bytes < 65536u64 { 65536u64 } else { heap_bytes }, 4096u64)
+    let stack_sz = x64_jit.align_up(if stack_bytes < 65536u64 { 65536u64 } else { stack_bytes }, 4096u64)
+    let total = span + heap_sz + stack_sz
+    let mem = std.bytes.Bytes.zeroed(total)
+
+    for seg in img.segments {
+        let dst_off = seg.vaddr - base_vaddr
+        for i in 0..seg.filesz {
+            mem.set(dst_off + i, data[seg.offset + i])
+        }
+    }
+
+    LoadedElf64 {
+        base_vaddr
+        entry_offset: img.entry_vaddr - base_vaddr
+        image_end: span
+        stack_top: total - 16u64
+        brk_start: span
+        mem
+    }
+}
+
+// Synthesizes a valid standalone AArch64 ELF64 static executable:
+//   - Segment 0 (RX) at vaddr 0x1000 (file offset 0x1000): `code`
+//   - Segment 1 (R)  at vaddr 0x2000 (file offset 0x2000): `rodata` (if non-empty)
+// Entry point is always vaddr 0x1000 (offset 0x0 inside loaded arena).
+pub fn build_minimal_arm64_elf(code: [u8], rodata: [u8]) -> std.bytes.Bytes {
+    let has_ro = rodata.len > 0u64
+    let phnum: u16 = if has_ro { 2u16 } else { 1u16 }
+    let code_off: u64 = 0x1000u64
+    let ro_off: u64 = 0x2000u64
+    let total_len: u64 = if has_ro { ro_off + rodata.len } else { code_off + code.len }
+    let buf = std.bytes.Bytes.zeroed(total_len)
+
+    // e_ident
+    buf.set(0u64, ELF_MAGIC0)
+    buf.set(1u64, ELF_MAGIC1)
+    buf.set(2u64, ELF_MAGIC2)
+    buf.set(3u64, ELF_MAGIC3)
+    buf.set(4u64, ELFCLASS64)
+    buf.set(5u64, ELFDATA2LSB)
+    buf.set(6u64, 1u8) // EV_CURRENT
+
+    buf.put_u16_le(16u64, 2u16)          // ET_EXEC
+    buf.put_u16_le(18u64, EM_AARCH64)    // EM_AARCH64 (183)
+    buf.put_u32_le(20u64, 1u32)          // EV_CURRENT
+    buf.put_u64_le(24u64, code_off)      // e_entry = 0x1000
+    buf.put_u64_le(32u64, ELF64_EHDR_SIZE) // e_phoff = 64
+    buf.put_u16_le(52u64, ELF64_EHDR_SIZE.to_u16()) // e_ehsize
+    buf.put_u16_le(54u64, ELF64_PHDR_SIZE.to_u16()) // e_phentsize
+    buf.put_u16_le(56u64, phnum)         // e_phnum
+
+    // PHDR 0: PT_LOAD RX code @ 0x1000
+    let p0 = ELF64_EHDR_SIZE
+    buf.put_u32_le(p0 + 0u64, PT_LOAD)
+    buf.put_u32_le(p0 + 4u64, PF_R | PF_X)
+    buf.put_u64_le(p0 + 8u64, code_off)
+    buf.put_u64_le(p0 + 16u64, code_off)
+    buf.put_u64_le(p0 + 24u64, code_off)
+    buf.put_u64_le(p0 + 32u64, code.len)
+    buf.put_u64_le(p0 + 40u64, code.len)
+    buf.put_u64_le(p0 + 48u64, 0x1000u64)
+
+    if has_ro {
+        let p1 = ELF64_EHDR_SIZE + ELF64_PHDR_SIZE
+        buf.put_u32_le(p1 + 0u64, PT_LOAD)
+        buf.put_u32_le(p1 + 4u64, PF_R)
+        buf.put_u64_le(p1 + 8u64, ro_off)
+        buf.put_u64_le(p1 + 16u64, ro_off)
+        buf.put_u64_le(p1 + 24u64, ro_off)
+        buf.put_u64_le(p1 + 32u64, rodata.len)
+        buf.put_u64_le(p1 + 40u64, rodata.len)
+        buf.put_u64_le(p1 + 48u64, 0x1000u64)
+    }
+
+    for i in 0..code.len {
+        buf.set(code_off + i, code[i])
+    }
+    for i in 0..rodata.len {
+        buf.set(ro_off + i, rodata[i])
+    }
+    buf
+}

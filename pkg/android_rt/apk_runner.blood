@@ -1,0 +1,463 @@
+namespace android_rt
+
+// Unified Pure-Blood Android APK Loader & Hybrid Dalvik + Multi-.so ARM64-JIT JNI Runtime.
+//
+// End-to-end lightweight execution pipeline (zero Docker, zero QEMU, zero KVM, zero ART bloat):
+//   1. Opens `.apk` ZIP archive (Stored & RFC 1951 DEFLATE + IEEE CRC-32 verification).
+//   2. Decodes binary `AndroidManifest.xml` (AXML: package, SDK levels, permissions, activities).
+//   3. Extracts `classes.dex` (+ multidex) and all `lib/arm64-v8a/*.so` shared libraries.
+//   4. Loads & cross-links all ARM64 `.so` libraries into ONE unified guest arena via `AndroidLinker`
+//      (applying cross-library `R_AARCH64_JUMP_SLOT`/`GLOB_DAT`/`ABS64`/`RELATIVE` relocations,
+//      running `DT_INIT`/`DT_INIT_ARRAY` constructors, and provisioning a live `JNIEnv*` vtable).
+//   5. Executes the entry Dalvik method: whenever Dalvik invokes an `ACC_NATIVE` method,
+//      crosses JNI seamlessly into our compact 3 MiB ring-slab `x64_jit` native engine with full
+//      `JNIEnv*` callbacks (`NewStringUTF`, `GetStringUTFLength`, `NewIntArray`, `GetIntArrayElements`, etc.)!
+
+pub enum ApkRunError {
+    Zip(ZipError)
+    Dex(DexError)
+    Elf(ElfError)
+    Slab(x64_jit.SlabError)
+    NoClassesDex
+    NoEntryMethod
+}
+
+pub struct ApkSummary {
+    pub total_entries: u64
+    pub has_manifest: bool
+    pub has_binary_axml: bool
+    pub manifest: ApkManifest
+    pub dex_count: u64
+    pub dex_version: u32
+    pub dex_classes: u32
+    pub dex_methods: u32
+    pub defined_methods: Vec<DexDefinedMethod>
+    pub arm64_libs: Vec<str>
+    pub exported_jni_symbols: Vec<str>
+    pub relocations_applied: u64
+    pub cross_lib_relocs: u64
+}
+
+pub struct ApkExecResult {
+    pub package_name: str
+    pub entry_class: str
+    pub entry_method: str
+    pub returned: bool
+    pub ret_val: i32
+    pub dalvik_ops: u64
+    pub jni_calls: u64
+    pub jni_env_callbacks: u64
+    pub jni_strings_created: u64
+    pub aosp_shims: u64
+    pub native_arm64_insns: u64
+    pub jit_compiles: u64
+    pub self_loops_compiled: u64
+    pub relocations_applied: u64
+    pub cross_lib_relocs: u64
+    pub init_calls_run: u64
+    pub slab_committed_bytes: u64
+}
+
+// Inspects any real `.apk` archive (ZIP + AXML Manifest + DEX + multi-`.so` cross-linking).
+pub fn inspect_apk(apk_raw: [u8]) -> ApkSummary fails { ApkRunError } {
+    let arch = try { parse_apk_zip(apk_raw)? } catch { e => fail .Zip(e) }
+    let has_manifest = false
+    let has_binary_axml = false
+    let manifest = ApkManifest.empty()
+    let dex_count: u64 = 0u64
+    let dex_version: u32 = 0u32
+    let dex_classes: u32 = 0u32
+    let dex_methods: u32 = 0u32
+    let defined_methods = Vec.new<DexDefinedMethod>()
+    let arm64_libs = Vec.new<str>()
+    let raw_libs = Vec.new<RawSharedLib>()
+
+    for e in arch.entries {
+        if e.name == "AndroidManifest.xml" {
+            has_manifest = true
+            let raw = try { extract_apk_entry(apk_raw, e)? } catch { _ => std.bytes.Bytes.with_capacity(0u64) }
+            manifest = parse_manifest_axml(raw.view_of())
+            has_binary_axml = manifest.valid
+        } else if e.name.ends_with(".dex") && !e.name.contains("/") {
+            dex_count = dex_count + 1u64
+            if e.name == "classes.dex" {
+                let raw = try { extract_apk_entry(apk_raw, e)? } catch { er => fail .Zip(er) }
+                let hdr = try { parse_dex_header(raw.view_of(), true)? } catch { er => fail .Dex(er) }
+                dex_version = hdr.version_num
+                dex_classes = hdr.class_defs_size
+                dex_methods = hdr.method_ids_size
+                defined_methods = dex_list_defined_methods(raw.view_of(), hdr)
+            }
+        } else if e.name.starts_with("lib/arm64-v8a/") && e.name.ends_with(".so") {
+            arm64_libs.push(e.name.clone())
+            let raw = try { extract_apk_entry(apk_raw, e)? } catch { er => fail .Zip(er) }
+            raw_libs.push(RawSharedLib { name: e.name.clone(), bytes: raw.into_vec() })
+        }
+    }
+
+    let exported_jni_symbols = Vec.new<str>()
+    let total_relocs: u64 = 0u64
+    let cross_relocs: u64 = 0u64
+    if raw_libs.len() > 0u64 {
+        let linker = try { AndroidLinker.load_all(raw_libs)? } catch { er => fail .Elf(er) }
+        total_relocs = linker.relocations_applied
+        cross_relocs = linker.cross_lib_relocs
+        for sym in linker.global_exports.keys_view() {
+            if sym.starts_with("Java_") || sym == "JNI_OnLoad" {
+                exported_jni_symbols.push(sym.clone())
+            }
+        }
+    }
+
+    ApkSummary {
+        total_entries: arch.entries.len()
+        has_manifest
+        has_binary_axml
+        manifest
+        dex_count
+        dex_version
+        dex_classes
+        dex_methods
+        defined_methods
+        arm64_libs
+        exported_jni_symbols
+        relocations_applied: total_relocs
+        cross_lib_relocs: cross_relocs
+    }
+}
+
+// Hybrid Dalvik + multi-.so ARM64-JIT interpreter with live `JNIEnv*` callback support!
+@overflow(wrap)
+fn exec_dalvik_with_linker(
+    dex_raw: [u8]
+    hdr: DexHeader
+    code: [u8]
+    mut linker: AndroidLinker
+    mut eng: x64_jit.JitEngine
+    insn_limit: u64
+) -> (bool, i32, u64, u64, u64, u64) needs { std.sys.Stdio, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
+    let regs = [0i32; 64]
+    let ret_slot: i32 = 0i32
+    let pc: u64 = 0u64
+    let units = code.len / 2u64
+    let executed: u64 = 0u64
+    let jni_calls: u64 = 0u64
+    let shim_calls: u64 = 0u64
+    let native_insns: u64 = 0u64
+
+    while executed < insn_limit && pc < units {
+        let u0 = a64_core.mem_read_u16(code, pc * 2u64) ?? 0u16
+        let op = (u0 & 0xffu16).to_u8()
+        let hi = ((u0 >> 8u16) & 0xffu16).to_u8()
+        executed = executed + 1u64
+
+        if op == 0x00u8 {
+            pc = pc + 1u64
+        } else if op == 0x01u8 {
+            regs[(hi & 0xfu8).to_u64()] = regs[((hi >> 4u8) & 0xfu8).to_u64()]
+            pc = pc + 1u64
+        } else if op == 0x0au8 {
+            regs[(hi & 63u8).to_u64()] = ret_slot
+            pc = pc + 1u64
+        } else if op == 0x0eu8 {
+            return (true, 0i32, executed, jni_calls, shim_calls, native_insns)
+        } else if op == 0x0fu8 {
+            return (true, regs[(hi & 63u8).to_u64()], executed, jni_calls, shim_calls, native_insns)
+        } else if op == 0x12u8 {
+            regs[(hi & 0xfu8).to_u64()] = sign_ext_nibble((hi >> 4u8) & 0xfu8)
+            pc = pc + 1u64
+        } else if op == 0x13u8 {
+            if pc + 1u64 >= units { break }
+            let imm = sign_ext_i16(a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16)
+            regs[(hi & 63u8).to_u64()] = imm
+            pc = pc + 2u64
+        } else if op == 0x14u8 {
+            if pc + 2u64 >= units { break }
+            let imm = (a64_core.mem_read_u32(code, (pc + 1u64) * 2u64) ?? 0u32).to_i32()
+            regs[(hi & 63u8).to_u64()] = imm
+            pc = pc + 3u64
+        } else if op == 0x15u8 {
+            if pc + 1u64 >= units { break }
+            let u1 = a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16
+            regs[(hi & 63u8).to_u64()] = (u1.to_u32() << 16u32).to_i32()
+            pc = pc + 2u64
+        } else if op == 0x28u8 {
+            pc = (pc.to_i64() + sign_ext_i8(hi).to_i64()).to_u64()
+        } else if op == 0x29u8 {
+            if pc + 1u64 >= units { break }
+            let off = sign_ext_i16(a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16).to_i64()
+            pc = (pc.to_i64() + off).to_u64()
+        } else if op >= 0x32u8 && op <= 0x37u8 {
+            if pc + 1u64 >= units { break }
+            let va = regs[(hi & 0xfu8).to_u64()]
+            let vb = regs[((hi >> 4u8) & 0xfu8).to_u64()]
+            let off = sign_ext_i16(a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16).to_i64()
+            let take = match op {
+                0x32u8 => va == vb
+                0x33u8 => va != vb
+                0x34u8 => va < vb
+                0x35u8 => va >= vb
+                0x36u8 => va > vb
+                _ => va <= vb
+            }
+            pc = if take { (pc.to_i64() + off).to_u64() } else { pc + 2u64 }
+        } else if op >= 0x38u8 && op <= 0x3du8 {
+            if pc + 1u64 >= units { break }
+            let va = regs[(hi & 63u8).to_u64()]
+            let off = sign_ext_i16(a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16).to_i64()
+            let take = match op {
+                0x38u8 => va == 0i32
+                0x39u8 => va != 0i32
+                0x3au8 => va < 0i32
+                0x3bu8 => va >= 0i32
+                0x3cu8 => va > 0i32
+                _ => va <= 0i32
+            }
+            pc = if take { (pc.to_i64() + off).to_u64() } else { pc + 2u64 }
+        } else if op == 0x6eu8 || op == 0x70u8 || op == 0x71u8 {
+            // invoke-virtual (0x6e), invoke-direct (0x70), invoke-static (0x71) -- format 35c
+            if pc + 2u64 >= units { break }
+            let arg_cnt = ((hi >> 4u8) & 0xfu8).to_u64()
+            let method_idx = (a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16).to_u32()
+            let reg_word = a64_core.mem_read_u16(code, (pc + 2u64) * 2u64) ?? 0u16
+            let r_c = (reg_word & 0xfu16).to_u64()
+            let r_d = ((reg_word >> 4u16) & 0xfu16).to_u64()
+            let r_e = ((reg_word >> 8u16) & 0xfu16).to_u64()
+            let r_f = ((reg_word >> 12u16) & 0xfu16).to_u64()
+            let r_g = (hi & 0xfu8).to_u64()
+
+            let dispatched = false
+            if dex_read_method_ref(dex_raw, hdr, method_idx) is .Some(mref) {
+                let sym = jni_symbol_name(mref.class_desc, mref.name)
+                let d_args: [u64; 5] = [
+                    if arg_cnt >= 1u64 { regs[r_c].to_i64().to_u64() } else { 0u64 }
+                    if arg_cnt >= 2u64 { regs[r_d].to_i64().to_u64() } else { 0u64 }
+                    if arg_cnt >= 3u64 { regs[r_e].to_i64().to_u64() } else { 0u64 }
+                    if arg_cnt >= 4u64 { regs[r_f].to_i64().to_u64() } else { 0u64 }
+                    if arg_cnt >= 5u64 { regs[r_g].to_i64().to_u64() } else { 0u64 }
+                ]
+                let sym_addr = linker.global_exports.get(sym) ?? 0u64
+                if sym_addr != 0u64 {
+                    let cres = linker.call_jni_symbol(sym, d_args, mut eng)
+                    ret_slot = (cres.ret_x0 & 0xffffffffu64).to_i32()
+                    native_insns = native_insns + cres.insns_executed
+                    jni_calls = jni_calls + 1u64
+                    dispatched = true
+                }
+                if !dispatched {
+                    shim_calls = shim_calls + 1u64
+                    if mref.class_desc == "Ljava/lang/System;" && mref.name == "nanoTime" {
+                        ret_slot = (std.perf.now_ns() & 0x7fffffffu64).to_i32()
+                    } else if mref.class_desc == "Ljava/lang/Math;" && mref.name == "abs" {
+                        let v = if arg_cnt >= 1u64 { regs[r_c] } else { 0i32 }
+                        ret_slot = if v < 0i32 { 0i32 - v } else { v }
+                    } else {
+                        ret_slot = 0i32
+                    }
+                    dispatched = true
+                }
+            }
+            if !dispatched {
+                shim_calls = shim_calls + 1u64
+                ret_slot = 0i32
+            }
+            pc = pc + 3u64
+        } else if op >= 0x90u8 && op <= 0x9au8 {
+            if pc + 1u64 >= units { break }
+            let u1 = a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16
+            let va = (hi & 63u8).to_u64()
+            let vb = regs[((u1 & 0xffu16).to_u8() & 63u8).to_u64()]
+            let vc = regs[(((u1 >> 8u16) & 0xffu16).to_u8() & 63u8).to_u64()]
+            regs[va] = match op {
+                0x90u8 => vb + vc
+                0x91u8 => vb - vc
+                0x92u8 => vb * vc
+                0x93u8 => if vc != 0i32 { vb / vc } else { 0i32 }
+                0x94u8 => if vc != 0i32 { vb % vc } else { 0i32 }
+                0x95u8 => vb & vc
+                0x96u8 => vb | vc
+                0x97u8 => vb ^ vc
+                0x98u8 => vb << (vc & 31i32)
+                0x99u8 => vb >> (vc & 31i32)
+                _ => (vb.to_u32() >> (vc.to_u32() & 31u32)).to_i32()
+            }
+            pc = pc + 2u64
+        } else if op >= 0xb0u8 && op <= 0xbau8 {
+            let va_idx = (hi & 0xfu8).to_u64()
+            let va = regs[va_idx]
+            let vb = regs[((hi >> 4u8) & 0xfu8).to_u64()]
+            regs[va_idx] = match op {
+                0xb0u8 => va + vb
+                0xb1u8 => va - vb
+                0xb2u8 => va * vb
+                0xb3u8 => if vb != 0i32 { va / vb } else { 0i32 }
+                0xb4u8 => if vb != 0i32 { va % vb } else { 0i32 }
+                0xb5u8 => va & vb
+                0xb6u8 => va | vb
+                0xb7u8 => va ^ vb
+                0xb8u8 => va << (vb & 31i32)
+                0xb9u8 => va >> (vb & 31i32)
+                _ => (va.to_u32() >> (vb.to_u32() & 31u32)).to_i32()
+            }
+            pc = pc + 1u64
+        } else if op >= 0xd8u8 && op <= 0xe2u8 {
+            if pc + 1u64 >= units { break }
+            let u1 = a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16
+            let va_idx = (hi & 63u8).to_u64()
+            let vb = regs[((u1 & 0xffu16).to_u8() & 63u8).to_u64()]
+            let lit = sign_ext_i8(((u1 >> 8u16) & 0xffu16).to_u8())
+            regs[va_idx] = match op {
+                0xd8u8 => vb + lit
+                0xd9u8 => lit - vb
+                0xdau8 => vb * lit
+                0xdbu8 => if lit != 0i32 { vb / lit } else { 0i32 }
+                0xdcu8 => if lit != 0i32 { vb % lit } else { 0i32 }
+                0xddu8 => vb & lit
+                0xdeu8 => vb | lit
+                0xdfu8 => vb ^ lit
+                0xe0u8 => vb << (lit & 31i32)
+                0xe1u8 => vb >> (lit & 31i32)
+                _ => (vb.to_u32() >> (lit.to_u32() & 31u32)).to_i32()
+            }
+            pc = pc + 2u64
+        } else {
+            return (false, 0i32, executed, jni_calls, shim_calls, native_insns)
+        }
+    }
+
+    (false, 0i32, executed, jni_calls, shim_calls, native_insns)
+}
+
+// Loads a real `.apk` archive (ZIP+DEFLATE -> AXML manifest + `classes.dex` + multi-`.so` cross-linking),
+// runs `DT_INIT`/`DT_INIT_ARRAY`, and executes the entry Dalvik method with live `JNIEnv*` callbacks!
+pub fn run_apk_bytes(
+    apk_raw: [u8]
+    preferred_method: str
+) -> ApkExecResult needs { std.sys.Stdio, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } fails { ApkRunError } {
+    let arch = try { parse_apk_zip(apk_raw)? } catch { e => fail .Zip(e) }
+
+    let pkg_name = ""
+    if arch.find_entry("AndroidManifest.xml") is .Some(me) {
+        let mraw = try { extract_apk_entry(apk_raw, me)? } catch { _ => std.bytes.Bytes.with_capacity(0u64) }
+        let man = parse_manifest_axml(mraw.view_of())
+        pkg_name = man.package_name
+    }
+
+    let .Some(dex_entry) = arch.find_entry("classes.dex") else {
+        fail .NoClassesDex
+    }
+    let dex_bytes = try { extract_apk_entry(apk_raw, dex_entry)? } catch { e => fail .Zip(e) }
+    let dex_view = dex_bytes.view_of()
+    let hdr = try { parse_dex_header(dex_view, true)? } catch { e => fail .Dex(e) }
+    let methods = dex_list_defined_methods(dex_view, hdr)
+
+    let target_name = if preferred_method.len() > 0u64 { preferred_method } else { "main" }
+    let entry_code_off: u32 = 0u32
+    let entry_class = ""
+    let entry_name = ""
+    for m in methods {
+        if m.code_off > 0u32 && m.name == target_name {
+            entry_code_off = m.code_off
+            entry_class = m.class_desc.clone()
+            entry_name = m.name.clone()
+            break
+        }
+    }
+    if entry_code_off == 0u32 {
+        for m in methods {
+            if m.code_off > 0u32 {
+                entry_code_off = m.code_off
+                entry_class = m.class_desc.clone()
+                entry_name = m.name.clone()
+                break
+            }
+        }
+    }
+    if entry_code_off == 0u32 {
+        fail .NoEntryMethod
+    }
+
+    let raw_libs = Vec.new<RawSharedLib>()
+    for e in arch.entries {
+        if e.name.starts_with("lib/arm64-v8a/") && e.name.ends_with(".so") {
+            let so_bytes = try { extract_apk_entry(apk_raw, e)? } catch { er => fail .Zip(er) }
+            raw_libs.push(RawSharedLib { name: e.name.clone(), bytes: so_bytes.into_vec() })
+        }
+    }
+    let linker = try { AndroidLinker.load_all(raw_libs)? } catch { er => fail .Elf(er) }
+
+    let ci = entry_code_off.to_u64()
+    if ci + 16u64 > dex_view.len {
+        fail .Dex(.BadCodeOffset)
+    }
+    let insns_units = (a64_core.mem_read_u32(dex_view, ci + 12u64) ?? 0u32).to_u64()
+    let code_start = ci + 16u64
+    let code_bytes = insns_units * 2u64
+    if insns_units == 0u64 || code_start + code_bytes > dex_view.len {
+        fail .Dex(.BadCodeOffset)
+    }
+
+    let eng = try {
+        x64_jit.JitEngine.create(x64_jit.DEFAULT_RING_SLAB_BYTES, 12u32, 0u32)?
+    } catch {
+        e => fail .Slab(e)
+    }
+
+    // Run DT_INIT / DT_INIT_ARRAY constructors in topological dependency order!
+    linker.run_constructors(mut eng)
+
+    let out = exec_dalvik_with_linker(
+        dex_view
+        hdr
+        dex_view[code_start..(code_start + code_bytes)]
+        mut linker
+        mut eng
+        1000000u64
+    )
+    let jit_compiles = eng.stats.jit_compiles
+    let self_loops = eng.stats.self_loops_compiled
+    let slab_committed = eng.slab.committed_bytes()
+    eng.destroy()
+
+    ApkExecResult {
+        package_name: pkg_name
+        entry_class
+        entry_method: entry_name
+        returned: out.0
+        ret_val: out.1
+        dalvik_ops: out.2
+        jni_calls: out.3
+        jni_env_callbacks: linker.jni.callbacks_handled
+        jni_strings_created: linker.jni.strings.len()
+        aosp_shims: out.4
+        native_arm64_insns: out.5
+        jit_compiles
+        self_loops_compiled: self_loops
+        relocations_applied: linker.relocations_applied
+        cross_lib_relocs: linker.cross_lib_relocs
+        init_calls_run: linker.init_calls_run
+        slab_committed_bytes: slab_committed
+    }
+}
+
+// Builds a real, standards-compliant Android `.apk` ZIP archive:
+//   - `AndroidManifest.xml` (DEFLATE-compressed full binary AXML with package, SDK, permission, activity)
+//   - `classes.dex` (DEFLATE-compressed real dex\n035\0 with `Lcom/blood/Demo;->main()` + `nativeSum`)
+//   - `lib/arm64-v8a/libblooddemo.so` (Stored uncompressed `ET_DYN` with `R_AARCH64_RELATIVE`)
+pub fn build_demo_apk() -> std.bytes.Bytes {
+    let axml = build_demo_manifest_axml(
+        "com.blood.demo"
+        ".DemoActivity"
+        26u32
+        35u32
+        "android.permission.INTERNET"
+    )
+    let dex = build_demo_apk_dex()
+    let so = build_demo_arm64_so()
+
+    let files = Vec.new<ZipFileInput>()
+    files.push(ZipFileInput { name: "AndroidManifest.xml", data: axml.into_vec(), use_deflate: true })
+    files.push(ZipFileInput { name: "classes.dex", data: dex.into_vec(), use_deflate: true })
+    files.push(ZipFileInput { name: "lib/arm64-v8a/libblooddemo.so", data: so.into_vec(), use_deflate: false })
+    build_zip_archive(files)
+}

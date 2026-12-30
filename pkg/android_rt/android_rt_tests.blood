@@ -1,0 +1,167 @@
+namespace android_rt
+
+test "ELF64 AArch64 parser loads built-in Android demo ELF cleanly" {
+    let elf = build_demo_android_elf()
+    let img = parse_elf64(elf.view_of())?
+    assert img.entry_vaddr == 0x1000u64
+    assert img.segments.len() == 2u64
+    assert (img.segments[0u64].flags & PF_X) != 0u32
+    assert (img.segments[1u64].flags & PF_R) != 0u32
+}
+
+test "ARM64 Android ELF executes natively on x64_jit with Linux Bionic svc #0 syscalls" {
+    let elf = build_demo_android_elf()
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { x64_jit.LinuxVm, x64_jit.JitExec } {
+                let pair = run_elf64_bytes(elf.view_of(), 0u32, false)?
+                let res = pair.0
+                let out = pair.1
+                assert res.exit_code == 0i32
+                assert res.syscalls_handled == 3u64 // write + getpid + exit_group
+                assert res.self_loops_compiled >= 1u64
+                assert res.jit_compiles >= 1u64
+                assert out == "Hello from ARM64 Android ELF on Bloodx86sim!\n"
+            }
+        }
+    }
+}
+
+test "DEX dex\\n035\\0 parser verifies Adler-32 checksum and executes Dalvik bytecode with 0 allocs" {
+    let dex = build_demo_dex()
+    let hdr = parse_dex_header(dex.view_of(), true)?
+    assert hdr.version_num == 35u32
+    assert hdr.header_size == DEX_HEADER_SIZE.to_u32()
+
+    // Execute real Dalvik loop summing 1..=10000 = 50,005,000 + AOSP Log.i shim with 0 heap allocs!
+    let alloc_before = std.perf.heap_allocs()
+    let pair = run_dex_bytes(dex.view_of(), 100000u64)?
+    let alloc_after = std.perf.heap_allocs()
+    assert alloc_after == alloc_before
+
+    let res = pair.1
+    assert res.returned
+    assert res.ret_val == 50005000i32
+    assert res.shim_calls == 1u64
+    assert res.insns_executed == 30004u64
+}
+
+test "AndroidFleet admits 500+ lightweight micro-instances on 32 GiB RAM and plans mixed iOS+Android" {
+    let fleet = AndroidFleet.new(32u64, AndroidInstancePolicy.ultra_light())
+    assert fleet.max_instances() >= 550u64
+
+    // Admit 64 concurrent lightweight Android instances with zero single-device lock!
+    for i in 0..64u64 {
+        let slot = fleet.admit_instance((i + 1u64).to_u32(), 1000u64)
+        assert slot.is_some()
+    }
+    let sum = fleet.pool.summary()
+    assert sum.active_devices == 64u64
+
+    // Mixed fleet: 20 iOS simulators + lightweight Android instances on 32 GiB RAM
+    let mixed = plan_mixed_fleet(32u64, 20u64)
+    assert mixed.ios_count == 20u64
+    assert mixed.android_max_count >= 300u64
+}
+
+test "RFC 1951 DEFLATE inflate decompresses fixed-Huffman + LZ77 stream produced by standard zlib" {
+    // Exact raw DEFLATE from Python: zlib.compressobj(level=6, wbits=-15).compress(b"Hello Hello Hello! Bloodx86sim APK!") + flush()
+    let deflated: [u8; 28] = [
+        243u8, 72u8, 205u8, 201u8, 201u8, 87u8, 240u8, 64u8, 144u8, 138u8,
+        10u8, 78u8, 57u8, 249u8, 249u8, 41u8, 21u8, 22u8, 102u8, 197u8,
+        153u8, 185u8, 10u8, 142u8, 1u8, 222u8, 138u8, 0u8
+    ]
+    let out = inflate_raw(deflated, 64u64)?
+    let txt = out.to_str() ?? ""
+    assert txt == "Hello Hello Hello! Bloodx86sim APK!"
+}
+
+test "DEX section resolver decodes string/type/method/class tables and JNI mangling" {
+    let dex = build_demo_apk_dex()
+    let hdr = parse_dex_header(dex.view_of(), true)?
+    assert hdr.string_ids_size == 8u32
+    assert hdr.type_ids_size == 3u32
+    assert hdr.method_ids_size == 3u32
+    assert hdr.class_defs_size == 1u32
+
+    let methods = dex_list_defined_methods(dex.view_of(), hdr)
+    assert methods.len() == 2u64
+    assert methods[0u64].class_desc == "Lcom/blood/Demo;"
+    assert methods[0u64].name == "main"
+    assert !methods[0u64].is_native()
+    assert methods[0u64].code_off > 0u32
+
+    assert methods[1u64].name == "nativeSum"
+    assert methods[1u64].is_native()
+    assert methods[1u64].code_off == 0u32
+    assert jni_symbol_name(methods[1u64].class_desc, methods[1u64].name) == "Java_com_blood_Demo_nativeSum"
+}
+
+test "ARM64 ET_DYN .so dynamic loader applies R_AARCH64_RELATIVE relocations and resolves exports" {
+    let so = build_demo_arm64_so()
+    let lib = load_arm64_shared_lib("lib/arm64-v8a/libblooddemo.so", so.view_of())?
+    assert lib.relocations_applied == 1u64
+    assert lib.needed.len() == 1u64
+    assert lib.needed[0u64] == "libc.so"
+
+    let fn_addr = lib.exports.get("Java_com_blood_Demo_nativeSum") ?? 0u64
+    assert fn_addr == lib.load_bias // vaddr 0x1000 - min_vaddr 0x1000 + load_bias
+
+    // Verify R_AARCH64_RELATIVE relocation at vaddr 0x2000 (arena offset load_bias + 0x1000) was patched!
+    let relocated_ptr = a64_core.mem_read_u64(lib.mem.view_of(), lib.load_bias + 0x1000u64) ?? 0u64
+    assert relocated_ptr == fn_addr
+}
+
+test "Binary AndroidManifest.xml AXML decoder extracts package, SDK levels, permissions, and activity" {
+    let raw = build_demo_manifest_axml(
+        "com.blood.demo"
+        ".DemoActivity"
+        26u32
+        35u32
+        "android.permission.INTERNET"
+    )
+    let man = parse_manifest_axml(raw.view_of())
+    assert man.valid
+    assert man.package_name == "com.blood.demo"
+    assert man.version_name == "1.0.0"
+    assert man.version_code == 1u32
+    assert man.min_sdk == 26u32
+    assert man.target_sdk == 35u32
+    assert man.main_activity == "com.blood.demo.DemoActivity"
+    assert man.permissions.len() == 1u64
+    assert man.permissions[0u64] == "android.permission.INTERNET"
+}
+
+test "End-to-end APK execution: ZIP+DEFLATE -> AXML -> classes.dex Dalvik -> JNI -> ARM64 .so on x64_jit" {
+    let apk = build_demo_apk()
+    let sum = inspect_apk(apk.view_of())?
+    assert sum.total_entries == 3u64
+    assert sum.has_manifest
+    assert sum.has_binary_axml
+    assert sum.manifest.package_name == "com.blood.demo"
+    assert sum.manifest.main_activity == "com.blood.demo.DemoActivity"
+    assert sum.dex_count == 1u64
+    assert sum.dex_version == 35u32
+    assert sum.arm64_libs.len() == 1u64
+    assert sum.exported_jni_symbols.len() == 1u64
+    assert sum.exported_jni_symbols[0u64] == "Java_com_blood_Demo_nativeSum"
+    assert sum.relocations_applied == 1u64
+
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { x64_jit.LinuxVm, x64_jit.JitExec } {
+                let res = run_apk_bytes(apk.view_of(), "main")?
+                assert res.returned
+                assert res.package_name == "com.blood.demo"
+                // Dalvik calls JNI Java_com_blood_Demo_nativeSum(10000) = 50,005,000, then adds 42!
+                assert res.ret_val == 50005042i32
+                assert res.jni_calls == 1u64
+                assert res.aosp_shims == 1u64
+                assert res.self_loops_compiled >= 1u64
+                assert res.native_arm64_insns == 30003u64
+                assert res.relocations_applied == 1u64
+            }
+        }
+    }
+}
+

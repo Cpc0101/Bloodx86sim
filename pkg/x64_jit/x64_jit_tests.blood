@@ -636,3 +636,71 @@ test "JIT branches to address zero only halt for a return" {
         }
     }
 }
+
+test "FrameCompileBudget defers excess hot blocks within frame and resumes on begin_frame" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    // Block 1 at 0x00: ADD X0, X0, #1; B 0x10
+    // Block 2 at 0x10: ADD X0, X0, #2; RET
+    mem.put_u32_le(0u64, 0x91000400u32)  // ADD X0, X0, #1
+    mem.put_u32_le(4u64, 0x14000003u32)  // B +12 -> 0x10
+    mem.put_u32_le(16u64, 0x91000800u32) // ADD X0, X0, #2
+    mem.put_u32_le(20u64, enc_ret())
+
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            let eng = JitEngine.create(256u64 * 1024u64, 10u32, 0u32)?
+            // Very tight 1 ns budget: first block compiles (spending >=1 ns), second block defers to Tier-0!
+            eng.set_frame_budget(1u64)
+            let st = a64_core.GuestState.new()
+            let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 10u64)?
+            assert st.exit_reason == a64_core.EXIT_HALT
+            assert st.get_x(0u8) == 3u64
+            assert eng.stats.jit_compiles == 1u64
+            assert eng.frame_budget.deferrals >= 1u64
+            assert eng.stats.interp_blocks >= 1u64
+
+            // Next UI frame resets the frame compile budget -> second block compiles cleanly!
+            eng.begin_frame()
+            st.pc = 0u64
+            let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 10u64)?
+            assert st.get_x(0u8) == 6u64
+            assert eng.stats.jit_compiles == 2u64
+            eng.destroy()
+        }
+    }
+}
+
+test "tick_idle_shrink reclaims private JIT slab pages after idle timeout" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    mem.put_u32_le(0u64, enc_movz64(0u32, 42u32, 0u32))
+    mem.put_u32_le(4u64, enc_ret())
+
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            let eng = JitEngine.create(256u64 * 1024u64, 10u32, 0u32)?
+            // Lower idle_shrink_bytes to 0 so even a single 4 KiB page triggers shrink in test
+            eng.ring_policy.idle_shrink_bytes = 0u64
+            let st = a64_core.GuestState.new()
+            let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 10u64)?
+            assert st.get_x(0u8) == 42u64
+            assert eng.slab.committed_bytes() >= 4096u64
+
+            // Before 10 s idle timeout -> no shrink
+            assert eng.tick_idle_shrink(5000u64)? == 0u64
+            assert eng.idle_shrinks == 0u64
+
+            // After 10 s idle timeout -> slab drops back to 0 committed bytes!
+            let freed = eng.tick_idle_shrink(DEFAULT_IDLE_SHRINK_MS)?
+            assert freed >= 4096u64
+            assert eng.slab.committed_bytes() == 0u64
+            assert eng.idle_shrinks == 1u64
+
+            // Engine continues running seamlessly after shrink
+            st.pc = 0u64
+            st.set_x(0u8, 0u64)
+            let _ = eng.run(mut st, mut mem.slice_mut(0u64, 4096u64), 0u64, 10u64)?
+            assert st.get_x(0u8) == 42u64
+            eng.destroy()
+        }
+    }
+}

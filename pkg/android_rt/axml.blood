@@ -1,0 +1,342 @@
+namespace android_rt
+
+// Pure-Blood Android Binary XML (AXML / ResXML) Decoder & Builder for `AndroidManifest.xml`.
+//
+// Parses standard Android compiled binary XML chunks:
+//   - RES_XML_TYPE (0x0003) container
+//   - RES_STRING_POOL_TYPE (0x0001) supporting both UTF-8 (FLAG_UTF8 = 0x100) and UTF-16LE pools
+//   - RES_XML_RESOURCE_MAP_TYPE (0x0180)
+//   - RES_XML_START_ELEMENT_TYPE (0x0102) attributes (string / int_dec / int_hex / boolean)
+//
+// Extracts package name, SDK versions, permissions, and launcher activity so `inspect-apk`
+// and `run-apk` can automatically discover entry classes from real APKs without `aapt2`.
+
+pub const RES_STRING_POOL_TYPE: u16 = 0x0001u16
+pub const RES_XML_TYPE: u16 = 0x0003u16
+pub const RES_XML_START_ELEMENT_TYPE: u16 = 0x0102u16
+pub const RES_XML_END_ELEMENT_TYPE: u16 = 0x0103u16
+pub const RES_XML_RESOURCE_MAP_TYPE: u16 = 0x0180u16
+
+pub const AXML_FLAG_UTF8: u32 = 0x00000100u32
+
+pub const RES_VALUE_TYPE_STRING: u8 = 0x03u8
+pub const RES_VALUE_TYPE_INT_DEC: u8 = 0x10u8
+pub const RES_VALUE_TYPE_INT_HEX: u8 = 0x11u8
+pub const RES_VALUE_TYPE_INT_BOOLEAN: u8 = 0x12u8
+
+pub struct ApkManifest {
+    pub valid: bool
+    pub package_name: str
+    pub version_name: str
+    pub version_code: u32
+    pub min_sdk: u32
+    pub target_sdk: u32
+    pub main_activity: str
+    pub permissions: Vec<str>
+    pub activities: Vec<str>
+}
+
+pub fn ApkManifest.empty() -> ApkManifest {
+    ApkManifest {
+        valid: false
+        package_name: ""
+        version_name: ""
+        version_code: 0u32
+        min_sdk: 0u32
+        target_sdk: 0u32
+        main_activity: ""
+        permissions: Vec.new<str>()
+        activities: Vec.new<str>()
+    }
+}
+
+fn decode_utf8_len(data: [u8], pos: u64) -> (u64, u64) {
+    if pos >= data.len { return (0u64, pos) }
+    let b0 = data[pos].to_u64()
+    if (b0 & 0x80u64) != 0u64 && pos + 1u64 < data.len {
+        let len = ((b0 & 0x7fu64) << 8u64) | data[pos + 1u64].to_u64()
+        (len, pos + 2u64)
+    } else {
+        (b0, pos + 1u64)
+    }
+}
+
+fn decode_axml_string_pool(data: [u8], chunk_off: u64, chunk_sz: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if chunk_sz < 28u64 || chunk_off + chunk_sz > data.len {
+        return out
+    }
+    let string_count = (a64_core.mem_read_u32(data, chunk_off + 8u64) ?? 0u32).to_u64()
+    let flags = a64_core.mem_read_u32(data, chunk_off + 16u64) ?? 0u32
+    let strings_start = (a64_core.mem_read_u32(data, chunk_off + 20u64) ?? 0u32).to_u64()
+    let is_utf8 = (flags & AXML_FLAG_UTF8) != 0u32
+    let offsets_base = chunk_off + 28u64
+    let data_base = chunk_off + strings_start
+    let chunk_end = chunk_off + chunk_sz
+
+    let max_strings = if string_count > 4096u64 { 4096u64 } else { string_count }
+    for i in 0..max_strings {
+        if offsets_base + (i * 4u64) + 4u64 > chunk_end { break }
+        let rel = (a64_core.mem_read_u32(data, offsets_base + (i * 4u64)) ?? 0u32).to_u64()
+        let sp = data_base + rel
+        if sp >= chunk_end {
+            out.push("")
+            continue
+        }
+        if is_utf8 {
+            // UTF-8 pool entry: utf16_len (1-2 B), utf8_len (1-2 B), UTF-8 bytes, NUL
+            let p1 = decode_utf8_len(data, sp)
+            let p2 = decode_utf8_len(data, p1.1)
+            let blen = p2.0
+            let start = p2.1
+            if start + blen <= chunk_end {
+                let s = try { std.text.from_utf8_slice(data[start..(start + blen)])? } catch { _ => "" }
+                out.push(s)
+            } else {
+                out.push("")
+            }
+        } else {
+            // UTF-16LE pool entry: u16 char count (or 2x u16 if high bit set) + UTF-16LE chars
+            if sp + 2u64 > chunk_end {
+                out.push("")
+                continue
+            }
+            let c0 = (a64_core.mem_read_u16(data, sp) ?? 0u16).to_u64()
+            let cur = sp + 2u64
+            let clen = c0
+            if (c0 & 0x8000u64) != 0u64 && cur + 2u64 <= chunk_end {
+                let c1 = (a64_core.mem_read_u16(data, cur) ?? 0u16).to_u64()
+                clen = ((c0 & 0x7fffu64) << 16u64) | c1
+                cur = cur + 2u64
+            }
+            let tmp = std.bytes.Bytes.with_capacity(clen)
+            for k in 0..clen {
+                if cur + (k * 2u64) + 2u64 > chunk_end { break }
+                let ch = a64_core.mem_read_u16(data, cur + (k * 2u64)) ?? 0u16
+                if ch < 0x80u16 {
+                    tmp.push_byte(ch.to_u8())
+                } else if ch < 0x800u16 {
+                    tmp.push_byte((0xc0u16 | (ch >> 6u16)).to_u8())
+                    tmp.push_byte((0x80u16 | (ch & 0x3fu16)).to_u8())
+                } else {
+                    tmp.push_byte((0xe0u16 | (ch >> 12u16)).to_u8())
+                    tmp.push_byte((0x80u16 | ((ch >> 6u16) & 0x3fu16)).to_u8())
+                    tmp.push_byte((0x80u16 | (ch & 0x3fu16)).to_u8())
+                }
+            }
+            out.push(tmp.to_str() ?? "")
+        }
+    }
+    out
+}
+
+fn resolve_activity_name(pkg: str, raw_name: str) -> str {
+    if raw_name.starts_with(".") && pkg.len() > 0u64 {
+        "${pkg}${raw_name}"
+    } else if !raw_name.contains(".") && pkg.len() > 0u64 && raw_name.len() > 0u64 {
+        "${pkg}.${raw_name}"
+    } else {
+        raw_name.clone()
+    }
+}
+
+// Decodes a binary AndroidManifest.xml (AXML) byte slice into an `ApkManifest`.
+pub fn parse_manifest_axml(data: [u8]) -> ApkManifest {
+    let m = ApkManifest.empty()
+    if data.len < 8u64 {
+        return m
+    }
+    let root_type = a64_core.mem_read_u16(data, 0u64) ?? 0u16
+    let root_hdr_sz = (a64_core.mem_read_u16(data, 2u64) ?? 0u16).to_u64()
+    let root_sz = (a64_core.mem_read_u32(data, 4u64) ?? 0u32).to_u64()
+    if root_type != RES_XML_TYPE || root_hdr_sz < 8u64 || root_sz < 8u64 {
+        return m
+    }
+    m.valid = true
+    let end = if root_sz <= data.len { root_sz } else { data.len }
+    let strings = Vec.new<str>()
+    let pos = root_hdr_sz
+
+    while pos + 8u64 <= end {
+        let ctype = a64_core.mem_read_u16(data, pos) ?? 0u16
+        let chdr = (a64_core.mem_read_u16(data, pos + 2u64) ?? 0u16).to_u64()
+        let csz = (a64_core.mem_read_u32(data, pos + 4u64) ?? 0u32).to_u64()
+        if csz < 8u64 || pos + csz > end {
+            break
+        }
+
+        if ctype == RES_STRING_POOL_TYPE {
+            strings = decode_axml_string_pool(data, pos, csz)
+        } else if ctype == RES_XML_START_ELEMENT_TYPE && csz >= chdr + 20u64 {
+            let ext = pos + chdr
+            let name_idx = (a64_core.mem_read_u32(data, ext + 4u64) ?? 0xffffffffu32).to_u64()
+            let attr_start = (a64_core.mem_read_u16(data, ext + 8u64) ?? 20u16).to_u64()
+            let attr_size = (a64_core.mem_read_u16(data, ext + 10u64) ?? 20u16).to_u64()
+            let attr_count = (a64_core.mem_read_u16(data, ext + 12u64) ?? 0u16).to_u64()
+            let tag = if name_idx < strings.len() { strings[name_idx].clone() } else { "" }
+
+            let abase = ext + attr_start
+            for ai in 0..attr_count {
+                let aoff = abase + (ai * attr_size)
+                if aoff + 20u64 > pos + csz { break }
+                let aname_idx = (a64_core.mem_read_u32(data, aoff + 4u64) ?? 0xffffffffu32).to_u64()
+                let raw_val_idx = (a64_core.mem_read_u32(data, aoff + 8u64) ?? 0xffffffffu32).to_u64()
+                let val_type = data[aoff + 15u64]
+                let val_data = a64_core.mem_read_u32(data, aoff + 16u64) ?? 0u32
+                let aname = if aname_idx < strings.len() { strings[aname_idx].clone() } else { "" }
+                let str_val = if raw_val_idx < strings.len() {
+                    strings[raw_val_idx].clone()
+                } else if val_type == RES_VALUE_TYPE_STRING && val_data.to_u64() < strings.len() {
+                    strings[val_data.to_u64()].clone()
+                } else {
+                    ""
+                }
+
+                if tag == "manifest" {
+                    if aname == "package" { m.package_name = str_val }
+                    else if aname == "versionName" { m.version_name = str_val }
+                    else if aname == "versionCode" { m.version_code = val_data }
+                } else if tag == "uses-sdk" {
+                    if aname == "minSdkVersion" { m.min_sdk = val_data }
+                    else if aname == "targetSdkVersion" { m.target_sdk = val_data }
+                } else if tag == "uses-permission" {
+                    if aname == "name" && str_val.len() > 0u64 {
+                        m.permissions.push(str_val)
+                    }
+                } else if tag == "activity" {
+                    if aname == "name" && str_val.len() > 0u64 {
+                        let full = resolve_activity_name(m.package_name, str_val)
+                        if m.main_activity.len() == 0u64 {
+                            m.main_activity = full.clone()
+                        }
+                        m.activities.push(full)
+                    }
+                }
+            }
+        }
+        pos = pos + csz
+    }
+    m
+}
+
+// Builds a standards-compliant binary AndroidManifest.xml (AXML UTF-8 string pool + XML elements).
+pub fn build_demo_manifest_axml(
+    pkg: str
+    activity: str
+    min_sdk: u32
+    target_sdk: u32
+    permission: str
+) -> std.bytes.Bytes {
+    // Fixed string pool indices:
+    //  0: "manifest"
+    //  1: "package"
+    //  2: pkg
+    //  3: "versionName"
+    //  4: "1.0.0"
+    //  5: "versionCode"
+    //  6: "uses-sdk"
+    //  7: "minSdkVersion"
+    //  8: "targetSdkVersion"
+    //  9: "uses-permission"
+    // 10: "name"
+    // 11: permission
+    // 12: "activity"
+    // 13: activity
+    let pool_strs = [
+        "manifest", "package", pkg.clone(), "versionName", "1.0.0",
+        "versionCode", "uses-sdk", "minSdkVersion", "targetSdkVersion",
+        "uses-permission", "name", permission.clone(), "activity", activity.clone()
+    ]
+    let n_str: u32 = 14u32
+
+    // Encode UTF-8 string pool payload
+    let str_data = std.bytes.Bytes.with_capacity(256u64)
+    let str_offs = [0u32; 14]
+    for i in 0..14u64 {
+        str_offs[i] = str_data.len().to_u32()
+        let raw: [u8] = pool_strs[i]
+        str_data.push_byte(raw.len.to_u8()) // utf16 len
+        str_data.push_byte(raw.len.to_u8()) // utf8 len
+        str_data.push_bytes(raw)
+        str_data.push_byte(0u8)
+    }
+    while (str_data.len() & 3u64) != 0u64 { str_data.push_byte(0u8) }
+
+    let sp_strings_start: u32 = 28u32 + (n_str * 4u32)
+    let sp_size: u32 = sp_strings_start + str_data.len().to_u32()
+
+    let body = std.bytes.Bytes.with_capacity(512u64)
+    // 1. RES_STRING_POOL_TYPE chunk
+    body.push_u16_le(RES_STRING_POOL_TYPE)
+    body.push_u16_le(28u16)
+    body.push_u32_le(sp_size)
+    body.push_u32_le(n_str)
+    body.push_u32_le(0u32) // styleCount
+    body.push_u32_le(AXML_FLAG_UTF8)
+    body.push_u32_le(sp_strings_start)
+    body.push_u32_le(0u32) // stylesStart
+    for i in 0..14u64 { body.push_u32_le(str_offs[i]) }
+    body.push_bytes(str_data.view_of())
+
+    // Helper: emit START_ELEMENT(tag_idx, attrs: [(name_idx, raw_str_idx, val_type, val_data)])
+    // <manifest package=pkg versionName="1.0.0" versionCode=1>
+    body.push_u16_le(RES_XML_START_ELEMENT_TYPE)
+    body.push_u16_le(16u16) // header size
+    body.push_u32_le(16u32 + 20u32 + (3u32 * 20u32))
+    body.push_u32_le(1u32); body.push_u32_le(0xffffffffu32) // line, comment
+    body.push_u32_le(0xffffffffu32); body.push_u32_le(0u32) // ns, tag="manifest"
+    body.push_u16_le(20u16); body.push_u16_le(20u16); body.push_u16_le(3u16)
+    body.push_u16_le(0u16); body.push_u16_le(0u16); body.push_u16_le(0u16)
+    // attr 0: package=str[2]
+    body.push_u32_le(0xffffffffu32); body.push_u32_le(1u32); body.push_u32_le(2u32)
+    body.push_u16_le(8u16); body.push_byte(0u8); body.push_byte(RES_VALUE_TYPE_STRING); body.push_u32_le(2u32)
+    // attr 1: versionName=str[4]
+    body.push_u32_le(0xffffffffu32); body.push_u32_le(3u32); body.push_u32_le(4u32)
+    body.push_u16_le(8u16); body.push_byte(0u8); body.push_byte(RES_VALUE_TYPE_STRING); body.push_u32_le(4u32)
+    // attr 2: versionCode=1
+    body.push_u32_le(0xffffffffu32); body.push_u32_le(5u32); body.push_u32_le(0xffffffffu32)
+    body.push_u16_le(8u16); body.push_byte(0u8); body.push_byte(RES_VALUE_TYPE_INT_DEC); body.push_u32_le(1u32)
+
+    // <uses-sdk minSdkVersion=min_sdk targetSdkVersion=target_sdk>
+    body.push_u16_le(RES_XML_START_ELEMENT_TYPE)
+    body.push_u16_le(16u16)
+    body.push_u32_le(16u32 + 20u32 + (2u32 * 20u32))
+    body.push_u32_le(2u32); body.push_u32_le(0xffffffffu32)
+    body.push_u32_le(0xffffffffu32); body.push_u32_le(6u32) // tag="uses-sdk"
+    body.push_u16_le(20u16); body.push_u16_le(20u16); body.push_u16_le(2u16)
+    body.push_u16_le(0u16); body.push_u16_le(0u16); body.push_u16_le(0u16)
+    body.push_u32_le(0xffffffffu32); body.push_u32_le(7u32); body.push_u32_le(0xffffffffu32)
+    body.push_u16_le(8u16); body.push_byte(0u8); body.push_byte(RES_VALUE_TYPE_INT_DEC); body.push_u32_le(min_sdk)
+    body.push_u32_le(0xffffffffu32); body.push_u32_le(8u32); body.push_u32_le(0xffffffffu32)
+    body.push_u16_le(8u16); body.push_byte(0u8); body.push_byte(RES_VALUE_TYPE_INT_DEC); body.push_u32_le(target_sdk)
+
+    // <uses-permission name=permission>
+    body.push_u16_le(RES_XML_START_ELEMENT_TYPE)
+    body.push_u16_le(16u16)
+    body.push_u32_le(16u32 + 20u32 + 20u32)
+    body.push_u32_le(3u32); body.push_u32_le(0xffffffffu32)
+    body.push_u32_le(0xffffffffu32); body.push_u32_le(9u32) // tag="uses-permission"
+    body.push_u16_le(20u16); body.push_u16_le(20u16); body.push_u16_le(1u16)
+    body.push_u16_le(0u16); body.push_u16_le(0u16); body.push_u16_le(0u16)
+    body.push_u32_le(0xffffffffu32); body.push_u32_le(10u32); body.push_u32_le(11u32)
+    body.push_u16_le(8u16); body.push_byte(0u8); body.push_byte(RES_VALUE_TYPE_STRING); body.push_u32_le(11u32)
+
+    // <activity name=activity>
+    body.push_u16_le(RES_XML_START_ELEMENT_TYPE)
+    body.push_u16_le(16u16)
+    body.push_u32_le(16u32 + 20u32 + 20u32)
+    body.push_u32_le(4u32); body.push_u32_le(0xffffffffu32)
+    body.push_u32_le(0xffffffffu32); body.push_u32_le(12u32) // tag="activity"
+    body.push_u16_le(20u16); body.push_u16_le(20u16); body.push_u16_le(1u16)
+    body.push_u16_le(0u16); body.push_u16_le(0u16); body.push_u16_le(0u16)
+    body.push_u32_le(0xffffffffu32); body.push_u32_le(10u32); body.push_u32_le(13u32)
+    body.push_u16_le(8u16); body.push_byte(0u8); body.push_byte(RES_VALUE_TYPE_STRING); body.push_u32_le(13u32)
+
+    let total_sz: u32 = 8u32 + body.len().to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_sz.to_u64())
+    out.push_u16_le(RES_XML_TYPE)
+    out.push_u16_le(8u16)
+    out.push_u32_le(total_sz)
+    out.push_bytes(body.view_of())
+    out
+}

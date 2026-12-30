@@ -1,0 +1,572 @@
+namespace android_rt
+
+// Pure-Blood Zero-Dependency ZIP / APK Container Parser & RFC 1951 Inflate (DEFLATE) Decompressor.
+//
+// Designed for lightweight single-host multi-instance Android APK execution:
+//   - Parses ZIP End-of-Central-Directory (EOCD), Central Directory (CDH), and Local File Headers (LFH).
+//   - Supports BOTH Stored (method 0, zero-copy) and Deflate (method 8, full RFC 1951 Inflate:
+//     uncompressed blocks, fixed Huffman, and dynamic Huffman + LZ77 sliding window).
+//   - Standard IEEE 802.3 CRC-32 verifier.
+//   - Includes `build_zip_archive` so tests/demos produce 100% standard `.apk` files verifiable by `unzip -t`.
+
+pub const ZIP_SIG_LFH: u32 = 0x04034b50u32
+pub const ZIP_SIG_CDH: u32 = 0x02014b50u32
+pub const ZIP_SIG_EOCD: u32 = 0x06054b50u32
+
+pub const ZIP_METHOD_STORE: u16 = 0u16
+pub const ZIP_METHOD_DEFLATE: u16 = 8u16
+
+@derive(Copy, Eq, Show)
+pub enum ZipError {
+    TooSmall
+    NoEocd
+    BadCentralDir
+    BadLocalHeader
+    UnsupportedMethod
+    CorruptDeflate
+    BadCrc32
+    EntryNotFound
+}
+
+pub struct ApkEntry {
+    pub name: str
+    pub method: u16
+    pub crc32: u32
+    pub compressed_size: u64
+    pub uncompressed_size: u64
+    pub local_header_off: u64
+}
+
+pub struct ApkArchive {
+    pub entries: Vec<ApkEntry>
+}
+
+// Standard IEEE 802.3 CRC-32 (polynomial 0xedb88320 reflected).
+@overflow(wrap)
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xffffffffu32
+    for i in 0..data.len {
+        crc = crc ^ data[i].to_u32()
+        for _b in 0..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xedb88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xffffffffu32
+}
+
+// Locate End-Of-Central-Directory (EOCD) scanning backward up to 64 KiB + 22 bytes.
+fn find_eocd(data: [u8]) -> Option<u64> {
+    if data.len < 22u64 {
+        return .None
+    }
+    let min_pos = if data.len > 65557u64 { data.len - 65557u64 } else { 0u64 }
+    let pos = data.len - 22u64
+    loop {
+        let sig = a64_core.mem_read_u32(data, pos) ?? 0u32
+        if sig == ZIP_SIG_EOCD {
+            let comment_len = (a64_core.mem_read_u16(data, pos + 20u64) ?? 0u16).to_u64()
+            if pos + 22u64 + comment_len == data.len {
+                return .Some(pos)
+            }
+        }
+        if pos == min_pos {
+            break
+        }
+        pos = pos - 1u64
+    }
+    .None
+}
+
+// Zero-copy parses the Central Directory of a ZIP/APK byte slice.
+pub fn parse_apk_zip(data: [u8]) -> ApkArchive fails { ZipError } {
+    if data.len < 22u64 {
+        fail .TooSmall
+    }
+    let .Some(eocd_off) = find_eocd(data) else {
+        fail .NoEocd
+    }
+    let total_entries = (a64_core.mem_read_u16(data, eocd_off + 10u64) ?? 0u16).to_u64()
+    let cd_size = (a64_core.mem_read_u32(data, eocd_off + 12u64) ?? 0u32).to_u64()
+    let cd_off = (a64_core.mem_read_u32(data, eocd_off + 16u64) ?? 0u32).to_u64()
+
+    if cd_off + cd_size > data.len {
+        fail .BadCentralDir
+    }
+
+    let entries = Vec.with_capacity<ApkEntry>(total_entries)
+    let pos = cd_off
+    let cd_end = cd_off + cd_size
+
+    for _i in 0..total_entries {
+        if pos + 46u64 > cd_end {
+            fail .BadCentralDir
+        }
+        let sig = a64_core.mem_read_u32(data, pos) ?? 0u32
+        if sig != ZIP_SIG_CDH {
+            fail .BadCentralDir
+        }
+        let method = a64_core.mem_read_u16(data, pos + 10u64) ?? 0u16
+        let crc = a64_core.mem_read_u32(data, pos + 16u64) ?? 0u32
+        let comp_sz = (a64_core.mem_read_u32(data, pos + 20u64) ?? 0u32).to_u64()
+        let uncomp_sz = (a64_core.mem_read_u32(data, pos + 24u64) ?? 0u32).to_u64()
+        let name_len = (a64_core.mem_read_u16(data, pos + 28u64) ?? 0u16).to_u64()
+        let extra_len = (a64_core.mem_read_u16(data, pos + 30u64) ?? 0u16).to_u64()
+        let comment_len = (a64_core.mem_read_u16(data, pos + 32u64) ?? 0u16).to_u64()
+        let lfh_off = (a64_core.mem_read_u32(data, pos + 42u64) ?? 0u32).to_u64()
+
+        if pos + 46u64 + name_len + extra_len + comment_len > cd_end {
+            fail .BadCentralDir
+        }
+        let name_slice = data[(pos + 46u64)..(pos + 46u64 + name_len)]
+        let name = try { std.text.from_utf8_slice(name_slice)? } catch { _ => "" }
+
+        entries.push(ApkEntry {
+            name
+            method
+            crc32: crc
+            compressed_size: comp_sz
+            uncompressed_size: uncomp_sz
+            local_header_off: lfh_off
+        })
+        pos = pos + 46u64 + name_len + extra_len + comment_len
+    }
+
+    ApkArchive { entries }
+}
+
+// ---------- RFC 1951 DEFLATE (Inflate) Pure-Blood Decompressor ----------
+
+struct BitReader {
+    pub pos: u64
+    pub bit_buf: u64
+    pub bit_cnt: u32
+}
+
+fn BitReader.new() -> BitReader {
+    BitReader { pos: 0u64, bit_buf: 0u64, bit_cnt: 0u32 }
+}
+
+fn BitReader.ensure(mut r: BitReader, src: [u8], need: u32) -> bool {
+    while r.bit_cnt < need {
+        if r.pos >= src.len {
+            return false
+        }
+        r.bit_buf = r.bit_buf | (src[r.pos].to_u64() << r.bit_cnt.to_u64())
+        r.pos = r.pos + 1u64
+        r.bit_cnt = r.bit_cnt + 8u32
+    }
+    true
+}
+
+fn BitReader.read_bits(mut r: BitReader, src: [u8], n: u32) -> Option<u32> {
+    if n == 0u32 {
+        return .Some(0u32)
+    }
+    if !r.ensure(src, n) {
+        return .None
+    }
+    let mask = (1u64 << n.to_u64()) - 1u64
+    let v = (r.bit_buf & mask).to_u32()
+    r.bit_buf = r.bit_buf >> n.to_u64()
+    r.bit_cnt = r.bit_cnt - n
+    .Some(v)
+}
+
+fn BitReader.align_byte(mut r: BitReader) {
+    let drop = r.bit_cnt & 7u32
+    r.bit_buf = r.bit_buf >> drop.to_u64()
+    r.bit_cnt = r.bit_cnt - drop
+}
+
+// Canonical Huffman table (max 15-bit codes, max 288 symbols).
+struct HuffTable {
+    pub count: [u16; 16]
+    pub symbol: [u16; 288]
+}
+
+fn HuffTable.build(lengths: [u8], num_syms: u64) -> Option<HuffTable> {
+    let count = [0u16; 16]
+    let symbol = [0u16; 288]
+    for i in 0..num_syms {
+        let len = lengths[i].to_u64()
+        if len > 15u64 { return .None }
+        count[len] = count[len] + 1u16
+    }
+    // Check oversubscribed (except all-zero table which is allowed for unused distance table)
+    if count[0u64].to_u64() != num_syms {
+        let left: i32 = 1i32
+        for len in 1..16u64 {
+            left = left << 1i32
+            left = left - count[len].to_i32()
+            if left < 0i32 { return .None }
+        }
+    }
+    let offs = [0u16; 16]
+    for len in 1..15u64 {
+        offs[len + 1u64] = offs[len] + count[len]
+    }
+    for i in 0..num_syms {
+        let len = lengths[i].to_u64()
+        if len != 0u64 {
+            let idx = offs[len].to_u64()
+            if idx >= 288u64 { return .None }
+            symbol[idx] = i.to_u16()
+            offs[len] = offs[len] + 1u16
+        }
+    }
+    .Some(HuffTable { count, symbol })
+}
+
+fn HuffTable.decode(t: HuffTable, mut r: BitReader, src: [u8]) -> Option<u16> {
+    let code: i32 = 0i32
+    let first: i32 = 0i32
+    let index: i32 = 0i32
+    for len in 1..16u64 {
+        let .Some(bit) = r.read_bits(src, 1u32) else { return .None }
+        code = code | bit.to_i32()
+        let cnt = t.count[len].to_i32()
+        if code - cnt < first {
+            let pos = (index + (code - first)).to_u64()
+            if pos >= 288u64 { return .None }
+            return .Some(t.symbol[pos])
+        }
+        index = index + cnt
+        first = (first + cnt) << 1i32
+        code = code << 1i32
+    }
+    .None
+}
+
+fn inflate_codes(
+    mut r: BitReader
+    src: [u8]
+    lit_tbl: HuffTable
+    dist_tbl: HuffTable
+    mut out: std.bytes.Bytes
+) -> bool {
+    let len_base: [u16; 29] = [
+        3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16,
+        11u16, 13u16, 15u16, 17u16, 19u16, 23u16, 27u16, 31u16,
+        35u16, 43u16, 51u16, 59u16, 67u16, 83u16, 99u16, 115u16,
+        131u16, 163u16, 195u16, 227u16, 258u16
+    ]
+    let len_extra: [u8; 29] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8,
+        3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8,
+        5u8, 5u8, 5u8, 5u8, 0u8
+    ]
+    let dist_base: [u16; 30] = [
+        1u16, 2u16, 3u16, 4u16, 5u16, 7u16, 9u16, 13u16,
+        17u16, 25u16, 33u16, 49u16, 65u16, 97u16, 129u16, 193u16,
+        257u16, 385u16, 513u16, 769u16, 1025u16, 1537u16, 2049u16, 3073u16,
+        4097u16, 6145u16, 8193u16, 12289u16, 16385u16, 24577u16
+    ]
+    let dist_extra: [u8; 30] = [
+        0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8,
+        3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 6u8,
+        7u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8,
+        11u8, 11u8, 12u8, 12u8, 13u8, 13u8
+    ]
+
+    loop {
+        let .Some(sym) = lit_tbl.decode(mut r, src) else { return false }
+        if sym < 256u16 {
+            out.push_byte(sym.to_u8())
+        } else if sym == 256u16 {
+            return true
+        } else {
+            let lidx = (sym - 257u16).to_u64()
+            if lidx >= 29u64 { return false }
+            let .Some(lex) = r.read_bits(src, len_extra[lidx].to_u32()) else { return false }
+            let match_len = len_base[lidx].to_u64() + lex.to_u64()
+
+            let .Some(dsym) = dist_tbl.decode(mut r, src) else { return false }
+            let didx = dsym.to_u64()
+            if didx >= 30u64 { return false }
+            let .Some(dex) = r.read_bits(src, dist_extra[didx].to_u32()) else { return false }
+            let dist = dist_base[didx].to_u64() + dex.to_u64()
+
+            if dist == 0u64 || dist > out.len() {
+                return false
+            }
+            for _k in 0..match_len {
+                let b = out.byte(out.len() - dist)
+                out.push_byte(b)
+            }
+        }
+    }
+}
+
+// Pure-Blood RFC 1951 raw DEFLATE decompressor.
+pub fn inflate_raw(src: [u8], hint_out_size: u64) -> std.bytes.Bytes fails { ZipError } {
+    let cap = if hint_out_size > 0u64 && hint_out_size <= 64u64 * 1024u64 * 1024u64 {
+        hint_out_size
+    } else {
+        src.len * 2u64
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let r = BitReader.new()
+
+    let bfinal: u32 = 0u32
+    while bfinal == 0u32 {
+        let .Some(bf) = r.read_bits(src, 1u32) else { fail .CorruptDeflate }
+        let .Some(btype) = r.read_bits(src, 2u32) else { fail .CorruptDeflate }
+        bfinal = bf
+
+        if btype == 0u32 {
+            // Uncompressed stored block
+            r.align_byte()
+            let .Some(len_u) = r.read_bits(src, 16u32) else { fail .CorruptDeflate }
+            let .Some(nlen_u) = r.read_bits(src, 16u32) else { fail .CorruptDeflate }
+            if ((len_u ^ nlen_u) & 0xffffu32) != 0xffffu32 {
+                fail .CorruptDeflate
+            }
+            for _k in 0..len_u.to_u64() {
+                let .Some(byte_v) = r.read_bits(src, 8u32) else { fail .CorruptDeflate }
+                out.push_byte(byte_v.to_u8())
+            }
+        } else if btype == 1u32 {
+            // Fixed Huffman codes (RFC 1951 Section 3.2.6)
+            let lit_lens = [0u8; 288]
+            for i in 0..144u64 { lit_lens[i] = 8u8 }
+            for i in 144..256u64 { lit_lens[i] = 9u8 }
+            for i in 256..280u64 { lit_lens[i] = 7u8 }
+            for i in 280..288u64 { lit_lens[i] = 8u8 }
+            let dist_lens = [5u8; 32]
+            let .Some(lit_tbl) = HuffTable.build(lit_lens, 288u64) else { fail .CorruptDeflate }
+            let .Some(dist_tbl) = HuffTable.build(dist_lens, 32u64) else { fail .CorruptDeflate }
+            if !inflate_codes(mut r, src, lit_tbl, dist_tbl, mut out) {
+                fail .CorruptDeflate
+            }
+        } else if btype == 2u32 {
+            // Dynamic Huffman codes (RFC 1951 Section 3.2.7)
+            let .Some(hlit_raw) = r.read_bits(src, 5u32) else { fail .CorruptDeflate }
+            let .Some(hdist_raw) = r.read_bits(src, 5u32) else { fail .CorruptDeflate }
+            let .Some(hclen_raw) = r.read_bits(src, 4u32) else { fail .CorruptDeflate }
+            let nlen = (hlit_raw + 257u32).to_u64()
+            let ndist = (hdist_raw + 1u32).to_u64()
+            let ncode = (hclen_raw + 4u32).to_u64()
+            if nlen > 286u64 || ndist > 30u64 {
+                fail .CorruptDeflate
+            }
+            let order: [u8; 19] = [
+                16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8, 10u8, 5u8,
+                11u8, 4u8, 12u8, 3u8, 13u8, 2u8, 14u8, 1u8, 15u8
+            ]
+            let code_lens = [0u8; 19]
+            for i in 0..ncode {
+                let .Some(cl) = r.read_bits(src, 3u32) else { fail .CorruptDeflate }
+                code_lens[order[i].to_u64()] = cl.to_u8()
+            }
+            let .Some(code_tbl) = HuffTable.build(code_lens, 19u64) else { fail .CorruptDeflate }
+
+            let all_lens = [0u8; 320]
+            let total = nlen + ndist
+            let idx: u64 = 0u64
+            while idx < total {
+                let .Some(sym) = code_tbl.decode(mut r, src) else { fail .CorruptDeflate }
+                if sym < 16u16 {
+                    all_lens[idx] = sym.to_u8()
+                    idx = idx + 1u64
+                } else {
+                    let rep_val: u8 = 0u8
+                    let rep_cnt: u64 = 0u64
+                    if sym == 16u16 {
+                        if idx == 0u64 { fail .CorruptDeflate }
+                        rep_val = all_lens[idx - 1u64]
+                        let .Some(ex) = r.read_bits(src, 2u32) else { fail .CorruptDeflate }
+                        rep_cnt = 3u64 + ex.to_u64()
+                    } else if sym == 17u16 {
+                        let .Some(ex) = r.read_bits(src, 3u32) else { fail .CorruptDeflate }
+                        rep_cnt = 3u64 + ex.to_u64()
+                    } else {
+                        let .Some(ex) = r.read_bits(src, 7u32) else { fail .CorruptDeflate }
+                        rep_cnt = 11u64 + ex.to_u64()
+                    }
+                    if idx + rep_cnt > total { fail .CorruptDeflate }
+                    for _k in 0..rep_cnt {
+                        all_lens[idx] = rep_val
+                        idx = idx + 1u64
+                    }
+                }
+            }
+            let lit_lens = [0u8; 288]
+            for i in 0..nlen { lit_lens[i] = all_lens[i] }
+            let dist_lens = [0u8; 32]
+            for i in 0..ndist { dist_lens[i] = all_lens[nlen + i] }
+            let .Some(lit_tbl) = HuffTable.build(lit_lens, nlen) else { fail .CorruptDeflate }
+            let .Some(dist_tbl) = HuffTable.build(dist_lens, ndist) else { fail .CorruptDeflate }
+            if !inflate_codes(mut r, src, lit_tbl, dist_tbl, mut out) {
+                fail .CorruptDeflate
+            }
+        } else {
+            fail .CorruptDeflate
+        }
+    }
+    out
+}
+
+// Extracts and CRC32-verifies one entry from an APK/ZIP byte slice.
+pub fn extract_apk_entry(data: [u8], entry: ApkEntry) -> std.bytes.Bytes fails { ZipError } {
+    let lfh = entry.local_header_off
+    if lfh + 30u64 > data.len {
+        fail .BadLocalHeader
+    }
+    let sig = a64_core.mem_read_u32(data, lfh) ?? 0u32
+    if sig != ZIP_SIG_LFH {
+        fail .BadLocalHeader
+    }
+    let name_len = (a64_core.mem_read_u16(data, lfh + 26u64) ?? 0u16).to_u64()
+    let extra_len = (a64_core.mem_read_u16(data, lfh + 28u64) ?? 0u16).to_u64()
+    let payload_off = lfh + 30u64 + name_len + extra_len
+    if payload_off + entry.compressed_size > data.len {
+        fail .BadLocalHeader
+    }
+    let payload = data[payload_off..(payload_off + entry.compressed_size)]
+
+    let out = if entry.method == ZIP_METHOD_STORE {
+        let b = std.bytes.Bytes.with_capacity(payload.len)
+        b.push_bytes(payload)
+        b
+    } else if entry.method == ZIP_METHOD_DEFLATE {
+        inflate_raw(payload, entry.uncompressed_size)?
+    } else {
+        fail .UnsupportedMethod
+    }
+
+    let actual_crc = crc32_ieee(out.view_of())
+    if entry.crc32 != 0u32 && actual_crc != entry.crc32 {
+        fail .BadCrc32
+    }
+    out
+}
+
+pub fn ApkArchive.find_entry(a: ApkArchive, name: str) -> Option<ApkEntry> {
+    for e in a.entries {
+        if e.name == name {
+            return .Some(ApkEntry {
+                name: e.name.clone()
+                method: e.method
+                crc32: e.crc32
+                compressed_size: e.compressed_size
+                uncompressed_size: e.uncompressed_size
+                local_header_off: e.local_header_off
+            })
+        }
+    }
+    .None
+}
+
+// ---------- Standard ZIP/APK Writer (for self-contained tests & demos) ----------
+
+// Wraps raw bytes into a valid RFC 1951 DEFLATE stored-block stream (verifies deflate path cleanly).
+pub fn deflate_wrap_stored(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len + 16u64)
+    let off: u64 = 0u64
+    if raw.len == 0u64 {
+        out.push_byte(0x01u8) // BFINAL=1, BTYPE=00
+        out.push_u16_le(0u16)
+        out.push_u16_le(0xffffu16)
+        return out
+    }
+    while off < raw.len {
+        let rem = raw.len - off
+        let chunk = if rem > 65535u64 { 65535u64 } else { rem }
+        let is_final: u8 = if off + chunk >= raw.len { 1u8 } else { 0u8 }
+        out.push_byte(is_final) // BTYPE=00
+        let clen = chunk.to_u16()
+        out.push_u16_le(clen)
+        out.push_u16_le(clen ^ 0xffffu16)
+        out.push_bytes(raw[off..(off + chunk)])
+        off = off + chunk
+    }
+    out
+}
+
+pub struct ZipFileInput {
+    pub name: str
+    pub data: Vec<u8>
+    pub use_deflate: bool
+}
+
+// Builds a 100% standards-compliant ZIP/APK archive (verifiable by `unzip -t`).
+pub fn build_zip_archive(files: Vec<ZipFileInput>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let cd = std.bytes.Bytes.with_capacity(1024u64)
+    let count: u16 = 0u16
+
+    for f in files {
+        let lfh_off = out.len().to_u32()
+        let raw_view: [u8] = f.data
+        let crc = crc32_ieee(raw_view)
+        let uncomp_sz = raw_view.len.to_u32()
+        let method = if f.use_deflate { ZIP_METHOD_DEFLATE } else { ZIP_METHOD_STORE }
+        let payload = if f.use_deflate {
+            deflate_wrap_stored(raw_view)
+        } else {
+            let b = std.bytes.Bytes.with_capacity(raw_view.len)
+            b.push_bytes(raw_view)
+            b
+        }
+        let comp_sz = payload.len().to_u32()
+        let name_bytes: [u8] = f.name
+        let name_len = name_bytes.len.to_u16()
+
+        // Local File Header (30 bytes + name + payload)
+        out.push_u32_le(ZIP_SIG_LFH)
+        out.push_u16_le(20u16) // version needed: 2.0
+        out.push_u16_le(0u16)  // flags
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)  // mod time
+        out.push_u16_le(0u16)  // mod date
+        out.push_u32_le(crc)
+        out.push_u32_le(comp_sz)
+        out.push_u32_le(uncomp_sz)
+        out.push_u16_le(name_len)
+        out.push_u16_le(0u16)  // extra len
+        out.push_bytes(name_bytes)
+        out.push_bytes(payload.view_of())
+
+        // Central Directory Header (46 bytes + name)
+        cd.push_u32_le(ZIP_SIG_CDH)
+        cd.push_u16_le(20u16) // version made by
+        cd.push_u16_le(20u16) // version needed
+        cd.push_u16_le(0u16)  // flags
+        cd.push_u16_le(method)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(crc)
+        cd.push_u32_le(comp_sz)
+        cd.push_u32_le(uncomp_sz)
+        cd.push_u16_le(name_len)
+        cd.push_u16_le(0u16)  // extra len
+        cd.push_u16_le(0u16)  // comment len
+        cd.push_u16_le(0u16)  // disk start
+        cd.push_u16_le(0u16)  // internal attr
+        cd.push_u32_le(0u32)  // external attr
+        cd.push_u32_le(lfh_off)
+        cd.push_bytes(name_bytes)
+
+        count = count + 1u16
+    }
+
+    let cd_off = out.len().to_u32()
+    let cd_sz = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+
+    // End of Central Directory (22 bytes)
+    out.push_u32_le(ZIP_SIG_EOCD)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_sz)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+    out
+}

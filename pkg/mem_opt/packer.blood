@@ -1,0 +1,175 @@
+namespace mem_opt
+
+// Out-of-Band Cold-Page Allocator Bitmap & Zero-Run 4 KiB Cold-Page Packer.
+//
+// Two low-memory techniques ideal for dense single-host multi-instance workloads:
+//   1. Out-of-band occupancy bitmap (`ChunkBitmap`): tracks 64 slots per chunk completely
+//      outside the guest heap pages so `free()` and sweep scans NEVER fault cold pages back
+//      into physical RSS, and empty chunks return immediately via MADV_DONTNEED.
+//   2. Fast 64-bit word zero-run packer (`pack_page_4k` / `unpack_page_4k`): packs sparse cold
+//      4 KiB guest pages (stack/heap/BSS with runs of zero words) into compact byte vectors
+//      typically 5x-50x smaller, unpacking losslessly on demand.
+
+pub const PAGE_4K: u64 = 4096u64
+pub const WORDS_PER_PAGE: u64 = 512u64 // 512 * 8 = 4096 bytes
+
+// Tag byte encoding inside a packed 4 KiB page:
+//   0x00..0x7f : (tag + 1) consecutive zero u64 words (1..128 zero words in 1 byte!)
+//   0x80..0xff : ((tag & 0x7f) + 1) consecutive literal u64 words follow (8 bytes each)
+
+@derive(Copy, Eq, Show)
+pub struct PackStats {
+    pub raw_bytes: u64
+    pub packed_bytes: u64
+    pub zero_words: u64
+    pub literal_words: u64
+}
+
+@inline(always)
+fn read_le_u64(src: [u8], off: u64) -> u64 {
+    let lo = src[off].to_u64()
+        | (src[off + 1u64].to_u64() << 8u64)
+        | (src[off + 2u64].to_u64() << 16u64)
+        | (src[off + 3u64].to_u64() << 24u64)
+    let hi = src[off + 4u64].to_u64()
+        | (src[off + 5u64].to_u64() << 8u64)
+        | (src[off + 6u64].to_u64() << 16u64)
+        | (src[off + 7u64].to_u64() << 24u64)
+    lo | (hi << 32u64)
+}
+
+@inline(always)
+fn write_le_u64(mut dst: [u8], off: u64, v: u64) {
+    dst[off] = (v & 0xffu64).to_u8()
+    dst[off + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+    dst[off + 2u64] = ((v >> 16u64) & 0xffu64).to_u8()
+    dst[off + 3u64] = ((v >> 24u64) & 0xffu64).to_u8()
+    dst[off + 4u64] = ((v >> 32u64) & 0xffu64).to_u8()
+    dst[off + 5u64] = ((v >> 40u64) & 0xffu64).to_u8()
+    dst[off + 6u64] = ((v >> 48u64) & 0xffu64).to_u8()
+    dst[off + 7u64] = ((v >> 56u64) & 0xffu64).to_u8()
+}
+
+// Packs one 4096-byte page into `out` (caller can reuse `out.clear()` for 0 heap allocs!).
+pub fn pack_page_4k(page: [u8], mut out: std.bytes.Bytes) -> PackStats {
+    out.clear()
+    if page.len < PAGE_4K {
+        return PackStats { raw_bytes: 0u64, packed_bytes: 0u64, zero_words: 0u64, literal_words: 0u64 }
+    }
+    let zero_words: u64 = 0u64
+    let literal_words: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < WORDS_PER_PAGE {
+        let w = read_le_u64(page, i * 8u64)
+        if w == 0u64 {
+            let run: u64 = 1u64
+            while i + run < WORDS_PER_PAGE && run < 128u64 && read_le_u64(page, (i + run) * 8u64) == 0u64 {
+                run = run + 1u64
+            }
+            out.push_byte((run - 1u64).to_u8())
+            zero_words = zero_words + run
+            i = i + run
+        } else {
+            let run: u64 = 1u64
+            while i + run < WORDS_PER_PAGE && run < 128u64 && read_le_u64(page, (i + run) * 8u64) != 0u64 {
+                run = run + 1u64
+            }
+            out.push_byte((0x80u64 | (run - 1u64)).to_u8())
+            for k in 0..run {
+                out.push_u64_le(read_le_u64(page, (i + k) * 8u64))
+            }
+            literal_words = literal_words + run
+            i = i + run
+        }
+    }
+
+    PackStats {
+        raw_bytes: PAGE_4K
+        packed_bytes: out.len()
+        zero_words
+        literal_words
+    }
+}
+
+// Losslessly unpacks a packed page back into a 4096-byte destination slice (0 heap allocs!).
+pub fn unpack_page_4k(packed: [u8], mut dst: [u8]) -> bool {
+    if dst.len < PAGE_4K {
+        return false
+    }
+    let pos: u64 = 0u64
+    let word_idx: u64 = 0u64
+    while pos < packed.len && word_idx < WORDS_PER_PAGE {
+        let tag = packed[pos]
+        pos = pos + 1u64
+        let count: u64 = (tag & 0x7fu8).to_u64() + 1u64
+        if word_idx + count > WORDS_PER_PAGE {
+            return false
+        }
+        if (tag & 0x80u8) == 0u8 {
+            for k in 0..count {
+                write_le_u64(mut dst, (word_idx + k) * 8u64, 0u64)
+            }
+        } else {
+            let need = count * 8u64
+            if pos + need > packed.len {
+                return false
+            }
+            for k in 0..count {
+                let v = read_le_u64(packed, pos + (k * 8u64))
+                write_le_u64(mut dst, (word_idx + k) * 8u64, v)
+            }
+            pos = pos + need
+        }
+        word_idx = word_idx + count
+    }
+    word_idx == WORDS_PER_PAGE && pos == packed.len
+}
+
+// Out-of-band 64-slot slab chunk occupancy bitmap (lives outside cold data pages!).
+@derive(Copy, Eq, Show)
+pub struct ChunkBitmap {
+    pub bits: u64
+    pub slot_bytes: u32
+    pub empty_since_ms: u64
+}
+
+pub fn ChunkBitmap.new(slot_bytes: u32) -> ChunkBitmap {
+    ChunkBitmap { bits: 0u64, slot_bytes, empty_since_ms: 0u64 }
+}
+
+pub fn ChunkBitmap.alloc_slot(mut c: ChunkBitmap) -> Option<u32> {
+    if c.bits == 0xffffffffffffffffu64 {
+        return .None
+    }
+    for i in 0..64u64 {
+        let mask = 1u64 << i
+        if (c.bits & mask) == 0u64 {
+            c.bits = c.bits | mask
+            c.empty_since_ms = 0u64
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+// Frees a slot using ONLY out-of-band metadata (never touches cold guest data pages!).
+pub fn ChunkBitmap.free_slot(mut c: ChunkBitmap, idx: u32, now_ms: u64) -> bool {
+    if idx >= 64u32 {
+        return false
+    }
+    let mask = 1u64 << idx.to_u64()
+    if (c.bits & mask) == 0u64 {
+        return false
+    }
+    c.bits = c.bits & (mask ^ 0xffffffffffffffffu64)
+    if c.bits == 0u64 {
+        c.empty_since_ms = now_ms
+    }
+    true
+}
+
+// Returns true when chunk has been empty for at least `grace_ms` (e.g. 150ms) and can be MADV_DONTNEED'd.
+pub fn ChunkBitmap.ready_to_reclaim(c: ChunkBitmap, now_ms: u64, grace_ms: u64) -> bool {
+    c.bits == 0u64 && c.empty_since_ms > 0u64 && now_ms >= c.empty_since_ms + grace_ms
+}

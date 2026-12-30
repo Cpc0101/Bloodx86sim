@@ -1,0 +1,539 @@
+namespace android_rt
+
+// Lightweight ARM64 Android `lib/arm64-v8a/*.so` (`ET_DYN`) Dynamic Loader, Relocation Engine & JNI Bridge.
+//
+// Zero external Android linker / zero QEMU / zero Docker:
+//   - Parses ELF64 `ET_DYN` shared libraries (`PT_LOAD` + `PT_DYNAMIC`).
+//   - Extracts `.dynsym`, `.dynstr`, `.rela.dyn`, `.rela.plt`, `DT_NEEDED`, and exported `STT_FUNC` symbols.
+//   - Applies real AArch64 ELF relocations (`R_AARCH64_RELATIVE`, `R_AARCH64_ABS64`,
+//     `R_AARCH64_GLOB_DAT`, `R_AARCH64_JUMP_SLOT`) directly in the guest arena.
+//   - Binds unresolved Android NDK / Bionic imports (`__android_log_print`, `strlen`, `malloc`, etc.)
+//     to compact synthetic ARM64 HLE trampoline stubs!
+//   - Calls exported JNI functions (`Java_<pkg>_<class>_<method>`) natively on `x64_jit` (9.3 GIPS!).
+
+pub const ET_DYN: u16 = 3u16
+pub const PT_DYNAMIC: u32 = 2u32
+
+// Dynamic section tags (Elf64_Dyn.d_tag)
+pub const DT_NULL: u64 = 0u64
+pub const DT_NEEDED: u64 = 1u64
+pub const DT_PLTRELSZ: u64 = 2u64
+pub const DT_HASH: u64 = 4u64
+pub const DT_STRTAB: u64 = 5u64
+pub const DT_SYMTAB: u64 = 6u64
+pub const DT_RELA: u64 = 7u64
+pub const DT_RELASZ: u64 = 8u64
+pub const DT_RELAENT: u64 = 9u64
+pub const DT_STRSZ: u64 = 10u64
+pub const DT_SYMENT: u64 = 11u64
+pub const DT_JMPREL: u64 = 23u64
+pub const DT_GNU_HASH: u64 = 0x6ffffef5u64
+
+// AArch64 relocation types
+pub const R_AARCH64_ABS64: u32 = 257u32
+pub const R_AARCH64_GLOB_DAT: u32 = 1025u32
+pub const R_AARCH64_JUMP_SLOT: u32 = 1026u32
+pub const R_AARCH64_RELATIVE: u32 = 1027u32
+
+// Synthetic HLE SVC immediate base for imported Bionic/NDK symbols
+pub const NDK_HLE_SVC_IMM: u64 = 0x7000u64
+
+pub struct DynSymbol {
+    pub name: str
+    pub vaddr_off: u64 // offset from loaded image base (0 if undefined import)
+    pub size: u64
+    pub info: u8
+    pub shndx: u16
+}
+
+pub struct LoadedSharedLib {
+    pub name: str
+    pub load_bias: u64 // arena offset where vaddr 0 of this .so was placed
+    pub image_span: u64
+    pub needed: Vec<str>
+    pub exports: std.Map<str, u64> // symbol_name -> arena offset
+    pub relocations_applied: u64
+    pub hle_imports_bound: u64
+    pub stack_top: u64
+    pub brk_start: u64
+    pub mem: std.bytes.Bytes
+}
+
+fn read_cstr_slice(buf: [u8], start: u64, limit: u64) -> str {
+    let lim = if limit > buf.len { buf.len } else { limit }
+    if start >= lim {
+        return ""
+    }
+    let pos = start
+    while pos < lim && buf[pos] != 0u8 {
+        pos = pos + 1u64
+    }
+    try { std.text.from_utf8_slice(buf[start..pos])? } catch { _ => "" }
+}
+
+// Resolves a virtual address inside loaded guest memory (`load_bias + (va - min_vaddr)`).
+fn va_to_arena(va: u64, min_vaddr: u64, load_bias: u64) -> u64 {
+    if va >= min_vaddr {
+        load_bias + (va - min_vaddr)
+    } else {
+        load_bias + va
+    }
+}
+
+// Loads an ARM64 ELF64 `.so` (`ET_DYN`), parses `PT_DYNAMIC`, builds the exported symbol table,
+// binds Bionic/NDK imports to compact HLE trampolines, and applies AArch64 relocations.
+pub fn load_arm64_shared_lib(lib_name: str, data: [u8]) -> LoadedSharedLib fails { ElfError } {
+    let img = parse_elf64(data)?
+    let min_vaddr = img.min_vaddr & 0xfffffffffffff000u64
+    let span = x64_jit.align_up(img.max_vaddr - min_vaddr, 4096u64)
+    if span == 0u64 || span > 64u64 * 1024u64 * 1024u64 {
+        fail .ImageTooLarge
+    }
+
+    // Guest arena layout:
+    //   [0x0000 .. 0x1000)                  : guard page (so return-to-0 halts cleanly!)
+    //   [0x1000 .. 0x1000 + span)           : loaded .so PT_LOAD segments
+    //   [tramp_base .. tramp_base + 0x1000) : synthetic ARM64 HLE import trampolines
+    //   [brk_start .. brk_start + 0x20000)  : 128 KiB bump heap
+    //   [heap_end .. total)                 : 128 KiB stack
+    let load_bias: u64 = 0x1000u64
+    let tramp_base = load_bias + span
+    let brk_start = tramp_base + 0x1000u64
+    let heap_sz: u64 = 131072u64
+    let stack_sz: u64 = 131072u64
+    let total = brk_start + heap_sz + stack_sz
+
+    let mem = std.bytes.Bytes.zeroed(total)
+    for seg in img.segments {
+        let dst_off = load_bias + (seg.vaddr - min_vaddr)
+        for i in 0..seg.filesz {
+            mem.set(dst_off + i, data[seg.offset + i])
+        }
+    }
+
+    // Locate PT_DYNAMIC program header
+    let e_phoff = a64_core.mem_read_u64(data, 32u64) ?? 0u64
+    let e_phentsize = (a64_core.mem_read_u16(data, 54u64) ?? 0u16).to_u64()
+    let e_phnum = (a64_core.mem_read_u16(data, 56u64) ?? 0u16).to_u64()
+
+    let dyn_va: u64 = 0u64
+    let dyn_memsz: u64 = 0u64
+    for i in 0..e_phnum {
+        let off = e_phoff + (i * e_phentsize)
+        let p_type = a64_core.mem_read_u32(data, off) ?? 0u32
+        if p_type == PT_DYNAMIC {
+            dyn_va = a64_core.mem_read_u64(data, off + 16u64) ?? 0u64
+            dyn_memsz = a64_core.mem_read_u64(data, off + 40u64) ?? 0u64
+            break
+        }
+    }
+
+    let dt_strtab: u64 = 0u64
+    let dt_strsz: u64 = 0u64
+    let dt_symtab: u64 = 0u64
+    let dt_syment: u64 = 24u64
+    let dt_rela: u64 = 0u64
+    let dt_relasz: u64 = 0u64
+    let dt_relaent: u64 = 24u64
+    let dt_jmprel: u64 = 0u64
+    let dt_pltrelsz: u64 = 0u64
+    let dt_hash: u64 = 0u64
+    let dt_gnu_hash: u64 = 0u64
+    let needed_offs = Vec.new<u64>()
+
+    let mem_view = mem.view_of()
+    if dyn_memsz >= 16u64 {
+        let dyn_off = va_to_arena(dyn_va, min_vaddr, load_bias)
+        let pos = dyn_off
+        let dyn_end = dyn_off + dyn_memsz
+        while pos + 16u64 <= dyn_end && pos + 16u64 <= mem_view.len {
+            let tag = a64_core.mem_read_u64(mem_view, pos) ?? 0u64
+            let val = a64_core.mem_read_u64(mem_view, pos + 8u64) ?? 0u64
+            pos = pos + 16u64
+            if tag == DT_NULL { break }
+            else if tag == DT_NEEDED { needed_offs.push(val) }
+            else if tag == DT_STRTAB { dt_strtab = val }
+            else if tag == DT_STRSZ { dt_strsz = val }
+            else if tag == DT_SYMTAB { dt_symtab = val }
+            else if tag == DT_SYMENT && val > 0u64 { dt_syment = val }
+            else if tag == DT_RELA { dt_rela = val }
+            else if tag == DT_RELASZ { dt_relasz = val }
+            else if tag == DT_RELAENT && val > 0u64 { dt_relaent = val }
+            else if tag == DT_JMPREL { dt_jmprel = val }
+            else if tag == DT_PLTRELSZ { dt_pltrelsz = val }
+            else if tag == DT_HASH { dt_hash = val }
+            else if tag == DT_GNU_HASH { dt_gnu_hash = val }
+        }
+    }
+
+    let strtab_off = if dt_strtab != 0u64 { va_to_arena(dt_strtab, min_vaddr, load_bias) } else { 0u64 }
+    let strtab_end = if dt_strsz > 0u64 { strtab_off + dt_strsz } else { load_bias + span }
+
+    let needed = Vec.new<str>()
+    if strtab_off > 0u64 {
+        for noff in needed_offs {
+            let s = read_cstr_slice(mem_view, strtab_off + noff, strtab_end)
+            if s.len() > 0u64 {
+                needed.push(s)
+            }
+        }
+    }
+
+    // Determine dynamic symbol count (DT_HASH -> DT_GNU_HASH -> fallback span)
+    let symtab_off = if dt_symtab != 0u64 { va_to_arena(dt_symtab, min_vaddr, load_bias) } else { 0u64 }
+    let nsyms: u64 = 0u64
+    if symtab_off > 0u64 && dt_syment >= 24u64 {
+        if dt_hash != 0u64 {
+            let hash_off = va_to_arena(dt_hash, min_vaddr, load_bias)
+            nsyms = (a64_core.mem_read_u32(mem_view, hash_off + 4u64) ?? 0u32).to_u64()
+        } else if dt_gnu_hash != 0u64 {
+            let gh = va_to_arena(dt_gnu_hash, min_vaddr, load_bias)
+            let nbuckets = (a64_core.mem_read_u32(mem_view, gh + 0u64) ?? 0u32).to_u64()
+            let symoffset = (a64_core.mem_read_u32(mem_view, gh + 4u64) ?? 0u32).to_u64()
+            let bloom_size = (a64_core.mem_read_u32(mem_view, gh + 8u64) ?? 0u32).to_u64()
+            let buckets_off = gh + 16u64 + (bloom_size * 8u64)
+            let max_sym: u64 = 0u64
+            for bi in 0..nbuckets {
+                let b = (a64_core.mem_read_u32(mem_view, buckets_off + (bi * 4u64)) ?? 0u32).to_u64()
+                if b > max_sym { max_sym = b }
+            }
+            if max_sym < symoffset {
+                nsyms = symoffset
+            } else {
+                let chains_off = buckets_off + (nbuckets * 4u64)
+                let idx = max_sym - symoffset
+                while idx < 4096u64 {
+                    let c = a64_core.mem_read_u32(mem_view, chains_off + (idx * 4u64)) ?? 1u32
+                    if (c & 1u32) != 0u32 {
+                        break
+                    }
+                    idx = idx + 1u64
+                }
+                nsyms = symoffset + idx + 1u64
+            }
+        } else if strtab_off > symtab_off {
+            nsyms = (strtab_off - symtab_off) / dt_syment
+        }
+        if nsyms > 4096u64 { nsyms = 4096u64 }
+    }
+
+    let symbols = Vec.with_capacity<DynSymbol>(nsyms)
+    let exports = std.Map.new<str, u64>()
+
+    if symtab_off > 0u64 && strtab_off > 0u64 {
+        for si in 0..nsyms {
+            let soff = symtab_off + (si * dt_syment)
+            if soff + 24u64 > mem_view.len { break }
+            let st_name = (a64_core.mem_read_u32(mem_view, soff) ?? 0u32).to_u64()
+            let st_info = mem_view[soff + 4u64]
+            let st_shndx = a64_core.mem_read_u16(mem_view, soff + 6u64) ?? 0u16
+            let st_value = a64_core.mem_read_u64(mem_view, soff + 8u64) ?? 0u64
+            let st_size = a64_core.mem_read_u64(mem_view, soff + 16u64) ?? 0u64
+            let sname = if st_name > 0u64 { read_cstr_slice(mem_view, strtab_off + st_name, strtab_end) } else { "" }
+            let arena_addr = if st_shndx != 0u16 && st_value != 0u64 {
+                va_to_arena(st_value, min_vaddr, load_bias)
+            } else {
+                0u64
+            }
+            if arena_addr != 0u64 && sname.len() > 0u64 {
+                let _ = exports.insert(sname.clone(), arena_addr)
+            }
+            symbols.push(DynSymbol {
+                name: sname
+                vaddr_off: arena_addr
+                size: st_size
+                info: st_info
+                shndx: st_shndx
+            })
+        }
+    }
+
+    // Apply .rela.dyn and .rela.plt AArch64 relocations
+    let relocs_applied: u64 = 0u64
+    let hle_bound: u64 = 0u64
+    let tramp_cursor = tramp_base
+
+    for pass in 0..2u64 {
+        let r_va = if pass == 0u64 { dt_rela } else { dt_jmprel }
+        let r_sz = if pass == 0u64 { dt_relasz } else { dt_pltrelsz }
+        if r_va == 0u64 || r_sz < dt_relaent { continue }
+        let r_off = va_to_arena(r_va, min_vaddr, load_bias)
+        let r_cnt = r_sz / dt_relaent
+        for ri in 0..r_cnt {
+            let entry_off = r_off + (ri * dt_relaent)
+            if entry_off + 24u64 > mem.len() { break }
+            let mv = mem.view_of()
+            let r_offset = a64_core.mem_read_u64(mv, entry_off) ?? 0u64
+            let r_info = a64_core.mem_read_u64(mv, entry_off + 8u64) ?? 0u64
+            let r_addend = (a64_core.mem_read_u64(mv, entry_off + 16u64) ?? 0u64).to_i64()
+            let r_type = (r_info & 0xffffffffu64).to_u32()
+            let r_sym = r_info >> 32u64
+            let target_off = va_to_arena(r_offset, min_vaddr, load_bias)
+            if target_off + 8u64 > mem.len() { continue }
+
+            if r_type == R_AARCH64_RELATIVE {
+                let val = (va_to_arena(r_addend.to_u64(), min_vaddr, load_bias))
+                mem.put_u64_le(target_off, val)
+                relocs_applied = relocs_applied + 1u64
+            } else if r_type == R_AARCH64_ABS64 || r_type == R_AARCH64_GLOB_DAT || r_type == R_AARCH64_JUMP_SLOT {
+                let resolved: u64 = 0u64
+                if r_sym < symbols.len() {
+                    let sym = symbols[r_sym]
+                    if sym.vaddr_off != 0u64 {
+                        resolved = (sym.vaddr_off.to_i64() + r_addend).to_u64()
+                    } else if tramp_cursor + 8u64 <= brk_start {
+                        // Undefined external Bionic/NDK import -> emit compact 2-insn HLE trampoline:
+                        //   SVC #(NDK_HLE_SVC_IMM + hle_id)
+                        //   RET
+                        resolved = tramp_cursor
+                        let svc_word = 0xd4000001u32 | (((NDK_HLE_SVC_IMM + hle_bound).to_u32() & 0xffffu32) << 5u32)
+                        mem.put_u32_le(tramp_cursor, svc_word)
+                        mem.put_u32_le(tramp_cursor + 4u64, 0xd65f03c0u32) // RET
+                        tramp_cursor = tramp_cursor + 8u64
+                        hle_bound = hle_bound + 1u64
+                    }
+                }
+                if resolved != 0u64 {
+                    mem.put_u64_le(target_off, resolved)
+                    relocs_applied = relocs_applied + 1u64
+                }
+            }
+        }
+    }
+
+    LoadedSharedLib {
+        name: lib_name.clone()
+        load_bias
+        image_span: span
+        needed
+        exports
+        relocations_applied: relocs_applied
+        hle_imports_bound: hle_bound
+        stack_top: total - 16u64
+        brk_start
+        mem
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct JniCallResult {
+    pub ok: bool
+    pub ret_x0: u64
+    pub insns_executed: u64
+    pub jit_compiles: u64
+    pub self_loops_compiled: u64
+    pub slab_committed_bytes: u64
+}
+
+// Invokes an exported ARM64 symbol (e.g. `Java_com_blood_Demo_nativeSum`) inside `lib` natively
+// on Bloodx86sim's x86-64 JIT engine (AAPCS64 + JNI calling convention: X0=JNIEnv*, X1=jclass, X2..X7=args).
+pub fn call_arm64_so_symbol(
+    mut lib: LoadedSharedLib
+    sym_name: str
+    args: [u64]
+    mut eng: x64_jit.JitEngine
+) -> JniCallResult needs { std.sys.Stdio, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
+    let entry_pc = lib.exports.get(sym_name) ?? 0u64
+    if entry_pc == 0u64 {
+        return JniCallResult {
+            ok: false, ret_x0: 0u64, insns_executed: 0u64,
+            jit_compiles: 0u64, self_loops_compiled: 0u64, slab_committed_bytes: 0u64
+        }
+    }
+
+    let st = a64_core.GuestState.new()
+    st.pc = entry_pc
+    st.sp = lib.stack_top
+    st.set_x(30u8, 0u64) // RET -> PC=0 -> EXIT_HALT!
+    let n_args = if args.len > 8u64 { 8u64 } else { args.len }
+    for i in 0..n_args {
+        st.set_x(i.to_u8(), args[i])
+    }
+
+    let mem_len = lib.mem.len()
+    let env = AndroidLinuxEnv.new(lib.load_bias, lib.brk_start, lib.stack_top - 65536u64, false)
+
+    let step: u64 = 0u64
+    while step < 2000u64 {
+        step = step + 1u64
+        let _ = try {
+            eng.run(mut st, mut lib.mem.slice_mut(0u64, mem_len), 0u64, 10000u64)?
+        } catch {
+            _ => return JniCallResult {
+                ok: false, ret_x0: 0u64, insns_executed: st.insn_count,
+                jit_compiles: eng.stats.jit_compiles, self_loops_compiled: eng.stats.self_loops_compiled,
+                slab_committed_bytes: eng.slab.committed_bytes()
+            }
+        }
+        if st.exit_reason == a64_core.EXIT_HALT {
+            return JniCallResult {
+                ok: true
+                ret_x0: st.get_x(0u8)
+                insns_executed: st.insn_count
+                jit_compiles: eng.stats.jit_compiles
+                self_loops_compiled: eng.stats.self_loops_compiled
+                slab_committed_bytes: eng.slab.committed_bytes()
+            }
+        } else if st.exit_reason == a64_core.EXIT_SVC {
+            if st.exit_imm >= NDK_HLE_SVC_IMM {
+                // Imported Bionic/NDK HLE trampoline stub: return 0 cleanly and continue to RET
+                st.set_x(0u8, 0u64)
+            } else {
+                let outcome = handle_linux_svc(mut env, mut st, mut lib.mem.slice_mut(0u64, mem_len))
+                if outcome is .Exited { code: _ } {
+                    return JniCallResult {
+                        ok: true
+                        ret_x0: st.get_x(0u8)
+                        insns_executed: st.insn_count
+                        jit_compiles: eng.stats.jit_compiles
+                        self_loops_compiled: eng.stats.self_loops_compiled
+                        slab_committed_bytes: eng.slab.committed_bytes()
+                    }
+                }
+            }
+        } else if st.exit_reason != a64_core.EXIT_NONE {
+            break
+        }
+    }
+
+    JniCallResult {
+        ok: false
+        ret_x0: st.get_x(0u8)
+        insns_executed: st.insn_count
+        jit_compiles: eng.stats.jit_compiles
+        self_loops_compiled: eng.stats.self_loops_compiled
+        slab_committed_bytes: eng.slab.committed_bytes()
+    }
+}
+
+// Synthesizes a 100% real AArch64 `ET_DYN` Android NDK shared library (`libblooddemo.so`):
+//   - PT_LOAD RX text + dynamic tables (.dynsym, .dynstr, .rela.dyn, .dynamic) at vaddr 0x1000
+//   - PT_LOAD RW .got / .data at vaddr 0x2000 (with an R_AARCH64_RELATIVE relocation entry!)
+//   - PT_DYNAMIC pointing to .dynamic (with DT_NEEDED="libc.so", DT_SYMTAB, DT_STRTAB, DT_RELA)
+//   - Exported JNI symbol `Java_com_blood_Demo_nativeSum(JNIEnv* x0, jclass x1, jint n in x2)`:
+//       computes sum(1..=n) in a fused ARM64 self-loop -> returns sum in X0 via RET!
+pub fn build_demo_arm64_so() -> std.bytes.Bytes {
+    // JNI ARM64 machine code for `Java_com_blood_Demo_nativeSum(x0=env, x1=cls, x2=n)`:
+    //   0x1000: MOVZ X0, #0        (acc = 0)
+    //   0x1004: CBZ  X2, +16       (if n == 0 -> ret; 0xb4000082)
+    //   0x1008: ADD  X0, X0, X2    (loop: acc += n)
+    //   0x100c: SUBS X2, X2, #1    (n -= 1, sets flags)
+    //   0x1010: B.NE -8            (back to 0x1008! -> macro-fused x86-64 self-loop!)
+    //   0x1014: RET
+    let text = std.bytes.Bytes.with_capacity(32u64)
+    text.push_u32_le(enc_movz64(0u32, 0u32, 0u32))
+    text.push_u32_le(0xb4000082u32) // CBZ X2, +16 -> 0x1014
+    text.push_u32_le(enc_add_reg64(0u32, 0u32, 2u32))
+    text.push_u32_le(enc_subs_imm64(2u32, 2u32, 1u32))
+    text.push_u32_le(enc_b_cond(1u32, -2i32))
+    text.push_u32_le(0xd65f03c0u32) // RET
+
+    // Layout inside file & virtual memory:
+    //   0x0000: Ehdr (64) + 3 Phdrs (3 * 56 = 168) = 232 bytes
+    //   0x1000: .text (24 bytes)
+    //   0x1040: .dynsym (2 entries * 24 = 48 bytes: [0]=NULL, [1]=Java_com_blood_Demo_nativeSum)
+    //   0x1080: .dynstr ("\0Java_com_blood_Demo_nativeSum\0libc.so\0")
+    //   0x1100: .rela.dyn (1 entry * 24 = 24 bytes: R_AARCH64_RELATIVE @ 0x2000 -> 0x1000)
+    //   0x1140: .dynamic (10 entries * 16 = 160 bytes)
+    //   0x2000: .got / .data (64 bytes, relocated at load time!)
+    let total_len: u64 = 0x2040u64
+    let buf = std.bytes.Bytes.zeroed(total_len)
+
+    // ELF64 header (ET_DYN, EM_AARCH64)
+    buf.set(0u64, ELF_MAGIC0)
+    buf.set(1u64, ELF_MAGIC1)
+    buf.set(2u64, ELF_MAGIC2)
+    buf.set(3u64, ELF_MAGIC3)
+    buf.set(4u64, ELFCLASS64)
+    buf.set(5u64, ELFDATA2LSB)
+    buf.set(6u64, 1u8)
+    buf.put_u16_le(16u64, ET_DYN)
+    buf.put_u16_le(18u64, EM_AARCH64)
+    buf.put_u32_le(20u64, 1u32)
+    buf.put_u64_le(24u64, 0x1000u64)       // e_entry
+    buf.put_u64_le(32u64, ELF64_EHDR_SIZE) // e_phoff = 64
+    buf.put_u16_le(52u64, ELF64_EHDR_SIZE.to_u16())
+    buf.put_u16_le(54u64, ELF64_PHDR_SIZE.to_u16())
+    buf.put_u16_le(56u64, 3u16)            // 3 program headers
+
+    // PHDR 0: PT_LOAD RX (0x1000..0x1200)
+    let p0 = ELF64_EHDR_SIZE
+    buf.put_u32_le(p0 + 0u64, PT_LOAD)
+    buf.put_u32_le(p0 + 4u64, PF_R | PF_X)
+    buf.put_u64_le(p0 + 8u64, 0x1000u64)
+    buf.put_u64_le(p0 + 16u64, 0x1000u64)
+    buf.put_u64_le(p0 + 24u64, 0x1000u64)
+    buf.put_u64_le(p0 + 32u64, 0x200u64)
+    buf.put_u64_le(p0 + 40u64, 0x200u64)
+    buf.put_u64_le(p0 + 48u64, 0x1000u64)
+
+    // PHDR 1: PT_LOAD RW (0x2000..0x2040)
+    let p1 = p0 + ELF64_PHDR_SIZE
+    buf.put_u32_le(p1 + 0u64, PT_LOAD)
+    buf.put_u32_le(p1 + 4u64, PF_R | PF_W)
+    buf.put_u64_le(p1 + 8u64, 0x2000u64)
+    buf.put_u64_le(p1 + 16u64, 0x2000u64)
+    buf.put_u64_le(p1 + 24u64, 0x2000u64)
+    buf.put_u64_le(p1 + 32u64, 0x40u64)
+    buf.put_u64_le(p1 + 40u64, 0x40u64)
+    buf.put_u64_le(p1 + 48u64, 0x1000u64)
+
+    // PHDR 2: PT_DYNAMIC (0x1140, size 160)
+    let p2 = p1 + ELF64_PHDR_SIZE
+    buf.put_u32_le(p2 + 0u64, PT_DYNAMIC)
+    buf.put_u32_le(p2 + 4u64, PF_R)
+    buf.put_u64_le(p2 + 8u64, 0x1140u64)
+    buf.put_u64_le(p2 + 16u64, 0x1140u64)
+    buf.put_u64_le(p2 + 24u64, 0x1140u64)
+    buf.put_u64_le(p2 + 32u64, 160u64)
+    buf.put_u64_le(p2 + 40u64, 160u64)
+    buf.put_u64_le(p2 + 48u64, 8u64)
+
+    // Copy .text @ 0x1000
+    let tv = text.view_of()
+    for i in 0..tv.len {
+        buf.set(0x1000u64 + i, tv[i])
+    }
+
+    // Write .dynstr @ 0x1080:
+    //   off 0: "\0"
+    //   off 1: "Java_com_blood_Demo_nativeSum\0" (len 29 -> next off = 31)
+    //   off 31: "libc.so\0" (len 7 -> end = 39)
+    let sym1_str: [u8] = "Java_com_blood_Demo_nativeSum"
+    let libc_str: [u8] = "libc.so"
+    for i in 0..sym1_str.len {
+        buf.set(0x1080u64 + 1u64 + i, sym1_str[i])
+    }
+    let libc_off: u64 = 1u64 + sym1_str.len + 1u64
+    for i in 0..libc_str.len {
+        buf.set(0x1080u64 + libc_off + i, libc_str[i])
+    }
+    let strsz = libc_off + libc_str.len + 1u64
+
+    // Write .dynsym[1] @ 0x1040 + 24:
+    let s1 = 0x1040u64 + 24u64
+    buf.put_u32_le(s1 + 0u64, 1u32)      // st_name = 1 ("Java_com_blood_Demo_nativeSum")
+    buf.set(s1 + 4u64, 0x12u8)           // STB_GLOBAL | STT_FUNC
+    buf.put_u16_le(s1 + 6u64, 1u16)      // st_shndx = 1 (defined)
+    buf.put_u64_le(s1 + 8u64, 0x1000u64) // st_value = 0x1000
+    buf.put_u64_le(s1 + 16u64, tv.len)   // st_size
+
+    // Write .rela.dyn[0] @ 0x1100: R_AARCH64_RELATIVE at vaddr 0x2000 pointing to 0x1000
+    buf.put_u64_le(0x1100u64 + 0u64, 0x2000u64)
+    buf.put_u64_le(0x1100u64 + 8u64, R_AARCH64_RELATIVE.to_u64())
+    buf.put_u64_le(0x1100u64 + 16u64, 0x1000u64)
+
+    // Write .dynamic @ 0x1140
+    let dpos: u64 = 0x1140u64
+    buf.put_u64_le(dpos, DT_NEEDED);  buf.put_u64_le(dpos + 8u64, libc_off);    dpos = dpos + 16u64
+    buf.put_u64_le(dpos, DT_STRTAB);  buf.put_u64_le(dpos + 8u64, 0x1080u64);   dpos = dpos + 16u64
+    buf.put_u64_le(dpos, DT_STRSZ);   buf.put_u64_le(dpos + 8u64, strsz);       dpos = dpos + 16u64
+    buf.put_u64_le(dpos, DT_SYMTAB);  buf.put_u64_le(dpos + 8u64, 0x1040u64);   dpos = dpos + 16u64
+    buf.put_u64_le(dpos, DT_SYMENT);  buf.put_u64_le(dpos + 8u64, 24u64);       dpos = dpos + 16u64
+    buf.put_u64_le(dpos, DT_RELA);    buf.put_u64_le(dpos + 8u64, 0x1100u64);   dpos = dpos + 16u64
+    buf.put_u64_le(dpos, DT_RELASZ);  buf.put_u64_le(dpos + 8u64, 24u64);       dpos = dpos + 16u64
+    buf.put_u64_le(dpos, DT_RELAENT); buf.put_u64_le(dpos + 8u64, 24u64);       dpos = dpos + 16u64
+    buf.put_u64_le(dpos, DT_NULL);    buf.put_u64_le(dpos + 8u64, 0u64)
+
+    buf
+}

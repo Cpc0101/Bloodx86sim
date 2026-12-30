@@ -83,3 +83,56 @@ test "FrameRing zero-alloc sparse motion detection" {
     // 8 out of 64 sampled pixels = 125 permille
     assert motion == 125u64
 }
+
+test "pack_page_4k compresses sparse 4 KiB cold page >10x and unpacks losslessly with 0 allocs" {
+    let page = std.bytes.Bytes.zeroed(PAGE_4K)
+    // Put a few realistic non-zero header/pointer words into an otherwise sparse cold page
+    page.put_u64_le(0u64, 0xdeadbeefcafebabeu64)
+    page.put_u64_le(8u64, 0x0000000100040000u64)
+    page.put_u64_le(2048u64, 0x123456789abcdef0u64)
+    page.put_u64_le(4088u64, 0xffffffffffffffffu64)
+
+    let packed = std.bytes.Bytes.with_capacity(4200u64)
+    let restored = std.bytes.Bytes.zeroed(PAGE_4K)
+
+    let alloc_before = std.perf.heap_allocs()
+    let st = pack_page_4k(page.view_of(), mut packed)
+    let ok = unpack_page_4k(packed.view_of(), mut restored.slice_mut(0u64, PAGE_4K))
+    let alloc_after = std.perf.heap_allocs()
+
+    assert alloc_after == alloc_before
+    assert ok
+    assert st.raw_bytes == PAGE_4K
+    assert st.literal_words == 4u64
+    assert st.zero_words == 508u64
+    // 4 literal words = 32 bytes + a handful of tag bytes -> < 64 bytes (>64x compression!)
+    assert st.packed_bytes < 64u64
+    assert restored.view_of() == page.view_of()
+
+    // Also verify dense non-zero page round-trips losslessly
+    let dense = std.bytes.Bytes.zeroed(PAGE_4K)
+    for i in 0..WORDS_PER_PAGE {
+        dense.put_u64_le(i * 8u64, ((i + 1u64) * 0x01020304050607u64) ^ 0x55aa55aa55aa55aau64)
+    }
+    let st2 = pack_page_4k(dense.view_of(), mut packed)
+    assert st2.literal_words == WORDS_PER_PAGE
+    assert unpack_page_4k(packed.view_of(), mut restored.slice_mut(0u64, PAGE_4K))
+    assert restored.view_of() == dense.view_of()
+}
+
+test "ChunkBitmap tracks slots out-of-band and gates MADV_DONTNEED reclaim by grace period" {
+    let bm = ChunkBitmap.new(64u32)
+    let s0 = bm.alloc_slot()
+    let s1 = bm.alloc_slot()
+    assert s0 == .Some(0u32)
+    assert s1 == .Some(1u32)
+    assert !bm.ready_to_reclaim(1000u64, 150u64)
+
+    assert bm.free_slot(0u32, 1000u64)
+    assert !bm.ready_to_reclaim(2000u64, 150u64) // slot 1 still live
+
+    assert bm.free_slot(1u32, 1000u64)
+    assert !bm.ready_to_reclaim(1100u64, 150u64) // inside 150 ms grace window
+    assert bm.ready_to_reclaim(1150u64, 150u64)  // grace window elapsed -> reclaim!
+}
+

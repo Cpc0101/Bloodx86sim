@@ -55,12 +55,12 @@ fn write_line(s: str) needs { std.sys.Stdio } {
 }
 
 fn cmd_info() needs { std.sys.Stdio } {
-    write_line("Bloodx86sim v0.1.0 -- Ultra-Fast, Low-Memory ARM64 Apple Simulator Engine in Blood")
-    write_line("  Codegen version : ${x64_jit.CODEGEN_VERSION} (PIC x86-64)")
+    write_line("Bloodx86sim v0.1.0 -- Ultra-Fast, Low-Memory ARM64 Multi-Instance iOS & Android Engine in Blood")
+    write_line("  Codegen version : ${x64_jit.CODEGEN_VERSION} (100% PIC x86-64, zero absolute host pointers)")
     write_line("  GuestState size : 896 bytes (128-byte aligned, C ABI compatible)")
-    write_line("  Execution tiers : Tier-2 Shared .baot AOT -> Tier-0 Cold Interp -> Tier-1 x86-64 JIT")
-    write_line("  Memory defenses : MAP_NORESERVE slab, 256 KiB trimmable FastDispatch, MADV_DONTNEED, KSM, Jetsam")
-    write_line("  Backends        : Darling (Darwin syscalls) + metal2vulkan (Metal-on-Vulkan GPU)")
+    write_line("  Execution tiers : Tier-2 Shared .baot AOT -> Tier-0 Cold Interp -> Tier-1 x86-64 JIT (0.7ms frame budget)")
+    write_line("  Memory defenses : 3 MiB ring slab (<=512 KiB idle shrink), MADV_DONTNEED, 4 KiB page packer, KSM, Jetsam")
+    write_line("  Runtimes        : iOS (Mach-O/XNU + Guest UIKit + Darling) | Android (ELF64/Bionic + DEX/APK + ARM64 .so JNI)")
     write_line("")
     write_line("Built-in Device Models:")
     for m in sim_ctl.builtin_models() {
@@ -91,6 +91,7 @@ fn cmd_check() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let has_ksm = std.sys.Fs.exists("/sys/kernel/mm/ksm/run") ?? false
     let has_vulkan = std.sys.Fs.exists("/usr/share/vulkan/icd.d") ?? false
     write_line("  [ok]   Bloodx86sim native x86-64 JIT & AOT engine")
+    write_line("  [ok]   Lightweight Android ELF64/Bionic + DEX/APK + ARM64 .so JNI runtime (zero QEMU/Docker)")
     write_line(if has_ksm { "  [ok]   Linux KSM (/sys/kernel/mm/ksm/run)" } else { "  [warn] Linux KSM not exposed" })
     write_line(if has_vulkan { "  [ok]   Vulkan ICD directory found" } else { "  [info] Vulkan ICD not installed (CPU/vrooom fallback)" })
     write_line(if has_darling { "  [ok]   Darling system layer installed" } else { "  [info] Darling not yet installed (required for Apple simulator boot)" })
@@ -147,7 +148,7 @@ fn cmd_bench() needs { std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitEx
     write_line("   Heap allocs  : ${interp_alloc1 - interp_alloc0}")
 
     // 2. Tier-1 Native x86-64 JIT (register-pinned + self-loop fused, 1000 runs = 300M ARM64 insns!)
-    let eng_res = try { x64_jit.JitEngine.create(4u64 * 1024u64 * 1024u64, 14u32, 0u32)? } catch { _ => return }
+    let eng_res = try { x64_jit.JitEngine.create(x64_jit.DEFAULT_RING_SLAB_BYTES, 14u32, 0u32)? } catch { _ => return }
     let eng = move eng_res
     let mem_jit = build_loop_kernel(50000u32)
 
@@ -171,7 +172,7 @@ fn cmd_bench() needs { std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitEx
     let jit_mips = (jit_insns * 1000u64) / jit_ns
     let speedup = if interp_mips > 0u64 { jit_mips / interp_mips } else { 0u64 }
 
-    write_line("2) Tier-1 Native x86-64 JIT (register-pinned + self-loop fused):")
+    write_line("2) Tier-1 Native x86-64 JIT (register-pinned + macro-fused self-loop, 3 MiB ring slab):")
     write_line("   Executed     : ${jit_insns} ARM64 insns in ${jit_ns / 1000u64} us")
     write_line("   Throughput   : ${jit_mips} MIPS (~${speedup}x faster than Tier-0)")
     write_line("   Heap allocs  : ${jit_alloc1 - jit_alloc0}")
@@ -180,7 +181,7 @@ fn cmd_bench() needs { std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitEx
     // 3. Memory trim benchmark
     let before = eng.memory()
     let advised = eng.trim_idle()
-    write_line("3) Idle Memory Trim (MADV_DONTNEED on FastDispatch + private code):")
+    write_line("3) Idle Memory Trim (MADV_DONTNEED on FastDispatch + private ring slab):")
     write_line("   Advised      : ${advised / 1024u64} KiB")
     if before is .Some(warm) {
         if eng.memory() is .Some(idle) {
@@ -201,6 +202,46 @@ fn cmd_bench() needs { std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitEx
     let m1 = std.perf.now_ns()
     write_line("4) iPhone 16 Pro (1206x2622 BGRA) Sparse 8x8 Motion Scan:")
     write_line("   Scan time    : ${(m1 - m0) / 1000u64} us (motion=${motion} permille, 0 heap allocs)")
+
+    // 5. Cold 4 KiB page zero-run packer (1000 pack+unpack cycles, 0 heap allocs)
+    let cold_page = std.bytes.Bytes.zeroed(mem_opt.PAGE_4K)
+    cold_page.put_u64_le(0u64, 0xdeadbeefcafebabeu64)
+    cold_page.put_u64_le(128u64, 0x10004000u64)
+    cold_page.put_u64_le(2048u64, 0x0102030405060708u64)
+    cold_page.put_u64_le(4088u64, 0xabcdef0123456789u64)
+    let packed = std.bytes.Bytes.with_capacity(4200u64)
+    let restored = std.bytes.Bytes.zeroed(mem_opt.PAGE_4K)
+    let p_alloc0 = std.perf.heap_allocs()
+    let p0 = std.perf.now_ns()
+    let last_packed: u64 = 0u64
+    for _k in 0..1000u64 {
+        let pst = mem_opt.pack_page_4k(cold_page.view_of(), mut packed)
+        last_packed = pst.packed_bytes
+        let _ = mem_opt.unpack_page_4k(packed.view_of(), mut restored.slice_mut(0u64, mem_opt.PAGE_4K))
+    }
+    let p1 = std.perf.now_ns()
+    let p_alloc1 = std.perf.heap_allocs()
+    let ratio = if last_packed > 0u64 { mem_opt.PAGE_4K / last_packed } else { 0u64 }
+    write_line("5) Cold 4 KiB Guest-Page Zero-Run Packer (1000 pack+unpack round-trips):")
+    write_line("   Compression  : 4096 B -> ${last_packed} B (~${ratio}x smaller) in ${(p1 - p0) / 1000u64} us (allocs=${p_alloc1 - p_alloc0})")
+
+    // 6. Lightweight Android DEX Dalvik VM benchmark (sum 1..=10,000 x 100 runs = 3M Dalvik insns)
+    let dex = android_rt.build_demo_dex()
+    let dex_runs: u64 = 100u64
+    let d_alloc0 = std.perf.heap_allocs()
+    let d0 = std.perf.now_ns()
+    let dex_insns: u64 = 0u64
+    for _r in 0..dex_runs {
+        let pair = try { android_rt.run_dex_bytes(dex.view_of(), 100000u64)? } catch { _ => return }
+        assert pair.1.ret_val == 50005000i32
+        dex_insns = dex_insns + pair.1.insns_executed
+    }
+    let d1 = std.perf.now_ns()
+    let d_alloc1 = std.perf.heap_allocs()
+    let dex_ns = if d1 > d0 { d1 - d0 } else { 1u64 }
+    let dex_mips = (dex_insns * 1000u64) / dex_ns
+    write_line("6) Lightweight Android DEX Dalvik VM (zero-VM single-process, 0 heap allocs):")
+    write_line("   Executed     : ${dex_insns} Dalvik ops in ${dex_ns / 1000u64} us (${dex_mips} MIPS, allocs=${d_alloc1 - d_alloc0})")
 }
 
 fn cmd_run_macho(arg: str, mode: str, file: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
@@ -329,6 +370,166 @@ fn cmd_daemon() needs { std.sys.Stdio, std.sys.Fs } {
     }
 }
 
+fn cmd_run_elf(arg: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
+    let raw_bytes: Vec<u8> = if arg == "--demo" {
+        write_line("Running built-in ARM64 Android/Linux ELF64 demo on Bloodx86sim x86-64 JIT (3 MiB ring slab)...")
+        android_rt.build_demo_android_elf().into_vec()
+    } else {
+        write_line("Loading ARM64 Android/Linux ELF64: ${arg}")
+        try {
+            std.sys.Fs.read(arg)?
+        } catch {
+            _ => {
+                write_line("error: failed to read ELF64 file: ${arg}")
+                std.sys.Process.exit(1u8)
+                return
+            }
+        }
+    }
+    let pair = try {
+        android_rt.run_elf64_bytes(raw_bytes, 0u32, true)?
+    } catch {
+        _ => {
+            write_line("error: failed to load or execute ARM64 ELF64 binary")
+            std.sys.Process.exit(1u8)
+            return
+        }
+    }
+    let res = pair.0
+    write_line("ELF64 exited: code=${res.exit_code}, blocks=${res.blocks_executed}, insns=${res.insns_executed}, linux_syscalls=${res.syscalls_handled}, jit_compiles=${res.jit_compiles}, self_loops=${res.self_loops_compiled}, slab_committed=${res.slab_committed_bytes} B")
+    if res.exit_code != 0i32 {
+        std.sys.Process.exit((res.exit_code & 255i32).to_u8())
+    }
+}
+
+fn cmd_run_dex(arg: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let raw_bytes: Vec<u8> = if arg == "--demo" {
+        write_line("Running built-in Android DEX (dex\\n035\\0) demo on Bloodx86sim zero-VM Dalvik engine...")
+        android_rt.build_demo_dex().into_vec()
+    } else {
+        write_line("Loading Android DEX: ${arg}")
+        try {
+            std.sys.Fs.read(arg)?
+        } catch {
+            _ => {
+                write_line("error: failed to read DEX file: ${arg}")
+                std.sys.Process.exit(1u8)
+                return
+            }
+        }
+    }
+    let pair = try {
+        android_rt.run_dex_bytes(raw_bytes, 1000000u64)?
+    } catch {
+        _ => {
+            write_line("error: invalid DEX header, checksum, or code_item")
+            std.sys.Process.exit(1u8)
+            return
+        }
+    }
+    let hdr = pair.0
+    let res = pair.1
+    write_line("DEX v0${hdr.version_num} executed: returned=${res.returned}, ret_val=${res.ret_val}, dalvik_ops=${res.insns_executed}, aosp_shims=${res.shim_calls}")
+}
+
+fn cmd_inspect_apk(arg: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let raw_bytes: Vec<u8> = if arg == "--demo" {
+        android_rt.build_demo_apk().into_vec()
+    } else {
+        try {
+            std.sys.Fs.read(arg)?
+        } catch {
+            _ => {
+                write_line("error: failed to read APK file: ${arg}")
+                std.sys.Process.exit(1u8)
+                return
+            }
+        }
+    }
+    let sum = try {
+        android_rt.inspect_apk(raw_bytes)?
+    } catch {
+        _ => {
+            write_line("error: invalid APK / ZIP / DEX / ARM64 .so structure")
+            std.sys.Process.exit(1u8)
+            return
+        }
+    }
+    write_line("Bloodx86sim APK Inspection:")
+    write_line("  ZIP entries        : ${sum.total_entries}")
+    write_line("  AndroidManifest.xml: ${sum.has_manifest} (binary AXML=${sum.has_binary_axml})")
+    if sum.manifest.valid && sum.manifest.package_name.len() > 0u64 {
+        write_line("    package=${sum.manifest.package_name}, version=${sum.manifest.version_name} (${sum.manifest.version_code}), sdk=${sum.manifest.min_sdk}..${sum.manifest.target_sdk}")
+        if sum.manifest.main_activity.len() > 0u64 {
+            write_line("    main_activity=${sum.manifest.main_activity}")
+        }
+        for perm in sum.manifest.permissions {
+            write_line("    permission=${perm}")
+        }
+    }
+    write_line("  DEX files          : ${sum.dex_count} (classes.dex v0${sum.dex_version}, classes=${sum.dex_classes}, methods=${sum.dex_methods})")
+    for m in sum.defined_methods {
+        let kind = if m.is_native() { "native" } else { "dalvik" }
+        write_line("    [${kind}] ${m.class_desc}->${m.name} (idx=${m.method_idx}, code_off=${m.code_off})")
+    }
+    write_line("  ARM64 .so libs     : ${sum.arm64_libs.len()} (relocations=${sum.relocations_applied}, cross_lib=${sum.cross_lib_relocs})")
+    for l in sum.arm64_libs {
+        write_line("    [elf64] ${l}")
+    }
+    for s in sum.exported_jni_symbols {
+        write_line("    [jni]   ${s}")
+    }
+}
+
+fn cmd_run_apk(arg: str, method: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitExec, std.Unsafe } {
+    let raw_bytes: Vec<u8> = if arg == "--demo" {
+        write_line("Running built-in Android APK (ZIP+DEFLATE -> AXML -> classes.dex -> JNI -> ARM64 .so on x64_jit)...")
+        android_rt.build_demo_apk().into_vec()
+    } else {
+        write_line("Loading Android APK: ${arg}")
+        try {
+            std.sys.Fs.read(arg)?
+        } catch {
+            _ => {
+                write_line("error: failed to read APK file: ${arg}")
+                std.sys.Process.exit(1u8)
+                return
+            }
+        }
+    }
+    let res = try {
+        android_rt.run_apk_bytes(raw_bytes, method)?
+    } catch {
+        _ => {
+            write_line("error: failed to load or execute APK")
+            std.sys.Process.exit(1u8)
+            return
+        }
+    }
+    write_line("APK [${res.package_name}] executed ${res.entry_class}->${res.entry_method}: returned=${res.returned}, ret_val=${res.ret_val}")
+    write_line("  dalvik_ops=${res.dalvik_ops}, jni_calls=${res.jni_calls}, jni_env_callbacks=${res.jni_env_callbacks}, aosp_shims=${res.aosp_shims}, native_arm64_insns=${res.native_arm64_insns}")
+    write_line("  jit_compiles=${res.jit_compiles}, self_loops=${res.self_loops_compiled}, relocations=${res.relocations_applied} (cross_lib=${res.cross_lib_relocs}), ctors=${res.init_calls_run}, slab_committed=${res.slab_committed_bytes} B")
+}
+
+fn cmd_android_pool(ram_gb: u64, ios_count: u64) needs { std.sys.Stdio } {
+    let pol = android_rt.AndroidInstancePolicy.ultra_light()
+    let fleet = android_rt.AndroidFleet.new(ram_gb, pol)
+    let mixed = android_rt.plan_mixed_fleet(ram_gb, ios_count)
+    write_line("Bloodx86sim Lightweight Multi-Instance Android & Mixed Fleet Budget (${ram_gb} GiB Host RAM):")
+    write_line("  Zero Docker / Zero QEMU / Zero KVM / Zero single-device lock")
+    write_line("  Android JIT ring slab           : ${pol.jit_ring_bytes / (1024u64 * 1024u64)} MiB active -> <=${pol.jit_idle_shrink_bytes / 1024u64} KiB idle shrink")
+    write_line("  Frame JIT compile cap           : ${pol.frame_jit_budget_ns / 1000u64} us/frame (smooth 60/120fps)")
+    write_line("  Shared Bionic/ART AOT slab      : ${pol.shared_aot_mb} MiB (once per host, 0 private CoW)")
+    write_line("  Per-instance private budget     : ${pol.active_private_mb} MiB active / ~${pol.idle_private_mb} MiB idle-packed")
+    write_line("  Pure-Android max instances      : ${fleet.max_instances()}")
+    if ios_count > 0u64 {
+        write_line("  Mixed fleet (${ios_count} iOS + Android) : ${mixed.ios_count} iPhones (${mixed.ios_private_mb} MiB ea) + ${mixed.android_max_count} Android micro-instances")
+    } else {
+        let ex = android_rt.plan_mixed_fleet(ram_gb, 16u64)
+        write_line("  Example mixed fleet (16 iOS)    : 16 iPhones + ${ex.android_max_count} Android micro-instances simultaneously")
+    }
+}
+
 pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let sub = std.sys.Env.arg(0u64) ?? "info"
     if control_subcommand(sub) {
@@ -383,6 +584,10 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         let gb = std.num.parse_u64(gb_str) ?? 0u64
         if gb == 0u64 || gb > 1048576u64 { provide { std.sys.ProcSys } { backend(sub) } }
         else { cmd_pool(gb) }
+    } else if sub == "android-pool" {
+        let gb = std.num.parse_u64(std.sys.Env.arg(1u64) ?? "32") ?? 32u64
+        let ios = std.num.parse_u64(std.sys.Env.arg(2u64) ?? "0") ?? 0u64
+        cmd_android_pool(if gb == 0u64 { 32u64 } else { gb }, ios)
     } else if sub == "plan" {
         cmd_plan(cli_args(1u64))
     } else if sub == "rss" {
@@ -407,6 +612,27 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         provide { std.Unsafe } {
             provide { x64_jit.LinuxVm, x64_jit.JitExec } {
                 cmd_run_macho(path, std.sys.Env.arg(2u64) ?? "", std.sys.Env.arg(3u64) ?? "")
+            }
+        }
+    } else if sub == "run-elf" {
+        let path = std.sys.Env.arg(1u64) ?? "--demo"
+        provide { std.Unsafe } {
+            provide { x64_jit.LinuxVm, x64_jit.JitExec } {
+                cmd_run_elf(path)
+            }
+        }
+    } else if sub == "run-dex" {
+        let path = std.sys.Env.arg(1u64) ?? "--demo"
+        cmd_run_dex(path)
+    } else if sub == "inspect-apk" {
+        let path = std.sys.Env.arg(1u64) ?? "--demo"
+        cmd_inspect_apk(path)
+    } else if sub == "run-apk" {
+        let path = std.sys.Env.arg(1u64) ?? "--demo"
+        let method = std.sys.Env.arg(2u64) ?? ""
+        provide { std.Unsafe } {
+            provide { x64_jit.LinuxVm, x64_jit.JitExec } {
+                cmd_run_apk(path, method)
             }
         }
     } else if sub == "aot" {
@@ -450,6 +676,8 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         write_line("  app build -o BUNDLE.app|TESTS.xctest SOURCE... [--resources DIR]")
         write_line("  app capture|tree|serve|mcp BUNDLE.app [ARGS...] | app test TESTS.xctest [--host BUNDLE.app]")
         write_line("  run-macho [--demo|FILE] [--profile FILE.live | --aot FILE.baot]")
+        write_line("  run-elf [--demo|FILE] | run-dex [--demo|FILE] | inspect-apk [--demo|FILE] | run-apk [--demo|FILE] [METHOD]")
+        write_line("  android-pool [RAM_GB] [IOS_COUNT]")
         write_line("  runtime inspect PATH | runtime import PATH [--data X86SIM_DATA] [--no-build-cache]")
         write_line("  aot build|inspect|images|maintain|cache|catalog|version [ARGS...]")
         write_line("  simctl help | xcrun simctl ... | device | runtime | firmware | limits | pool [RAM_GB|ACTION]")

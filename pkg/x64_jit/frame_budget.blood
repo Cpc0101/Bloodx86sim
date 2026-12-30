@@ -1,0 +1,81 @@
+namespace x64_jit
+
+// Frame-Budgeted JIT Translation Throttle & Ring-Slab Idle Shrink Policy.
+//
+// Inspired by low-latency single-process mobile runtimes:
+//   - While UI frames are actively arriving, JIT compilation is capped to `budget_ns` per frame
+//     (default 700,000 ns = 0.7 ms) so frame pacing stays smooth at 60/120 fps.
+//   - Excess hot blocks stay in Tier-0 interpreter for the remainder of the current frame and
+//     compile seamlessly during the next frame or idle pause.
+//   - Default compact 3 MiB JIT ring slab shrinks private pages to <=512 KiB after 10 s idle
+//     via MADV_DONTNEED while keeping shared read-only .baot AOT mappings untouched.
+
+pub const DEFAULT_FRAME_JIT_BUDGET_NS: u64 = 700000u64          // 0.7 ms per active UI frame
+pub const DEFAULT_RING_SLAB_BYTES: u64 = 3u64 * 1024u64 * 1024u64 // 3 MiB compact private JIT ring
+pub const DEFAULT_IDLE_SHRINK_BYTES: u64 = 512u64 * 1024u64     // 512 KiB idle cap
+pub const DEFAULT_IDLE_SHRINK_MS: u64 = 10000u64                // 10 s without frames -> shrink
+
+@derive(Copy, Eq, Show)
+pub struct RingPolicy {
+    pub ring_bytes: u64
+    pub idle_shrink_bytes: u64
+    pub idle_shrink_ms: u64
+}
+
+pub fn RingPolicy.compact() -> RingPolicy {
+    RingPolicy {
+        ring_bytes: DEFAULT_RING_SLAB_BYTES
+        idle_shrink_bytes: DEFAULT_IDLE_SHRINK_BYTES
+        idle_shrink_ms: DEFAULT_IDLE_SHRINK_MS
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameCompileBudget {
+    pub budget_ns: u64         // 0 = unlimited (headless / batch / benchmark)
+    pub frame_spent_ns: u64
+    pub frame_index: u64
+    pub total_compile_ns: u64
+    pub deferrals: u64
+}
+
+pub fn FrameCompileBudget.unlimited() -> FrameCompileBudget {
+    FrameCompileBudget {
+        budget_ns: 0u64
+        frame_spent_ns: 0u64
+        frame_index: 0u64
+        total_compile_ns: 0u64
+        deferrals: 0u64
+    }
+}
+
+pub fn FrameCompileBudget.for_fps(budget_ns: u64) -> FrameCompileBudget {
+    FrameCompileBudget {
+        budget_ns
+        frame_spent_ns: 0u64
+        frame_index: 0u64
+        total_compile_ns: 0u64
+        deferrals: 0u64
+    }
+}
+
+pub fn FrameCompileBudget.begin_frame(mut b: FrameCompileBudget) {
+    b.frame_spent_ns = 0u64
+    b.frame_index = b.frame_index + 1u64
+}
+
+@inline(always)
+pub fn FrameCompileBudget.can_compile(b: FrameCompileBudget) -> bool {
+    b.budget_ns == 0u64 || b.frame_spent_ns < b.budget_ns
+}
+
+@inline(always)
+pub fn FrameCompileBudget.record_compile(mut b: FrameCompileBudget, elapsed_ns: u64) {
+    b.frame_spent_ns = b.frame_spent_ns + elapsed_ns
+    b.total_compile_ns = b.total_compile_ns + elapsed_ns
+}
+
+@inline(always)
+pub fn FrameCompileBudget.record_deferral(mut b: FrameCompileBudget) {
+    b.deferrals = b.deferrals + 1u64
+}

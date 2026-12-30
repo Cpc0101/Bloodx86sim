@@ -12,7 +12,7 @@ namespace x64_jit
 //   - 100% Position-Independent Code (PIC): zero baked host addresses -> clean shared AOT pages.
 
 const NEEDS_GUEST_MEMORY: u64 = 8u64
-pub const CODEGEN_VERSION: u32 = 0x00010018u32
+pub const CODEGEN_VERSION: u32 = 0x00010019u32
 pub const KEY_SCHEME: u64 = 1u64
 
 @derive(Copy, Eq, Show)
@@ -171,20 +171,36 @@ fn emit_saved_cond(mut a: Asm, cond: u8) -> u8 {
     positive ^ (cond & 1u8)
 }
 
-// Count a fused dispatch in bounded batches. RSI is free in register-only
-// blocks. LEA, MOV and JRCXZ preserve the guest comparison until exit.
-pub const FUSED_BATCH: u64 = 4096u64
+// Count a fused dispatch in bounded batches (~20us per batch at ~9.5+ GIPS).
+// For flags==0 (CBZ/CBNZ/saved), sub+jnz macro-fuses with zero jrcxz.
+pub const FUSED_BATCH: u64 = 65536u64
+
+fn emit_jcc_back(mut a: Asm, cc: u8, head: u64) {
+    let rel8 = head.to_i64() - (a.pos() + 2u64).to_i64()
+    if rel8 >= -128i64 && rel8 <= 127i64 {
+        a.buf.push_byte(0x70u8 | (cc & 0xfu8))
+        a.buf.push_byte((rel8 & 0xffi64).to_u8())
+    } else {
+        let back = a.jcc_rel32(cc, 0i32)
+        a.patch_rel32(back, head)
+    }
+}
 
 fn emit_fused_loop(mut a: Asm, head: u64, cc: u8, flags: u8, size: u64, pc: u64, fallthrough: u64) {
     let done = a.jcc_rel32(cc ^ 1u8, 0i32)
-    a.buf.push_byte(0x8du8) // lea ecx,[rsi-1]
-    a.buf.push_byte(0x4eu8)
-    a.buf.push_byte(0xffu8)
-    a.mov_rr32(RSI, RCX)
-    a.buf.push_byte(0xe3u8) // jrcxz +5
-    a.buf.push_byte(5u8)
-    let back = a.jmp_rel32(0i32)
-    a.patch_rel32(back, head)
+    if flags == 0u8 {
+        a.sub_ri(RSI, 1i32, false)
+        emit_jcc_back(mut a, CC_NE, head)
+    } else {
+        a.buf.push_byte(0x8du8) // lea ecx,[rsi-1]
+        a.buf.push_byte(0x4eu8)
+        a.buf.push_byte(0xffu8)
+        a.mov_rr32(RSI, RCX)
+        a.buf.push_byte(0xe3u8) // jrcxz +5
+        a.buf.push_byte(5u8)
+        let back = a.jmp_rel32(0i32)
+        a.patch_rel32(back, head)
+    }
     if flags != 0u8 { emit_save_nzcv(mut a, flags == 1u8) }
     a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, (size * FUSED_BATCH).to_i32())
     emit_exit_const(mut a, pc, a64_core.EXIT_NONE, 0u64)
@@ -198,6 +214,46 @@ fn emit_fused_loop(mut a: Asm, head: u64, cc: u8, flags: u8, size: u64, pc: u64,
     a.add_rr(RAX, RCX, true)
     a.mov_mr64(RDI, a64_core.OFF_INSN_COUNT, RAX)
     emit_exit_const(mut a, fallthrough, a64_core.EXIT_NONE, 0u64)
+}
+
+// Fast-path fused self-loop where RSI was decremented BEFORE the final SUBS/ADDS/ANDS:
+//   Hot loop body executes: sub esi,1; jz cold_last; <SUBS>; jcc head (2 macro-fused uops!).
+//   Cold path runs once per FUSED_BATCH iterations with 100% bit-exact NZCV & insn_count.
+fn emit_fused_loop_predec(
+    mut a: Asm
+    head: u64
+    cc: u8
+    flags: u8
+    size: u64
+    pc: u64
+    fallthrough: u64
+    pre_dec_jz: u64
+    copy_start: u64
+    copy_end: u64
+) {
+    emit_jcc_back(mut a, cc, head)
+    let done_pos = a.pos()
+    if flags != 0u8 { emit_save_nzcv(mut a, flags == 1u8) }
+    a.mov_ri64(RAX, FUSED_BATCH)
+    a.sub_rr(RAX, RSI, true)
+    a.mov_ri64(RCX, size)
+    a.imul_rr(RAX, RCX, true)
+    a.mov_rm64(RCX, RDI, a64_core.OFF_INSN_COUNT)
+    a.add_rr(RAX, RCX, true)
+    a.mov_mr64(RDI, a64_core.OFF_INSN_COUNT, RAX)
+    emit_exit_const(mut a, fallthrough, a64_core.EXIT_NONE, 0u64)
+
+    // Cold path: iteration FUSED_BATCH (RSI == 0). Replay the pure ALU flag-setter verbatim.
+    a.patch_rel32(pre_dec_jz, a.pos())
+    for i in copy_start..copy_end {
+        let b = a.buf.byte(i)
+        a.buf.push_byte(b)
+    }
+    let to_done = a.jcc_rel32(cc ^ 1u8, 0i32)
+    a.patch_rel32(to_done, done_pos)
+    if flags != 0u8 { emit_save_nzcv(mut a, flags == 1u8) }
+    a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, (size * FUSED_BATCH).to_i32())
+    emit_exit_const(mut a, pc, a64_core.EXIT_NONE, 0u64)
 }
 
 // Flushes pinned registers X0..X3 (R8..R11) back into GuestState.
@@ -570,7 +626,12 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
     let last = insns[insns.len() - 1u64]
     let fuse = !has_mem && (last.op == .BCond || last.op == .Cbz || last.op == .Cbnz) &&
         last.imm == -((insns.len() - 1u64) * 4u64).to_i64()
-    if fuse { a.mov_ri64(RSI, FUSED_BATCH) }
+    if fuse {
+        a.mov_ri64(RSI, FUSED_BATCH)
+        while ((a.pos() - start_pos) & 15u64) != 0u64 {
+            a.nop()
+        }
+    }
     let loop_head = a.pos()
     let has_self_loop = false
 
@@ -578,6 +639,19 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
     // 0 = none, 1 = from SUBS/CMP, 2 = from ADDS, 3 = from ANDS/logic
     let live_flags: u8 = 0u8
     let total_insns = insns.len()
+    let can_pre_dec = false
+    if fuse && total_insns >= 2u64 && last.op == .BCond && last.ra < 14u8 {
+        let prev_op = insns[total_insns - 2u64].op
+        if prev_op == .SubsImm || prev_op == .SubsReg {
+            can_pre_dec = true
+        } else if (prev_op == .AddsImm || prev_op == .AddsReg || prev_op == .AndsReg || prev_op == .AndsImm) &&
+            last.ra != 8u8 && last.ra != 9u8 {
+            can_pre_dec = true
+        }
+    }
+    let pre_dec_jz: u64 = 0u64
+    let pre_dec_copy_start: u64 = 0u64
+    let pre_dec_copy_end: u64 = 0u64
 
     // Phase 3: Translate each instruction
     let idx: u64 = 0u64
@@ -590,6 +664,12 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
         let is_last = idx + 1u64 == total_insns
         // Check if next instruction is a BCond that can consume live host flags directly!
         let next_is_bcond = !is_last && insns[idx + 1u64].op == .BCond
+        let emit_pre_dec_here = can_pre_dec && idx + 2u64 == total_insns
+        if emit_pre_dec_here {
+            a.sub_ri(RSI, 1i32, false)
+            pre_dec_jz = a.jcc_rel32(CC_E, 0i32)
+            pre_dec_copy_start = a.pos()
+        }
 
         match insn.op {
             .Nop => {}
@@ -1227,7 +1307,14 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
                     arm_cond_to_x64_add(insn.ra)
                 }
                 if fuse {
-                    emit_fused_loop(mut a, loop_head, cc, live_flags, total_insns, guest_pc, next_pc)
+                    if can_pre_dec && live_flags != 0u8 {
+                        emit_fused_loop_predec(
+                            mut a, loop_head, cc, live_flags, total_insns, guest_pc, next_pc,
+                            pre_dec_jz, pre_dec_copy_start, pre_dec_copy_end
+                        )
+                    } else {
+                        emit_fused_loop(mut a, loop_head, cc, live_flags, total_insns, guest_pc, next_pc)
+                    }
                     has_self_loop = true
                 } else {
                     let taken_j = a.jcc_rel32(cc, 0i32)
@@ -1313,6 +1400,9 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
             _ => {}
         }
 
+        if emit_pre_dec_here {
+            pre_dec_copy_end = a.pos()
+        }
         block_pc = next_pc
         idx = idx + 1u64
     }

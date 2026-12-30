@@ -114,6 +114,15 @@ pub fn CodeSlab.trim_unused(mut s: CodeSlab) -> u64 needs { LinuxVm } {
     }
 }
 
+// Reclaims private JIT pages when idle (caller must retire live code pointers before passing
+// `keep_bytes < used`). Resets `used` when exceeding `keep_bytes` and calls MADV_DONTNEED.
+pub fn CodeSlab.shrink_to_idle(mut s: CodeSlab, keep_bytes: u64) -> u64 needs { LinuxVm } {
+    if s.used > keep_bytes {
+        s.used = 0u64
+    }
+    s.trim_unused()
+}
+
 // Releases the entire mmap reservation.
 pub fn CodeSlab.destroy(mut s: CodeSlab) needs { LinuxVm } {
     if s.base != 0u64 && s.capacity > 0u64 {

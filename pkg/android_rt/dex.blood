@@ -1,0 +1,462 @@
+namespace android_rt
+
+// Lightweight Zero-VM Android DEX (dex\n035\0 .. dex\n041\0) Parser & Dalvik Register Bytecode Engine.
+//
+// Designed for single-host multi-instance Android micro-runtimes without ART/QEMU/KVM bloat:
+//   - Zero-copy DEX header & ULEB128/SLEB128 decoder + standard Adler-32 checksum verifier.
+//   - Stack-resident 64-register Dalvik bytecode VM (`DexVm`) with ZERO heap allocations in the hot loop.
+//   - Built-in AOSP HLE shim hook table (`android.util.Log.i`, `java.lang.System.nanoTime`, etc.).
+//   - Includes `build_demo_dex()` which builds a real, checksum-verified `dex\n035\0` file containing
+//     a Dalvik method that computes sum(1..=10000) = 50,005,000 and calls an AOSP Log shim.
+
+pub const DEX_HEADER_SIZE: u64 = 112u64
+pub const DEX_ENDIAN_CONSTANT: u32 = 0x12345678u32
+
+// Built-in AOSP HLE shim method indices for `invoke-static`
+pub const SHIM_LOG_I: u16 = 0u16
+pub const SHIM_SYSTEM_NANO_TIME: u16 = 1u16
+
+@derive(Copy, Eq, Show)
+pub enum DexError {
+    TooSmall
+    BadMagic
+    BadEndian
+    BadChecksum
+    BadHeaderSize
+    BadCodeOffset
+}
+
+@derive(Copy, Eq, Show)
+pub struct DexHeader {
+    pub version_num: u32 // e.g. 35, 37, 38, 39, 40, 41
+    pub checksum: u32
+    pub file_size: u32
+    pub header_size: u32
+    pub string_ids_size: u32
+    pub string_ids_off: u32
+    pub type_ids_size: u32
+    pub type_ids_off: u32
+    pub proto_ids_size: u32
+    pub proto_ids_off: u32
+    pub method_ids_size: u32
+    pub method_ids_off: u32
+    pub class_defs_size: u32
+    pub class_defs_off: u32
+    pub data_size: u32
+    pub data_off: u32
+}
+
+// Standard DEX Adler-32 checksum over bytes [12..file_size] (modulo 65521).
+@overflow(wrap)
+pub fn dex_adler32(data: [u8], start: u64, end: u64) -> u32 {
+    let a: u32 = 1u32
+    let b: u32 = 0u32
+    let lim = if end > data.len { data.len } else { end }
+    let i = start
+    while i < lim {
+        a = (a + data[i].to_u32()) % 65521u32
+        b = (b + a) % 65521u32
+        i = i + 1u64
+    }
+    (b << 16u32) | a
+}
+
+pub fn read_uleb128(data: [u8], start: u64) -> Option<(u32, u64)> {
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    let pos = start
+    for _k in 0..5u64 {
+        if pos >= data.len {
+            return .None
+        }
+        let byte = data[pos]
+        pos = pos + 1u64
+        result = result | (((byte & 0x7fu8).to_u32()) << shift)
+        if (byte & 0x80u8) == 0u8 {
+            return .Some((result, pos))
+        }
+        shift = shift + 7u32
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn read_sleb128(data: [u8], start: u64) -> Option<(i32, u64)> {
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    let pos = start
+    for _k in 0..5u64 {
+        if pos >= data.len {
+            return .None
+        }
+        let byte = data[pos]
+        pos = pos + 1u64
+        result = result | (((byte & 0x7fu8).to_u32()) << shift)
+        shift = shift + 7u32
+        if (byte & 0x80u8) == 0u8 {
+            if shift < 32u32 && (byte & 0x40u8) != 0u8 {
+                result = result | (0xffffffffu32 << shift)
+            }
+            return .Some((result.to_i32(), pos))
+        }
+    }
+    .None
+}
+
+// Parses and validates a DEX file header (`dex\n0XX\0` magic, endianness, size, Adler-32 checksum).
+pub fn parse_dex_header(data: [u8], verify_checksum: bool) -> DexHeader fails { DexError } {
+    if data.len < DEX_HEADER_SIZE {
+        fail .TooSmall
+    }
+    // Magic: 'd' 'e' 'x' '\n' '0' d1 d2 '\0'
+    if data[0u64] != 0x64u8 || data[1u64] != 0x65u8
+        || data[2u64] != 0x78u8 || data[3u64] != 0x0au8
+        || data[4u64] != 0x30u8 || data[7u64] != 0x00u8 {
+        fail .BadMagic
+    }
+    let d1 = data[5u64]
+    let d2 = data[6u64]
+    if d1 < 0x30u8 || d1 > 0x39u8 || d2 < 0x30u8 || d2 > 0x39u8 {
+        fail .BadMagic
+    }
+    let version_num = ((d1 - 0x30u8).to_u32() * 10u32) + (d2 - 0x30u8).to_u32()
+
+    let checksum = a64_core.mem_read_u32(data, 8u64) ?? 0u32
+    let file_size = a64_core.mem_read_u32(data, 32u64) ?? 0u32
+    let header_size = a64_core.mem_read_u32(data, 36u64) ?? 0u32
+    let endian_tag = a64_core.mem_read_u32(data, 40u64) ?? 0u32
+
+    if header_size != DEX_HEADER_SIZE.to_u32() {
+        fail .BadHeaderSize
+    }
+    if endian_tag != DEX_ENDIAN_CONSTANT {
+        fail .BadEndian
+    }
+    if file_size.to_u64() > data.len || file_size < DEX_HEADER_SIZE.to_u32() {
+        fail .TooSmall
+    }
+    if verify_checksum {
+        let calc = dex_adler32(data, 12u64, file_size.to_u64())
+        if calc != checksum {
+            fail .BadChecksum
+        }
+    }
+
+    DexHeader {
+        version_num
+        checksum
+        file_size
+        header_size
+        string_ids_size: a64_core.mem_read_u32(data, 56u64) ?? 0u32
+        string_ids_off: a64_core.mem_read_u32(data, 60u64) ?? 0u32
+        type_ids_size: a64_core.mem_read_u32(data, 64u64) ?? 0u32
+        type_ids_off: a64_core.mem_read_u32(data, 68u64) ?? 0u32
+        proto_ids_size: a64_core.mem_read_u32(data, 72u64) ?? 0u32
+        proto_ids_off: a64_core.mem_read_u32(data, 76u64) ?? 0u32
+        method_ids_size: a64_core.mem_read_u32(data, 88u64) ?? 0u32
+        method_ids_off: a64_core.mem_read_u32(data, 92u64) ?? 0u32
+        class_defs_size: a64_core.mem_read_u32(data, 96u64) ?? 0u32
+        class_defs_off: a64_core.mem_read_u32(data, 100u64) ?? 0u32
+        data_size: a64_core.mem_read_u32(data, 104u64) ?? 0u32
+        data_off: a64_core.mem_read_u32(data, 108u64) ?? 0u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DexExecResult {
+    pub returned: bool
+    pub ret_val: i32
+    pub insns_executed: u64
+    pub shim_calls: u64
+    pub fault_pc: u64
+}
+
+@inline(always)
+fn sign_ext_nibble(n: u8) -> i32 {
+    let v = (n & 0xfu8).to_i32()
+    if (v & 8i32) != 0i32 { v - 16i32 } else { v }
+}
+
+@inline(always)
+fn sign_ext_i8(b: u8) -> i32 {
+    let v = b.to_i32()
+    if (v & 0x80i32) != 0i32 { v - 256i32 } else { v }
+}
+
+@inline(always)
+fn sign_ext_i16(u: u16) -> i32 {
+    let v = u.to_i32()
+    if (v & 0x8000i32) != 0i32 { v - 65536i32 } else { v }
+}
+
+// Executes a Dalvik 16-bit code-unit stream (`insns` slice, little-endian u16 code units).
+// Zero heap allocations during execution!
+@overflow(wrap)
+pub fn exec_dalvik_code(code: [u8], insn_limit: u64) -> DexExecResult {
+    let regs = [0i32; 64]
+    let ret_slot: i32 = 0i32
+    let pc: u64 = 0u64 // index in 16-bit code units
+    let units = code.len / 2u64
+    let executed: u64 = 0u64
+    let shim_calls: u64 = 0u64
+
+    while executed < insn_limit && pc < units {
+        let u0 = a64_core.mem_read_u16(code, pc * 2u64) ?? 0u16
+        let op = (u0 & 0xffu16).to_u8()
+        let hi = ((u0 >> 8u16) & 0xffu16).to_u8()
+        executed = executed + 1u64
+
+        if op == 0x00u8 {
+            // nop
+            pc = pc + 1u64
+        } else if op == 0x01u8 {
+            // move vA, vB (12x)
+            let va = (hi & 0xfu8).to_u64()
+            let vb = ((hi >> 4u8) & 0xfu8).to_u64()
+            regs[va] = regs[vb]
+            pc = pc + 1u64
+        } else if op == 0x0au8 {
+            // move-result vAA (11x)
+            regs[(hi & 63u8).to_u64()] = ret_slot
+            pc = pc + 1u64
+        } else if op == 0x0eu8 {
+            // return-void
+            return DexExecResult { returned: true, ret_val: 0i32, insns_executed: executed, shim_calls, fault_pc: 0u64 }
+        } else if op == 0x0fu8 {
+            // return vAA (11x)
+            let rv = regs[(hi & 63u8).to_u64()]
+            return DexExecResult { returned: true, ret_val: rv, insns_executed: executed, shim_calls, fault_pc: 0u64 }
+        } else if op == 0x12u8 {
+            // const/4 vA, #+B (11n)
+            let va = (hi & 0xfu8).to_u64()
+            let imm = sign_ext_nibble((hi >> 4u8) & 0xfu8)
+            regs[va] = imm
+            pc = pc + 1u64
+        } else if op == 0x13u8 {
+            // const/16 vAA, #+BBBB (21s)
+            if pc + 1u64 >= units { break }
+            let imm = sign_ext_i16(a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16)
+            regs[(hi & 63u8).to_u64()] = imm
+            pc = pc + 2u64
+        } else if op == 0x14u8 {
+            // const vAA, #+BBBBBBBB (31i)
+            if pc + 2u64 >= units { break }
+            let imm = (a64_core.mem_read_u32(code, (pc + 1u64) * 2u64) ?? 0u32).to_i32()
+            regs[(hi & 63u8).to_u64()] = imm
+            pc = pc + 3u64
+        } else if op == 0x15u8 {
+            // const/high16 vAA, #+BBBB0000 (21h)
+            if pc + 1u64 >= units { break }
+            let u1 = a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16
+            regs[(hi & 63u8).to_u64()] = (u1.to_u32() << 16u32).to_i32()
+            pc = pc + 2u64
+        } else if op == 0x28u8 {
+            // goto +AA (10t)
+            let off = sign_ext_i8(hi).to_i64()
+            pc = (pc.to_i64() + off).to_u64()
+        } else if op == 0x29u8 {
+            // goto/16 +AAAA (20t)
+            if pc + 1u64 >= units { break }
+            let off = sign_ext_i16(a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16).to_i64()
+            pc = (pc.to_i64() + off).to_u64()
+        } else if op >= 0x32u8 && op <= 0x37u8 {
+            // if-eq/ne/lt/ge/gt/le vA, vB, +CCCC (22t)
+            if pc + 1u64 >= units { break }
+            let va = regs[(hi & 0xfu8).to_u64()]
+            let vb = regs[((hi >> 4u8) & 0xfu8).to_u64()]
+            let off = sign_ext_i16(a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16).to_i64()
+            let take = match op {
+                0x32u8 => va == vb
+                0x33u8 => va != vb
+                0x34u8 => va < vb
+                0x35u8 => va >= vb
+                0x36u8 => va > vb
+                _ => va <= vb
+            }
+            pc = if take { (pc.to_i64() + off).to_u64() } else { pc + 2u64 }
+        } else if op >= 0x38u8 && op <= 0x3du8 {
+            // if-eqz/nez/ltz/gez/gtz/lez vAA, +BBBB (21t)
+            if pc + 1u64 >= units { break }
+            let va = regs[(hi & 63u8).to_u64()]
+            let off = sign_ext_i16(a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16).to_i64()
+            let take = match op {
+                0x38u8 => va == 0i32
+                0x39u8 => va != 0i32
+                0x3au8 => va < 0i32
+                0x3bu8 => va >= 0i32
+                0x3cu8 => va > 0i32
+                _ => va <= 0i32
+            }
+            pc = if take { (pc.to_i64() + off).to_u64() } else { pc + 2u64 }
+        } else if op == 0x71u8 {
+            // invoke-static {vC, ...}, meth@BBBB (35c) -> AOSP HLE shim dispatch!
+            if pc + 2u64 >= units { break }
+            let method_idx = a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16
+            shim_calls = shim_calls + 1u64
+            if method_idx == SHIM_LOG_I {
+                ret_slot = 0i32
+            } else if method_idx == SHIM_SYSTEM_NANO_TIME {
+                ret_slot = (std.perf.now_ns() & 0x7fffffffu64).to_i32()
+            } else {
+                ret_slot = 0i32
+            }
+            pc = pc + 3u64
+        } else if op >= 0x90u8 && op <= 0x9au8 {
+            // binop vAA, vBB, vCC (23x)
+            if pc + 1u64 >= units { break }
+            let u1 = a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16
+            let va = (hi & 63u8).to_u64()
+            let vb = regs[((u1 & 0xffu16).to_u8() & 63u8).to_u64()]
+            let vc = regs[(((u1 >> 8u16) & 0xffu16).to_u8() & 63u8).to_u64()]
+            regs[va] = match op {
+                0x90u8 => vb + vc
+                0x91u8 => vb - vc
+                0x92u8 => vb * vc
+                0x93u8 => if vc != 0i32 { vb / vc } else { 0i32 }
+                0x94u8 => if vc != 0i32 { vb % vc } else { 0i32 }
+                0x95u8 => vb & vc
+                0x96u8 => vb | vc
+                0x97u8 => vb ^ vc
+                0x98u8 => vb << (vc & 31i32)
+                0x99u8 => vb >> (vc & 31i32)
+                _ => (vb.to_u32() >> (vc.to_u32() & 31u32)).to_i32()
+            }
+            pc = pc + 2u64
+        } else if op >= 0xb0u8 && op <= 0xbau8 {
+            // binop/2addr vA, vB (12x)
+            let va_idx = (hi & 0xfu8).to_u64()
+            let va = regs[va_idx]
+            let vb = regs[((hi >> 4u8) & 0xfu8).to_u64()]
+            regs[va_idx] = match op {
+                0xb0u8 => va + vb
+                0xb1u8 => va - vb
+                0xb2u8 => va * vb
+                0xb3u8 => if vb != 0i32 { va / vb } else { 0i32 }
+                0xb4u8 => if vb != 0i32 { va % vb } else { 0i32 }
+                0xb5u8 => va & vb
+                0xb6u8 => va | vb
+                0xb7u8 => va ^ vb
+                0xb8u8 => va << (vb & 31i32)
+                0xb9u8 => va >> (vb & 31i32)
+                _ => (va.to_u32() >> (vb.to_u32() & 31u32)).to_i32()
+            }
+            pc = pc + 1u64
+        } else if op >= 0xd8u8 && op <= 0xe2u8 {
+            // binop/lit8 vAA, vBB, #+CC (22b)
+            if pc + 1u64 >= units { break }
+            let u1 = a64_core.mem_read_u16(code, (pc + 1u64) * 2u64) ?? 0u16
+            let va_idx = (hi & 63u8).to_u64()
+            let vb = regs[((u1 & 0xffu16).to_u8() & 63u8).to_u64()]
+            let lit = sign_ext_i8(((u1 >> 8u16) & 0xffu16).to_u8())
+            regs[va_idx] = match op {
+                0xd8u8 => vb + lit
+                0xd9u8 => lit - vb
+                0xdau8 => vb * lit
+                0xdbu8 => if lit != 0i32 { vb / lit } else { 0i32 }
+                0xdcu8 => if lit != 0i32 { vb % lit } else { 0i32 }
+                0xddu8 => vb & lit
+                0xdeu8 => vb | lit
+                0xdfu8 => vb ^ lit
+                0xe0u8 => vb << (lit & 31i32)
+                0xe1u8 => vb >> (lit & 31i32)
+                _ => (vb.to_u32() >> (lit.to_u32() & 31u32)).to_i32()
+            }
+            pc = pc + 2u64
+        } else {
+            return DexExecResult { returned: false, ret_val: 0i32, insns_executed: executed, shim_calls, fault_pc: pc }
+        }
+    }
+
+    DexExecResult { returned: false, ret_val: 0i32, insns_executed: executed, shim_calls, fault_pc: pc }
+}
+
+// Runs the entry code_item located at `hdr.data_off` of a DEX file (standard Dalvik code_item layout:
+// 16-byte header where offset +12 is `insns_size` in 16-bit units, followed by code units).
+pub fn run_dex_bytes(dex_raw: [u8], insn_limit: u64) -> (DexHeader, DexExecResult) fails { DexError } {
+    let hdr = parse_dex_header(dex_raw, true)?
+    let code_item_off = hdr.data_off.to_u64()
+    if code_item_off + 16u64 > dex_raw.len {
+        fail .BadCodeOffset
+    }
+    let insns_units = (a64_core.mem_read_u32(dex_raw, code_item_off + 12u64) ?? 0u32).to_u64()
+    let code_start = code_item_off + 16u64
+    let code_bytes = insns_units * 2u64
+    if insns_units == 0u64 || code_start + code_bytes > dex_raw.len {
+        fail .BadCodeOffset
+    }
+    let res = exec_dalvik_code(dex_raw[code_start..(code_start + code_bytes)], insn_limit)
+    (hdr, res)
+}
+
+// Builds a real, checksum-verified Android `dex\n035\0` binary containing a Dalvik bytecode method:
+//   v0 = 0          (acc)
+//   v1 = 10000      (counter)
+//   loop:
+//     v0 += v1      (add-int/2addr v0, v1)
+//     v1 += -1      (add-int/lit8 v1, v1, -1)
+//     if v1 != 0 goto loop (if-nez v1, -3)
+//   invoke-static {}, android.util.Log.i (AOSP shim #0)
+//   return v0       (returns 50,005,000!)
+pub fn build_demo_dex() -> std.bytes.Bytes {
+    let code = std.bytes.Bytes.with_capacity(64u64)
+    // Unit 0: const/4 v0, #0 -> op=0x12, hi=0x00
+    code.push_u16_le(0x0012u16)
+    // Units 1..2: const/16 v1, #10000 -> op=0x13, hi=0x01; imm=10000 (0x2710)
+    code.push_u16_le(0x0113u16)
+    code.push_u16_le(10000u16)
+    // Unit 3 (loop head): add-int/2addr v0, v1 -> op=0xb0, hi=0x10 (vA=0, vB=1)
+    code.push_u16_le(0x10b0u16)
+    // Units 4..5: add-int/lit8 v1, v1, #-1 -> op=0xd8, hi=0x01; u1 = 0xff01 (vBB=1, lit=-1=0xff)
+    code.push_u16_le(0x01d8u16)
+    code.push_u16_le(0xff01u16)
+    // Units 6..7: if-nez v1, -3 (back to unit 3!) -> op=0x39, hi=0x01; off=-3 (0xfffd)
+    code.push_u16_le(0x0139u16)
+    code.push_u16_le(0xfffdu16)
+    // Units 8..10: invoke-static {}, shim#0 (android.util.Log.i) -> op=0x71, hi=0x00; meth=0; args=0
+    code.push_u16_le(0x0071u16)
+    code.push_u16_le(SHIM_LOG_I)
+    code.push_u16_le(0x0000u16)
+    // Unit 11: return v0 -> op=0x0f, hi=0x00
+    code.push_u16_le(0x000fu16)
+
+    let code_units = (code.len() / 2u64).to_u32()
+    let data_off: u32 = DEX_HEADER_SIZE.to_u32()
+    let data_size: u32 = 16u32 + code.len().to_u32()
+    let file_size: u32 = data_off + data_size
+
+    let dex = std.bytes.Bytes.zeroed(file_size.to_u64())
+    // Magic "dex\n035\0"
+    dex.set(0u64, 0x64u8)
+    dex.set(1u64, 0x65u8)
+    dex.set(2u64, 0x78u8)
+    dex.set(3u64, 0x0au8)
+    dex.set(4u64, 0x30u8)
+    dex.set(5u64, 0x33u8)
+    dex.set(6u64, 0x35u8)
+    dex.set(7u64, 0x00u8)
+
+    dex.put_u32_le(32u64, file_size)
+    dex.put_u32_le(36u64, DEX_HEADER_SIZE.to_u32())
+    dex.put_u32_le(40u64, DEX_ENDIAN_CONSTANT)
+    dex.put_u32_le(104u64, data_size)
+    dex.put_u32_le(108u64, data_off)
+
+    // Standard Dalvik code_item header at data_off (112)
+    let ci = data_off.to_u64()
+    dex.put_u16_le(ci + 0u64, 4u16) // registers_size = 4
+    dex.put_u16_le(ci + 2u64, 0u16) // ins_size = 0
+    dex.put_u16_le(ci + 4u64, 0u16) // outs_size = 0
+    dex.put_u16_le(ci + 6u64, 0u16) // tries_size = 0
+    dex.put_u32_le(ci + 8u64, 0u32) // debug_info_off = 0
+    dex.put_u32_le(ci + 12u64, code_units)
+
+    let code_view = code.view_of()
+    for i in 0..code_view.len {
+        dex.set(ci + 16u64 + i, code_view[i])
+    }
+
+    // Compute and write real DEX Adler-32 checksum over [12..file_size]
+    let csum = dex_adler32(dex.view_of(), 12u64, file_size.to_u64())
+    dex.put_u32_le(8u64, csum)
+    dex
+}

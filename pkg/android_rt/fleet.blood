@@ -1,0 +1,95 @@
+namespace android_rt
+
+// Lightweight Multi-Instance Android Fleet & Mixed (iOS + Android) Host Density Planner.
+//
+// Zero Docker / zero QEMU / zero KVM / zero single-device lock:
+//   - Every Android micro-instance runs directly in-host using Bloodx86sim's shared AOT slab
+//     (64 MiB shared read-only Bionic/ART AOT once per host), compact 3 MiB JIT ring slab
+//     (shrinking to <=512 KiB when idle), and 4 KiB cold-page packing.
+//   - Typical private RSS budget: 48 MiB active (or ~18 MiB idle-packed!) per Android instance,
+//     enabling 500+ concurrent Android micro-instances on a single 32 GiB Linux host or mixed
+//     fleets running dozens of iPhones + hundreds of Android instances side-by-side.
+
+pub const DEFAULT_ANDROID_SHARED_AOT_MB: u64 = 64u64
+pub const DEFAULT_ANDROID_PRIVATE_MB: u64 = 48u64
+pub const DEFAULT_IOS_SHARED_AOT_MB: u64 = 512u64
+pub const DEFAULT_IOS_PRIVATE_MB: u64 = 600u64
+
+@derive(Copy, Eq, Show)
+pub struct AndroidInstancePolicy {
+    pub shared_aot_mb: u64
+    pub active_private_mb: u64
+    pub idle_private_mb: u64
+    pub jit_ring_bytes: u64
+    pub jit_idle_shrink_bytes: u64
+    pub frame_jit_budget_ns: u64
+}
+
+pub fn AndroidInstancePolicy.ultra_light() -> AndroidInstancePolicy {
+    AndroidInstancePolicy {
+        shared_aot_mb: DEFAULT_ANDROID_SHARED_AOT_MB
+        active_private_mb: DEFAULT_ANDROID_PRIVATE_MB
+        idle_private_mb: 18u64
+        jit_ring_bytes: x64_jit.DEFAULT_RING_SLAB_BYTES
+        jit_idle_shrink_bytes: x64_jit.DEFAULT_IDLE_SHRINK_BYTES
+        frame_jit_budget_ns: x64_jit.DEFAULT_FRAME_JIT_BUDGET_NS
+    }
+}
+
+pub struct AndroidFleet {
+    pub policy: AndroidInstancePolicy
+    pub pool: mem_opt.DevicePool
+}
+
+pub fn AndroidFleet.new(host_ram_gb: u64, policy: AndroidInstancePolicy) -> AndroidFleet {
+    let host_bytes = host_ram_gb * 1024u64 * 1024u64 * 1024u64
+    let shared_bytes = policy.shared_aot_mb * 1024u64 * 1024u64
+    AndroidFleet {
+        policy
+        pool: mem_opt.DevicePool.new(host_bytes, shared_bytes, policy.active_private_mb)
+    }
+}
+
+pub fn AndroidFleet.max_instances(f: AndroidFleet) -> u64 {
+    f.pool.max_capacity()
+}
+
+pub fn AndroidFleet.admit_instance(mut f: AndroidFleet, id: u32, now_ms: u64) -> Option<u64> {
+    f.pool.admit(id, now_ms)
+}
+
+@derive(Copy, Eq, Show)
+pub struct MixedFleetPlan {
+    pub host_ram_gb: u64
+    pub host_reserve_mb: u64
+    pub shared_aot_mb: u64
+    pub ios_count: u64
+    pub ios_private_mb: u64
+    pub android_max_count: u64
+    pub android_private_mb: u64
+}
+
+// Plans how many lightweight Android instances fit alongside `ios_count` iOS simulators on one host.
+pub fn plan_mixed_fleet(host_ram_gb: u64, ios_count: u64) -> MixedFleetPlan {
+    let total_mb = host_ram_gb * 1024u64
+    let reserve_mb = total_mb / 10u64 // 10% host OS headroom
+    let shared_aot_mb = if ios_count > 0u64 {
+        DEFAULT_IOS_SHARED_AOT_MB + DEFAULT_ANDROID_SHARED_AOT_MB
+    } else {
+        DEFAULT_ANDROID_SHARED_AOT_MB
+    }
+    let ios_used_mb = ios_count * DEFAULT_IOS_PRIVATE_MB
+    let fixed_mb = reserve_mb + shared_aot_mb + ios_used_mb
+    let avail_for_android = if total_mb > fixed_mb { total_mb - fixed_mb } else { 0u64 }
+    let android_max = avail_for_android / DEFAULT_ANDROID_PRIVATE_MB
+
+    MixedFleetPlan {
+        host_ram_gb
+        host_reserve_mb: reserve_mb
+        shared_aot_mb
+        ios_count
+        ios_private_mb: DEFAULT_IOS_PRIVATE_MB
+        android_max_count: android_max
+        android_private_mb: DEFAULT_ANDROID_PRIVATE_MB
+    }
+}

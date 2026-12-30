@@ -44,6 +44,10 @@ pub struct JitEngine {
     pac_keys: [u8; 80]
     pac_len: u64
     pub local: a64_core.CpuLocal
+    pub ring_policy: RingPolicy
+    pub frame_budget: FrameCompileBudget
+    pub ring_evictions: u64
+    pub idle_shrinks: u64
     pub stats: EngineStats
 }
 
@@ -76,6 +80,10 @@ pub fn JitEngine.create(slab_bytes: u64, dispatch_bits: u32, jit_threshold: u32)
         pac_keys: keys
         pac_len: if available { 80u64 } else { 0u64 }
         local: a64_core.CpuLocal.new()
+        ring_policy: RingPolicy.compact()
+        frame_budget: FrameCompileBudget.unlimited()
+        ring_evictions: 0u64
+        idle_shrinks: 0u64
         stats: EngineStats {
             aot_hits: 0u64
             jit_hits: 0u64
@@ -284,6 +292,10 @@ pub fn JitEngine.run_mapped(
             let _ = e.cold_hits.insert(pc, WAIT_FOR_COMPILER)
             interpret = true
         }
+        if !interpret && !e.frame_budget.can_compile() {
+            e.frame_budget.record_deferral()
+            interpret = true
+        }
         if interpret {
             let _ = a64_core.interp_authenticated(mut st, mut mem, e.max_block_insns.to_u64(), pages, mut e.local, e.pac_keys[0u64..e.pac_len])
             e.stats.interp_blocks = e.stats.interp_blocks + 1u64
@@ -296,10 +308,17 @@ pub fn JitEngine.run_mapped(
 
         // 3. Hot block -> promote to Tier-1 x86-64 native JIT!
         e.asm.clear()
+        let t0 = if e.frame_budget.budget_ns > 0u64 { std.perf.now_ns() } else { 0u64 }
         let cr = compile_block(mem, pc, e.max_block_insns, mut e.asm)
+        if e.frame_budget.budget_ns > 0u64 {
+            let t1 = std.perf.now_ns()
+            let dt = if t1 > t0 { t1 - t0 } else { 1u64 }
+            e.frame_budget.record_compile(dt)
+        }
         if cr.ok {
             if align_up(e.slab.used, 16u64) + e.asm.buf.view_of().len > e.slab.capacity {
                 e.recycle(false)?
+                e.ring_evictions = e.ring_evictions + 1u64
             }
             let host_entry = e.slab.append_code(e.asm.buf.view_of())?
             e.slab.make_executable()?
@@ -328,6 +347,33 @@ pub fn JitEngine.run_mapped(
     }
     if e.local.invalidate != 0u64 { e.sync_icache(pages)? }
     blocks_run
+}
+
+// Configures per-frame JIT compilation budget (e.g. 700,000 ns = 0.7 ms/frame; 0 = unlimited).
+pub fn JitEngine.set_frame_budget(mut e: JitEngine, budget_ns: u64) {
+    e.frame_budget = FrameCompileBudget.for_fps(budget_ns)
+}
+
+// Starts a fresh UI frame budget window so deferred hot blocks can compile smoothly.
+pub fn JitEngine.begin_frame(mut e: JitEngine) {
+    e.frame_budget.begin_frame()
+}
+
+// When idle for >= `ring_policy.idle_shrink_ms` and private JIT pages exceed `idle_shrink_bytes`,
+// recycles private JIT code & calls MADV_DONTNEED while keeping shared read-only .baot AOT intact!
+pub fn JitEngine.tick_idle_shrink(mut e: JitEngine, idle_ms: u64) -> u64 needs { LinuxVm } fails { SlabError } {
+    if idle_ms < e.ring_policy.idle_shrink_ms {
+        return 0u64
+    }
+    if e.slab.committed_bytes() <= e.ring_policy.idle_shrink_bytes {
+        return 0u64
+    }
+    e.recycle(false)?
+    let freed = e.slab.shrink_to_idle(0u64)
+    e.stats.slab_committed_bytes = e.slab.committed_bytes()
+    e.stats.trimmed_bytes = e.stats.trimmed_bytes + freed
+    e.idle_shrinks = e.idle_shrinks + 1u64
+    freed
 }
 
 // Retire all pointers and pending publications before dropping the RX

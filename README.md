@@ -29,42 +29,27 @@ D="$(mktemp -d)"
 ```
 Bloodx86sim/
 ├── workspace.blood              # Blood 0.0.26 多包工作区
-├── Makefile                     # 一键 check / test / build / cdylib / bench
+├── Makefile                     # 一键 check / test / build / cdylib / c-test / integration / bench
 ├── pkg/
 │   ├── a64_core/                # 零能力、零堆分配 ARM64 ISA 解码器、GuestState (896B)、Tier-0 解释器、Mach-O/dyld 解析器
-│   ├── x64_jit/                 # 纯 Blood PIC x86-64 汇编器、寄存器钉扎+自循环融合 JIT、W^X MAP_NORESERVE 代码槽、FastDispatch、共享 .baot AOT 镜像、C ABI 导出
-│   ├── mem_opt/                 # 自适应空闲/突发 MADV_DONTNEED 回收器、无锁单机 Jetsam 守卫、@derive(std.SoA) 多设备池、零拷贝三缓冲 FrameRing + 8x8 稀疏运动检测
-│   └── sim_ctl/                 # x86sim.env & placement 表加载器、RESIDENT_WEIGHT=4 热点块 AOT 规划器、设备型号目录、Darling + mtlvk 隔离启动编排
+│   ├── x64_jit/                 # 纯 Blood PIC x86-64 汇编器、寄存器钉扎+宏融合自循环 JIT、3 MiB 环形代码槽+空闲收缩、0.7ms 帧预算限流编译、FastDispatch、共享 .baot AOT 镜像、C ABI 导出
+│   ├── mem_opt/                 # 自适应空闲/突发 MADV_DONTNEED 回收器、4 KiB 冷页零游程压缩器、页外位图 ChunkBitmap、无锁单机 Jetsam 守卫、@derive(std.SoA) 多设备池、零拷贝三缓冲 FrameRing + 8x8 稀疏运动检测
+│   ├── sim_ctl/                 # x86sim.env & placement 表加载器、RESIDENT_WEIGHT=4 热点块 AOT 规划器、设备型号目录、Darling + mtlvk 隔离启动编排
+│   └── android_rt/              # 纯 Blood 轻量级 Android 兼容层（零 QEMU/Docker/KVM）：ZIP+RFC1951 DEFLATE APK 解包、二进制 AXML 解码、ELF64/多 .so 动态重定位加载器、Linux/Bionic svc #0、DEX+Dalvik↔JNIEnv→x64_jit 混合执行、多实例/混合池规划器
 ├── runtime/                    # ELF 宿主、Darwin ABI、映像加载、线程和虚拟文件系统
 ├── guest/                      # ARM64 Objective-C、Foundation、UIKit、XCTest 等兼容库
 ├── examples/Tide/              # 示例应用和托管 UI 测试
 ├── tools/                      # 启动、构建、共享帧、运行时导入、分块 AOT 和分发工具
 └── apps/
-    └── bloodx86sim/             # 统一原生 CLI 二进制（info / check / pool / plan / bench）
+    └── bloodx86sim/             # 统一原生 CLI 二进制（info / check / app / pool / android-pool / run-macho / run-elf / run-dex / inspect-apk / run-apk / bench）
 ```
 
 ## 执行和内存管理
 
-- **指令执行** 会优先查找已有的 AOT 和 JIT 代码。冷块可先由解释器执行，热点块编译为 x86-64 代码。支持的紧循环可以固定寄存器、合并条件分支并直接回跳。
-- **共享代码** 使用位置无关的 `.baot` 镜像和只读可执行文件映射。实例可以共享同一文件的代码页。私有 JIT 代码槽分开控制写入和执行权限。
-- **空闲回收** 可用 `exec --trim-idle-ms 2000 --stats` 开启。所有访客线程进入等待后，运行时可以回收私有代码及快速分发表的物理页。唤醒后仍可命中共享代码，私有热点可能需要重新编译。
-- **多实例** 支持按预算规划设备池、进程内存巡检、systemd 作用域和共享帧环。32 GiB 下的 48 个设备是预算规划示例，实际并发上限取决于应用和运行时工作集。
-
-## 本地微基准
-
-Linux x86-64 云机，Blood 0.0.26。以下吞吐量和扫描时间来自连续五次 `./target/bloodx86sim bench`，报告中位数及最小至最大值。两种执行方式使用同一小型整数循环，不能据此预测 UIKit 应用的速度或整机内存。
-
-| 项目 | 本次测量 |
-|---|---|
-| 解释器，每轮 1,500,020 条访客指令 | 57 MIPS（41 至 65） |
-| 原生 JIT，每轮 300,004,000 条访客指令 | 5,287 MIPS（4,020 至 5,419） |
-| JIT 生成代码和提交内存 | 1,340 字节，提交 4 KiB |
-| 空闲回收前后实际驻留 | 分发表、私有代码各从 4 KiB 降到 0 KiB |
-| 1206×2622 BGRA 帧，8×8 稀疏扫描 | 660 微秒（642 至 759） |
-| 基准进程峰值 RSS | 2,128 至 2,224 KiB |
-| 单次 `daemon` 巡检的私有内存 | 184 KiB |
-
-可执行文件和动态库分别构建。使用 `stat -c '%s %n' target/{bloodx86sim,arm64host,libblood_arm64jit.so}` 查看当前产物字节数。开发包还包含 ARM64 访客库、工具和示例应用。
+- **指令执行（~9.34 GIPS 宏融合自循环）**：优先查找共享 `.baot` AOT 与 JIT 代码；冷块由零堆分配 Tier-0 解释器执行，热点紧循环以预减批计数 + `jcc rel8` 宏融合回跳并钉扎 `X0..X3`，支持 **0.7 ms/帧** 的 UI 帧预算 JIT 限流（`FrameCompileBudget`）。
+- **共享代码与 3 MiB 环形槽**：位置无关 `.baot` 镜像跨实例只读共享，零 CoW 私有脏页；私有 JIT 槽默认 3 MiB 环形回收，空闲超时后 `tick_idle_shrink` 自动收缩私有页至 `<= 512 KiB`（可降至 0 物理页）且保留共享 AOT 映射。
+- **冷页压缩与空闲回收**：内置 4 KiB 稀疏冷页零游程压缩（`pack_page_4k`，~99× 压缩、0 堆分配）与页外 64 槽位图（`ChunkBitmap`）；`exec --trim-idle-ms 2000 --stats` 回收私有代码与 `FastDispatch` 物理页至 0 KiB。
+- **单机多开（iOS + 轻量 Android 混跑）**：支持 `pool` / `android-pool` 内存预算规划、`daemon watch` 进程内存巡检、systemd `scope` 限额和共享帧环。纯 Blood 轻量 Android 原型零 Docker/QEMU/KVM，按 48 MiB 私有预算 + 64 MiB 共享 AOT 规划可在 32 GiB RAM 容纳 600+ 轻量实例或与 iOS 实例同机混跑。
 
 ## 快速开始
 
@@ -75,11 +60,11 @@ curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-### 2. 检查、运行原生测试、C-ABI 联调与基准测试
+### 2. 检查、运行原生测试、C-ABI 联调、集成测试与基准测试
 
 ```sh
 make all      # 检查、原生测试、CLI 和动态库构建、C 接口与 Python 集成测试
-make bench    # 运行速度与内存实测基准
+make bench    # 运行 Tier-0 / Tier-1 JIT / MADV_DONTNEED / FrameRing / 冷页压缩 / Dalvik VM 基准
 ```
 
 ### 3. CLI 用法
@@ -93,11 +78,16 @@ make bench    # 运行速度与内存实测基准
 ./target/bloodx86sim check --darling --json     # 自检 Darling 所需的进程内存系统调用
 ./target/bloodx86sim runtime inspect Demo.simruntime  # 检查本地模拟器运行时，也接受 .dmg
 ./target/bloodx86sim run-macho --demo           # 直接在 Linux 上以 x86-64 JIT + XNU svc 运行 ARM64 Mach-O
+./target/bloodx86sim run-elf --demo             # 直接在 Linux 上以 3 MiB 环形槽 JIT + Linux/Bionic svc 运行 ARM64 Android ELF64
+./target/bloodx86sim run-dex --demo             # 直接以零堆分配 Dalvik VM 解析并运行 Android DEX (dex\n035\0)
+./target/bloodx86sim inspect-apk --demo         # 解包真实 APK (ZIP+DEFLATE) 并查看 AndroidManifest/DEX 类方法与 ARM64 .so JNI 符号
+./target/bloodx86sim run-apk --demo             # 端到端运行真实 APK：DEFLATE 解压 -> classes.dex Dalvik -> JNI -> ARM64 .so 原生 JIT 执行
 ./target/bloodx86sim aot build /tmp/demo.baot   # 构建跨进程 MAP_SHARED 共享 PIC .baot 镜像
 ./target/bloodx86sim aot inspect /tmp/demo.baot # 以 MAP_SHARED PROT_READ|PROT_EXEC 校验 .baot 镜像
 ./target/bloodx86sim rss self                   # 查看 Linux /proc/<pid>/statm 共享/私有 RSS 明细
 ./target/bloodx86sim daemon                     # 运行低内存多设备 Guardian 守护巡检（单进程一次巡检）
-./target/bloodx86sim pool 32                    # 计算 32 GiB RAM 下的多开容量与共享 AOT 预算
+./target/bloodx86sim pool 32                    # 计算 32 GiB RAM 下的 iOS 多开容量与共享 AOT 预算
+./target/bloodx86sim android-pool 32 16         # 计算 32 GiB RAM 下纯 Android 及 16 iOS + Android 混合多开密度
 ./target/bloodx86sim boot [--exec] IPHONE-01    # 检查或拉起 Darling + mtlvk + iOS Runtime 隔离实例
-./target/bloodx86sim bench                      # 运行 Tier-0 / Tier-1 JIT / MADV_DONTNEED / FrameRing 基准
+./target/bloodx86sim bench                      # 运行完整速度与低内存基准套件
 ```

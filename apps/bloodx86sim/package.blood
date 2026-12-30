@@ -7,6 +7,7 @@ Package {
         Dep { name: "x64_jit", source: .Path { path: "../../pkg/x64_jit" }, allow_ffi: true }
         Dep { name: "mem_opt", source: .Path { path: "../../pkg/mem_opt" }, allow_ffi: true }
         Dep { name: "sim_ctl", source: .Path { path: "../../pkg/sim_ctl" }, allow_ffi: true }
+        Dep { name: "android_rt", source: .Path { path: "../../pkg/android_rt" }, allow_ffi: true }
     ]
     ffi: Ffi {
         symbols: [

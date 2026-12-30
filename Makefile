@@ -77,6 +77,7 @@ integration: build simfb target/test_threads target/test_native_abi
 	python3 tests/profiler.py
 	python3 tests/objc.py
 	@if command -v ld64.lld >/dev/null; then $(MAKE) guest-test; else echo "skip guest-test (no ld64.lld)"; fi
+	python3 tests/android_apk.py
 
 .PHONY: backend-test
 backend-test: build

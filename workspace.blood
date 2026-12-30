@@ -5,6 +5,7 @@ Workspace {
         "pkg/x64_jit"
         "pkg/mem_opt"
         "pkg/sim_ctl"
+        "pkg/android_rt"
         "apps/bloodx86sim"
     ]
     grants: [
