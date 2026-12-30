@@ -1,0 +1,86 @@
+#include "guest.h"
+#define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
+typedef void FILE;
+extern int *__error(void);
+extern int mkdir(const char *, unsigned), rmdir(const char *), unlink(const char *), openat(int, const char *, int, ...);
+extern char *mkdtemp(char *), *basename(const char *), *dirname(const char *);
+extern int snprintf(char *, size_t, const char *, ...), pipe(int *), getdirentries64(int, void *, size_t, long *);
+extern long write(int, const void *, size_t);
+extern FILE *fopen(const char *, const char *), *fdopen(int, const char *);
+extern int fclose(FILE *), fseek(FILE *, long, int), fileno(FILE *), fflush(FILE *), feof(FILE *), ferror(FILE *);
+extern int fputs(const char *, FILE *), fputc(int, FILE *), fgetc(FILE *), ungetc(int, FILE *);
+extern int fprintf(FILE *, const char *, ...), fscanf(FILE *, const char *, ...), sscanf(const char *, const char *, ...);
+extern long ftell(FILE *);
+extern char *fgets(char *, int, FILE *);
+extern void clearerr(FILE *), rewind(FILE *);
+extern size_t fread(void *, size_t, size_t, FILE *), fwrite(const void *, size_t, size_t, FILE *);
+
+int main(void) {
+    CHECK(!strcmp(basename("/tmp/hello/"), "hello") && !strcmp(dirname("/tmp/hello/"), "/tmp"));
+    CHECK(!strcmp(dirname("/"), "/") && !strcmp(basename("//"), "/") && !strcmp(dirname("item"), "."));
+    CHECK(mkdir("/usr/lib/folder", 0777) == -1 && *__error() == 13);
+    CHECK(mkdir("/tmp/no-parent/folder", 0777) == -1 && *__error() == 2);
+    char dir[] = "/tmp/report.XXXXXX", file[128];
+    CHECK(mkdtemp(dir) == dir && !strstr(dir, "XXXXXX"));
+    CHECK(mkdir(dir, 0700) == -1 && *__error() == 17);
+    CHECK(snprintf(file, sizeof file, "%s/data", dir) > 0);
+    int d = open(dir, 0x100000);
+    CHECK(d >= 3 && !fopen(dir, "w"));
+    int fd = openat(d, "data", 0x602, 0600);
+    CHECK(fd >= 3 && !close(fd));
+    CHECK(rmdir(dir) == -1 && *__error() == 66);
+    long cookie = 0;
+    char records[512];
+    int bytes = getdirentries64(d, records, sizeof records, &cookie);
+    CHECK(bytes > 0);
+    bool found = false;
+    for (int i = 0; i < bytes;) {
+        uint16_t n;
+        memcpy(&n, records + i + 16, 2);
+        CHECK(n >= 24 && i + n <= bytes);
+        if (!strcmp(records + i + 21, "data")) found = records[i + 20] == 8;
+        i += n;
+    }
+    CHECK(found);
+    CHECK(!fopen(file, "wx") && *__error() == 17);
+    FILE *stream = fopen(file, "w+b");
+    CHECK(stream && fileno(stream) >= 3 && !ftell(stream));
+    CHECK(fprintf(stream, "value=%d %.2f", -72, 0.25) == 14);
+    CHECK(fputc('\n', stream) == '\n' && fputs("end\n", stream) >= 0);
+    CHECK(ftell(stream) == 19 && !fflush(stream));
+    rewind(stream);
+    int value;
+    double fraction;
+    CHECK(fscanf(stream, "value=%d %lf", &value, &fraction) == 2 && value == -72 && fraction == 0.25);
+    CHECK(ftell(stream) == 14 && fgetc(stream) == '\n');
+    CHECK(ungetc('?', stream) == '?' && ftell(stream) == 14);
+    char buf[32];
+    CHECK(fgets(buf, sizeof buf, stream) == buf && !strcmp(buf, "?end\n"));
+    CHECK(!feof(stream) && !fgets(buf, sizeof buf, stream) && feof(stream));
+    CHECK(!ferror(stream) && !fseek(stream, -4, 2) && !feof(stream));
+    CHECK(fread(buf, 2, 5, stream) == 2 && !memcmp(buf, "end\n", 4) && feof(stream));
+    CHECK(!fclose(stream));
+    stream = fopen(file, "a");
+    CHECK(stream && !fseek(stream, 0, 0) && fwrite("more", 2, 2, stream) == 2);
+    CHECK(ftell(stream) == 23 && !fclose(stream));
+    stream = fopen(file, "r");
+    CHECK(stream && fwrite(buf, 1, 1, stream) == 0 && ferror(stream));
+    clearerr(stream);
+    CHECK(!ferror(stream) && !fseek(stream, 19, 0) && fread(buf, 1, 4, stream) == 4 && !memcmp(buf, "more", 4));
+    CHECK(!fclose(stream) && !unlink(file) && !rmdir(dir));
+    CHECK(openat(d, "orphan", 0x602, 0600) == -1 && *__error() == 2 && !close(d));
+    int ends[2];
+    CHECK(!pipe(ends) && !fdopen(ends[0], "w"));
+    FILE *reader = fdopen(ends[0], "r"), *writer = fdopen(ends[1], "w");
+    CHECK(reader && writer && fprintf(writer, "pid %d\n", 73) == 7 && !fclose(writer));
+    CHECK(fscanf(reader, "%*s %d", &value) == 1 && value == 73);
+    CHECK(fgets(buf, 2, reader) && !strcmp(buf, "\n"));
+    CHECK(fgetc(reader) == -1 && feof(reader) && !fclose(reader));
+    unsigned hex;
+    long long wide;
+    int count = 0;
+    CHECK(sscanf("abc-00ff -12345678901!", "%3[a-z]-%x %lld%n", buf, &hex, &wide, &count) == 3);
+    CHECK(!strcmp(buf, "abc") && hex == 255 && wide == -12345678901ll && count == 21);
+    CHECK(sscanf("", "%d", &value) == -1 && sscanf("word", "%d", &value) == 0);
+    return 0;
+}

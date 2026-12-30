@@ -14,7 +14,8 @@
     fprintf(stderr, "%s: %s\n", #call, uc_strerror(err)); exit(2); } } while (0)
 
 enum { DATA = 0x200000, BYTES = 2048, PC = 0x10000, SIZE = DATA + 4096 };
-static unsigned char mem[SIZE], backup[BYTES], oracle[BYTES];
+static _Alignas(16) unsigned char mem[SIZE];
+static unsigned char backup[BYTES], oracle[BYTES];
 static uint8_t pages[SIZE / 4096];
 static uint64_t seed = UINT64_C(0x96dd720f9bcb419b);
 
@@ -266,7 +267,8 @@ int main(int argc, char **argv) {
     const a64_core_CpuLocal initial = {
         .fpcr = option("BX_ISA_FPCR", 0), .fpsr = option("BX_ISA_FPSR", 0)
     };
-    const int context = flags || initial.fpcr || initial.fpsr;
+    const int internal = option("BX_ISA_INTERP", 0) != 0;
+    const int context = internal || flags || initial.fpcr || initial.fpsr;
     seed = option("BX_ISA_SEED", seed);
     memset(pages, 5, sizeof pages);
     pages[DATA / 4096] = 3;
@@ -277,7 +279,7 @@ int main(int argc, char **argv) {
         if (!send || !recv) return 2;
     }
     uc_engine *uc = NULL;
-    if (!send) {
+    if (!send && !internal) {
         CHECK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
         CHECK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM64_MAX));
         CHECK(uc_mem_map(uc, 0, SIZE, UC_PROT_ALL));
@@ -287,6 +289,8 @@ int main(int argc, char **argv) {
     if (!h) return 2;
     if (!getenv("BLOODX86SIM_NO_FMA") && __builtin_cpu_supports("avx") &&
         __builtin_cpu_supports("fma")) bloodx86_engine_enable_fma(h, 1);
+    const int strict = option("BX_ISA_REQUIRE_JIT", 0) != 0;
+    x64_jit_EngineStats previous = {0};
     unsigned count = 0, executions = 0, failures = 0;
     uint32_t opcode;
     char assembly[256];
@@ -301,7 +305,18 @@ int main(int argc, char **argv) {
             a64_core_GuestState start = {0}, expected = {0};
             init(&start, pc, opcode, i);
             a64_core_CpuLocal state = initial;
-            if (send) reference(send, recv, &start, &expected, &state);
+            if (internal) {
+                expected = start;
+                memcpy(mem + DATA, backup, BYTES);
+                if (bloodx86_engine_run_vcpu(h, &expected, &state, mem, SIZE, (uintptr_t)mem,
+                                             pages, sizeof pages, (uintptr_t)pages, 0) != 1 ||
+                    expected.exit_reason) {
+                    fprintf(stderr, "%08x  %s  interpreter failed\n", opcode, assembly);
+                    ++failures;
+                    break;
+                }
+                memcpy(oracle, mem + DATA, BYTES);
+            } else if (send) reference(send, recv, &start, &expected, &state);
             else {
                 CHECK(uc_mem_write(uc, DATA, backup, BYTES));
                 transfer(uc, &start, 1);
@@ -318,7 +333,7 @@ int main(int argc, char **argv) {
                 CHECK(uc_reg_read(uc, UC_ARM64_REG_FPSR, &state.fpsr));
                 CHECK(uc_mem_read(uc, DATA, oracle, BYTES));
             }
-            for (int native = 0; native <= 1; ++native) {
+            for (int native = internal; native <= 1; ++native) {
                 a64_core_GuestState got = start;
                 memcpy(mem + DATA, backup, BYTES);
                 a64_core_CpuLocal local = initial;
@@ -332,6 +347,11 @@ int main(int argc, char **argv) {
                 char why[180] = "no progress";
                 ++executions;
                 int mismatch = ran != 1 || compare(&expected, &got, native && !control_flow(opcode) ? 4 : 0, why);
+                if (!mismatch && internal &&
+                    (state.width != local.width || state.address != local.address ||
+                     state.expected != local.expected || state.expected_hi != local.expected_hi)) {
+                    mismatch = sprintf(why, "exclusive monitor differs");
+                }
                 if (!mismatch && flags > (unsigned)native &&
                     (state.fpcr != local.fpcr || state.fpsr != local.fpsr)) {
                     snprintf(why, sizeof why, "fpcr=%08x fpsr=%08x expected=%08x/%08x",
@@ -346,6 +366,15 @@ int main(int argc, char **argv) {
                     ++failures;
                 }
             }
+        }
+        if (strict) {
+            x64_jit_EngineStats after;
+            if (bloodx86_engine_stats(h, &after) != 1) return 2;
+            if (after.jit_compiles == previous.jit_compiles || after.interp_blocks != previous.interp_blocks) {
+                fprintf(stderr, "%08x  %-34s did not run entirely in native code\n", opcode, assembly);
+                ++failures;
+            }
+            previous = after;
         }
     }
     x64_jit_EngineStats stats;

@@ -1,0 +1,134 @@
+namespace x64_jit
+
+// SSE2 lacks per-element shift counts. Use a compact native loop with a
+// bounded stack scratch area. This also handles every Rd/Rm alias and the
+// split register layout without a helper call or any host address in AOT.
+fn emit_variable_shift(mut a: Asm, i: a64_core.DecodedInsn) {
+    let unsigned = (i.raw & 0x20000000u32) != 0u32
+    let rounded = (i.raw & 0x1000u32) != 0u32
+    let sat = (i.raw & 0x800u32) != 0u32
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let q = i.is_64 && !scalar
+    let bytes = if scalar { 1u8 << i.shift } else if q { 16u8 } else { 8u8 }
+    let bits = 8i32 << i.shift.to_i32()
+    let right = if unsigned { 5u8 } else { 7u8 }
+    load_vector(mut a, XMM0, i.rn, q)
+    load_vector(mut a, XMM1, i.rm, q)
+    if sat { a.push(RBX); a.push(RSI) }
+    a.sub_ri(RSP, 32i32, true)
+    a.mov_ri64(RDX, 0u64)
+    a.movdqu_mx_sib(RSP, RDX, 0i32, XMM0)
+    a.movdqu_mx_sib(RSP, RDX, 16i32, XMM1)
+    let again = a.pos()
+    a.load_sib(RAX, RSP, RDX, 0i32, i.shift)
+    if !unsigned { emit_extend(mut a, RAX, 4u8 + i.shift) }
+    a.load_sib(RCX, RSP, RDX, 16i32, 0u8)
+    a.cmp_ri(RCX, 128i32, false)
+    let negative = a.jcc_rel32(CC_AE, 0i32)
+    let skip_zero = 0u64
+    let exact = 0u64
+    if sat {
+        a.test_rr(RAX, RAX, true)
+        skip_zero = a.jcc_rel32(CC_E, 0i32)
+        a.mov_rr64(RBX, RAX)
+    }
+    a.cmp_ri(RCX, bits, false)
+    let too_large = a.jcc_rel32(CC_AE, 0i32)
+    a.shift_rcl(4u8, RAX, true)
+    if sat {
+        // Reversing a left shift after truncation recovers the operand
+        // exactly when no significant (or signed) bit was lost.
+        a.mov_rr64(RSI, RAX)
+        emit_extend(mut a, RSI, (if unsigned { 0u8 } else { 4u8 }) + i.shift)
+        a.shift_rcl(right, RSI, true)
+        a.cmp_rr(RSI, RBX, true)
+        exact = a.jcc_rel32(CC_E, 0i32)
+        a.patch_rel32(too_large, a.pos())
+        if unsigned { a.mov_ri64(RAX, 0xffffffffffffffffu64) }
+        else {
+            a.mov_ri64(RAX, sign_bit(i.shift) - 1u64)
+            a.shift_ri(7u8, RBX, 63u8, true)
+            a.xor_rr(RAX, RBX, true)
+        }
+        // The saved ChainContext is above scratch, RSI and RBX.
+        a.mov_rm64(RSI, RSP, 48i32)
+        a.buf.push_byte(0x81u8)
+        emit_mem_disp(mut a, 1u8, RSI, 80i32)
+        a.buf.push_u32_le(a64_core.FPSR_QC)
+    } else {
+        exact = a.jmp_rel32(0i32)
+        a.patch_rel32(too_large, a.pos())
+        a.mov_ri64(RAX, 0u64)
+    }
+    let left_done = a.jmp_rel32(0i32)
+
+    a.patch_rel32(negative, a.pos())
+    // For rounding first shift by |count|-1. The final shift puts the
+    // discarded bit into CF; ADC handles 64-bit inputs without overflow.
+    a.xor_ri(RCX, 255i32, false)
+    if !rounded { a.add_ri(RCX, 1i32, false) }
+    a.cmp_ri(RCX, 64i32, false)
+    let finite = a.jcc_rel32(CC_B, 0i32)
+    if !rounded && !unsigned { a.shift_ri(7u8, RAX, 63u8, true) }
+    else { a.mov_ri64(RAX, 0u64) }
+    let right_done = a.jmp_rel32(0i32)
+    a.patch_rel32(finite, a.pos())
+    a.shift_rcl(right, RAX, true)
+    if rounded {
+        a.shift_ri(right, RAX, 1u8, true)
+        a.alu_ri(2u8, RAX, 0i32, true)
+    }
+    a.patch_rel32(right_done, a.pos())
+    a.patch_rel32(left_done, a.pos())
+    a.patch_rel32(exact, a.pos())
+    if sat { a.patch_rel32(skip_zero, a.pos()) }
+    a.store_sib(RSP, RDX, 0i32, RAX, i.shift)
+    a.add_ri(RDX, 1i32 << i.shift.to_i32(), false)
+    a.cmp_ri(RDX, bytes.to_i32(), false)
+    let loop_back = a.jcc_rel32(CC_B, 0i32)
+    a.patch_rel32(loop_back, again)
+    a.mov_ri64(RDX, 0u64)
+    a.movdqu_xm_sib(XMM0, RSP, RDX, 0i32)
+    a.add_ri(RSP, 32i32, true)
+    if sat { a.pop(RSI); a.pop(RBX) }
+    clear_above(mut a, bytes)
+    store_vector(mut a, XMM0, i.rd, q)
+}
+
+// TBL/TBX can wrap from v31 to v0 and may overlap the indices and
+// destination. Copy the one to four full Q registers before the first
+// lookup. Each index is compared against the actual table length.
+fn emit_vector_table(mut a: Asm, i: a64_core.DecodedInsn) {
+    let keep = (i.raw & 0x1000u32) != 0u32
+    let table = i.ra.to_i32() * 16i32
+    let space = table + 32i32
+    a.sub_ri(RSP, space, true)
+    a.mov_ri64(RDX, 0u64)
+    for r in 0..i.ra.to_u64() {
+        load_vector(mut a, XMM0, (i.rn + r.to_u8()) & 31u8, true)
+        a.movdqu_mx_sib(RSP, RDX, r.to_i32() * 16i32, XMM0)
+    }
+    load_vector(mut a, XMM0, i.rm, i.is_64)
+    a.movdqu_mx_sib(RSP, RDX, table, XMM0)
+    if keep {
+        load_vector(mut a, XMM0, i.rd, i.is_64)
+        a.movdqu_mx_sib(RSP, RDX, table + 16i32, XMM0)
+    }
+    let again = a.pos()
+    a.load_sib(RAX, RSP, RDX, table, 0u8)
+    if keep { a.load_sib(RCX, RSP, RDX, table + 16i32, 0u8) }
+    else { a.mov_ri64(RCX, 0u64) }
+    a.cmp_ri(RAX, table, false)
+    let skip = a.jcc_rel32(CC_AE, 0i32)
+    a.load_sib(RCX, RSP, RAX, 0i32, 0u8)
+    a.patch_rel32(skip, a.pos())
+    a.store_sib(RSP, RDX, table, RCX, 0u8)
+    a.add_ri(RDX, 1i32, false)
+    a.cmp_ri(RDX, if i.is_64 { 16i32 } else { 8i32 }, false)
+    let loop_back = a.jcc_rel32(CC_B, 0i32)
+    a.patch_rel32(loop_back, again)
+    a.mov_ri64(RDX, 0u64)
+    a.movdqu_xm_sib(XMM0, RSP, RDX, table)
+    a.add_ri(RSP, space, true)
+    store_vector(mut a, XMM0, i.rd, i.is_64)
+}

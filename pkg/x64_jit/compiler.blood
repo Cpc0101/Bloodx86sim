@@ -12,7 +12,7 @@ namespace x64_jit
 //   - 100% Position-Independent Code (PIC): zero baked host addresses -> clean shared AOT pages.
 
 const NEEDS_GUEST_MEMORY: u64 = 8u64
-pub const CODEGEN_VERSION: u32 = 0x00010013u32
+pub const CODEGEN_VERSION: u32 = 0x00010018u32
 pub const KEY_SCHEME: u64 = 1u64
 
 @derive(Copy, Eq, Show)
@@ -294,18 +294,21 @@ fn emit_exit_const(mut a: Asm, next_pc: u64, exit_reason: u64, exit_imm: u64) {
     a.ret()
 }
 
-fn emit_exit_reg(mut a: Asm, target_reg: u8) {
+fn emit_exit_reg(mut a: Asm, target_reg: u8, returning: bool) {
     a.mov_rr64(RAX, target_reg)
     emit_flush_pinned(mut a)
     a.mov_mr64(RDI, a64_core.OFF_PC, RAX)
-    // If target == 0 -> halt (matches ARM64 return-to-0 convention)
-    a.test_rr(RAX, RAX, true)
-    let skip_halt = a.jcc_rel32(CC_NE, 0i32)
-    a.mov_mi64(RDI, a64_core.OFF_EXIT_REASON, a64_core.EXIT_HALT.to_i32())
-    a.pop(RSI)
-    emit_fp_leave(mut a)
-    a.ret()
-    a.patch_rel32(skip_halt, a.pos())
+    // Only RET has the embedding return-to-zero convention. BR and BLR
+    // must dispatch address zero, including its guest execute permission.
+    if returning {
+        a.test_rr(RAX, RAX, true)
+        let skip_halt = a.jcc_rel32(CC_NE, 0i32)
+        a.mov_mi64(RDI, a64_core.OFF_EXIT_REASON, a64_core.EXIT_HALT.to_i32())
+        a.pop(RSI)
+        emit_fp_leave(mut a)
+        a.ret()
+        a.patch_rel32(skip_halt, a.pos())
+    }
     a.pop(RSI)
     emit_fp_leave(mut a)
     emit_chain(mut a, 0u64, true)
@@ -328,7 +331,7 @@ fn test_access(mut a: Asm, permission: u8) {
 }
 
 // RAX holds the effective address. Strip the top byte after adding offsets.
-// The masked value plus up to 16 bytes cannot overflow u64. Fault before
+// The masked value plus up to 64 bytes cannot overflow u64. Fault before
 // either half of a pair is written and before any base register writeback.
 fn checked_address(mut a: Asm, pc: u64, width: i32, completed: u64, permission: u8, aligned: bool) {
     a.mov_ri64(RCX, a64_core.TBI_MASK)
@@ -374,8 +377,11 @@ fn checked_address(mut a: Asm, pc: u64, width: i32, completed: u64, permission: 
 fn emit_memory(mut a: Asm, insn: a64_core.DecodedInsn, pc: u64, completed: u64) {
     let op = insn.op
     let pair = insn.mem_pair()
-    let post = op == .LdrPost || op == .StrPost || op == .LdpPost || op == .StpPost
-    let pre = op == .LdrPre || op == .StrPre || op == .LdpPre || op == .StpPre
+    let rcpc_wb = op == .Rcpc3 && !insn.mem_vector() && insn.imm != 0i64
+    let post = op == .LdrPost || op == .StrPost || op == .LdpPost || op == .StpPost ||
+        (rcpc_wb && insn.data_prot() == a64_core.READ)
+    let pre = op == .LdrPre || op == .StrPre || op == .LdpPre || op == .StpPre ||
+        (rcpc_wb && insn.data_prot() == a64_core.WRITE)
     let stride = 1i32 << insn.shift.to_i32()
     if op == .LdrLit {
         a.mov_ri64(RAX, (pc.to_i64() + insn.imm).to_u64())
@@ -433,13 +439,15 @@ fn emit_memory(mut a: Asm, insn: a64_core.DecodedInsn, pc: u64, completed: u64) 
 
 // Checks if an instruction is supported by the fast Tier-1 x86-64 JIT emitter.
 fn is_jit_supported(i: a64_core.DecodedInsn) -> bool {
-    if i.op == .ScalarFp { return i.shift != 16u8 && (i.raw & 0xff000000u32) == 0x1f000000u32 }
+    if i.op == .ScalarFp { return scalar_supported(i) }
+    if i.op == .NeonFpUnary { return unary_fp_supported(i) }
     if i.op == .NeonFp { return packed_supported(i) }
     if i.op == .NeonCopy || i.op == .NeonImmediate ||
         i.op == .NeonPermute || i.op == .NeonExtract { return true }
-    // These SSE4 forms are handled by the portable lane interpreter on
-    // baseline x86-64. Do not emit a different SSE2 opcode for them.
-    if (i.op == .NeonCmeq || i.op == .NeonCmgt) && i.shift == 3u8 { return false }
+    if i.op == .NeonUnary { return unary_supported(i) }
+    if i.op == .NeonShift || i.op == .NeonTable { return true }
+    if i.op == .NeonMultiply || i.op == .NeonDot { return true }
+    if i.op == .FmovHigh || i.op == .NeonReduce || i.op == .NeonNarrow { return true }
     if i.op == .NeonLong || i.op == .NeonMath || i.op == .NeonShiftImm ||
         i.op == .NeonMul8H { return vector_arithmetic_supported(i) }
     match i.op {
@@ -451,11 +459,13 @@ fn is_jit_supported(i: a64_core.DecodedInsn) -> bool {
         | .Movz | .Movn | .Movk | .Adr | .Adrp
         | .Lslv | .Lsrv | .Asrv | .Rorv | .Ubfm
         | .Clz | .Cls | .Rev16 | .Rev32 | .Rev64 | .Rbit
+        | .Crc | .Cssc | .FlagManipulation | .SystemReg | .DcZva | .Mops
         | .Madd | .Msub | .Sdiv | .Udiv | .Sbfm | .Bfm | .Extr
         | .AddExt | .AddsExt | .SubExt | .SubsExt | .Adc | .Adcs | .Sbc | .Sbcs
         | .Ccmp | .Ccmn | .Csel | .Csinc | .Csinv | .Csneg
         | .BicReg | .BicsReg | .EonReg | .Smaddl | .Smsubl | .Umaddl | .Umsubl | .Smulh | .Umulh
-        | .Ldadd | .Swp | .Cas | .LdAcquire | .StRelease
+        | .Ldadd | .Swp | .Cas | .LdAcquire | .StRelease | .NeonStructure
+        | .Ldxr | .Stxr | .Clrex | .Ldxp | .Stxp | .Casp | .LsePair | .Rcpc3
         | .LdrUoff | .StrUoff | .LdrSignedUoff | .LdrLit
         | .LdrPre | .StrPre | .LdrPost | .StrPost | .LdrReg | .StrReg
         | .Ldp | .Stp | .LdpPre | .StpPre | .LdpPost | .StpPost
@@ -482,7 +492,10 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
     let insns = Vec.with_capacity<a64_core.DecodedInsn>(32u64)
     let cur_pc = offset
     let has_mem = false
+    let reserve = false
+    let needs_cx16 = false
     let required = 0i32
+    let wrote_control = false
 
     // Phase 1: Decode block up to terminator or max_insns
     let n: u32 = 0u32
@@ -495,12 +508,19 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
             }
             break
         }
-        if d.data_prot() != 0u8 { has_mem = true }
-        if d.op == .ScalarFp || (d.op == .NeonFp && d.ra == 1u8) { required = 3i32 }
-        else if required == 0i32 && ((d.op == .NeonShiftImm && d.ra == 28u8) || d.op == .NeonFp || d.op == .Fadd || d.op == .Fsub ||
-            d.op == .Fmul || d.op == .Fdiv || d.op == .Scvtf || d.op == .Fcvtzs || d.op == .Fcmp) {
-            required = 1i32
+        // An entry guard covers just one FP mode. A write may precede
+        // integer instructions or a branch, but the next FP operation
+        // (also on a fused back edge) must see the updated mode.
+        if d.op == .SystemReg && (d.raw & 0xffffffe0u32) == 0xd51b4400u32 {
+            if required != 0i32 { break }
+            wrote_control = true
         }
+        let fp = fp_needed(d)
+        if wrote_control && fp != 0i32 { break }
+        if fp > required { required = fp }
+        if d.data_prot() != 0u8 { has_mem = true }
+        if d.op == .Ldxr || d.op == .Ldxp { reserve = true }
+        if d.is_64 && (d.op == .Stxp || d.op == .Casp || d.op == .LsePair) { needs_cx16 = true }
         insns.push(d)
         n = n + 1u32
         cur_pc = cur_pc + 4u64
@@ -520,6 +540,16 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
     a.push(RSI)
     emit_fp_enter(mut a)
     emit_load_pinned(mut a)
+    if needs_cx16 { guard_cx16(mut a, guest_pc) }
+    // Shared native slices have no global store monitor. Return before
+    // starting a reservation so that the task gate owns the LL/SC pair.
+    if reserve {
+        a.mov_rm64(RAX, RSI, CHAIN_SERIAL)
+        a.test_rr(RAX, RAX, true)
+        let serial = a.jcc_rel32(CC_NE, 0i32)
+        emit_exit_const(mut a, guest_pc, NEEDS_GUEST_MEMORY, 0u64)
+        a.patch_rel32(serial, a.pos())
+    }
     if required != 0i32 {
         a.mov_rm32(RAX, RSI, 64i32)
         a.cmp_ri(RAX, required, false)
@@ -775,6 +805,30 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
                     live_flags = 0u8
                 }
             }
+            .DcZva => {
+                emit_zero_line(mut a, insn, block_pc, idx)
+                live_flags = 0u8
+            }
+            .Mops => {
+                emit_mops(mut a, insn, block_pc, idx)
+                live_flags = 0u8
+            }
+            .Crc => {
+                emit_crc(mut a, insn)
+                live_flags = 0u8
+            }
+            .Cssc => {
+                emit_cssc(mut a, insn)
+                live_flags = 0u8
+            }
+            .FlagManipulation => {
+                emit_flag_op(mut a, insn)
+                live_flags = 0u8
+            }
+            .SystemReg => {
+                emit_system_register(mut a, insn)
+                live_flags = 0u8
+            }
             .Clz | .Cls => {
                 emit_load_x(mut a, RAX, insn.rn, false)
                 let bits = if insn.is_64 { 64u8 } else { 32u8 }
@@ -883,12 +937,28 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
             }
             .Ldadd | .Swp | .Cas => {
                 emit_atomic(mut a, insn, block_pc, idx)
+                clear_reservation(mut a)
                 live_flags = 0u8
             }
-            .LdAcquire | .StRelease => {
-                if insn.op == .StRelease { a.mfence() }
+            .Clrex => { clear_reservation(mut a) }
+            .Ldxr | .Stxr | .Ldxp | .Stxp => {
+                emit_exclusive(mut a, insn, block_pc, idx)
+                live_flags = 0u8
+            }
+            .Casp | .LsePair => {
+                emit_pair_update(mut a, insn, block_pc, idx)
+                live_flags = 0u8
+            }
+            .NeonStructure => {
+                emit_structure(mut a, insn, block_pc, idx)
+                if insn.atomic() && insn.data_prot() == a64_core.WRITE { clear_reservation(mut a) }
+                live_flags = 0u8
+            }
+            .LdAcquire | .StRelease | .Rcpc3 => {
+                if insn.data_prot() == a64_core.WRITE { a.mfence() }
                 emit_memory(mut a, insn, block_pc, idx)
-                if insn.op == .LdAcquire { a.mfence() }
+                if insn.data_prot() == a64_core.READ { a.mfence() }
+                else { clear_reservation(mut a) }
                 live_flags = 0u8
             }
             .LdrUoff | .StrUoff | .LdrSignedUoff | .LdrLit
@@ -898,7 +968,7 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
                 emit_memory(mut a, insn, block_pc, idx)
                 live_flags = 0u8
             }
-            .Fadd | .Fsub | .Fmul | .Fdiv | .ScalarFp | .NeonFp => {
+            .Fadd | .Fsub | .Fmul | .Fdiv | .ScalarFp | .NeonFp | .NeonFpUnary => {
                 emit_fp_math(mut a, insn, block_pc, idx, if fuse { total_insns } else { 0u64 })
                 live_flags = 0u8
             }
@@ -906,8 +976,32 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
                 emit_fp_compare(mut a, insn)
                 live_flags = 0u8
             }
+            .NeonShift => {
+                emit_variable_shift(mut a, insn)
+                live_flags = 0u8
+            }
+            .NeonTable => {
+                emit_vector_table(mut a, insn)
+                live_flags = 0u8
+            }
+            .NeonMultiply | .NeonDot => {
+                emit_vector_multiply(mut a, insn)
+                live_flags = 0u8
+            }
             .NeonMath | .NeonMul8H => {
                 emit_neon_math(mut a, insn)
+                live_flags = 0u8
+            }
+            .NeonUnary => {
+                emit_vector_unary(mut a, insn)
+                live_flags = 0u8
+            }
+            .NeonReduce => {
+                emit_vector_reduce(mut a, insn)
+                live_flags = 0u8
+            }
+            .NeonNarrow => {
+                emit_narrow(mut a, insn)
                 live_flags = 0u8
             }
             .NeonLong => {
@@ -929,6 +1023,16 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
             .NeonExtract | .NeonPermute => {
                 emit_vector_permute(mut a, insn)
                 live_flags = 0u8
+            }
+            .FmovHigh => {
+                live_flags = 0u8
+                if (insn.raw & 0x10000u32) != 0u32 {
+                    emit_load_x(mut a, RAX, insn.rn, false)
+                    a.mov_mr64(RDI, lane_address(insn.rd, 8u8), RAX)
+                } else {
+                    a.mov_rm64(RAX, RDI, lane_address(insn.rn, 8u8))
+                    emit_store_x(mut a, insn.rd, RAX, false, true)
+                }
             }
             .FmovReg => {
                 let rn_off = a64_core.OFF_V_LO + (insn.rn.to_i32() * 8i32)
@@ -1029,8 +1133,6 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
                     .NeonAdd8H => 0xfdu8   // PADDW
                     .NeonAdd2D => 0xd4u8   // PADDQ
                     .NeonSub => 0xf8u8 + insn.shift  // PSUB[B/W/D/Q]
-                    .NeonCmeq => 0x74u8 + insn.shift // PCMPEQ[B/W/D]
-                    .NeonCmgt => 0x64u8 + insn.shift // PCMPGT[B/W/D]
                     .NeonOrr16B => 0xebu8  // POR
                     .NeonEor16B => 0xefu8  // PXOR
                     _ => 0xdbu8            // PAND
@@ -1064,6 +1166,11 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
                             }
                             a.simd_rr(0xefu8, XMM0, XMM2)
                         }
+                    }
+                    .NeonCmgt | .NeonCmeq => {
+                        if insn.op == .NeonCmeq { equal_lanes(mut a, insn.shift) }
+                        else { greater_lanes(mut a, XMM0, XMM1, insn.shift, false) }
+                        a.simd_rr(0x6fu8, XMM0, XMM2)
                     }
                     _ => a.simd_rr(sop, XMM0, XMM1)
                 }
@@ -1176,7 +1283,7 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
             .Br => {
                 emit_load_x(mut a, RCX, insn.rn, false)
                 a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
-                emit_exit_reg(mut a, RCX)
+                emit_exit_reg(mut a, RCX, false)
                 terminated = true
             }
             .Blr => {
@@ -1184,13 +1291,13 @@ pub fn compile_block_at(mem: [u8], offset: u64, guest_pc: u64, max_insns: u32, m
                 a.mov_ri64(RAX, next_pc)
                 emit_store_x(mut a, 30u8, RAX, false, true)
                 a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
-                emit_exit_reg(mut a, RCX)
+                emit_exit_reg(mut a, RCX, false)
                 terminated = true
             }
             .Ret => {
                 emit_load_x(mut a, RCX, insn.rn, false)
                 a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, total_insns.to_i32())
-                emit_exit_reg(mut a, RCX)
+                emit_exit_reg(mut a, RCX, true)
                 terminated = true
             }
             .Svc => {

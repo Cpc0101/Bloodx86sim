@@ -19,27 +19,10 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { HEADER = 4096, MAX_FRAME = 128 * 1024 * 1024 };
+#include "sfbr.h"
+#include "png_writer.h"
+
 #define NS UINT64_C(1000000000)
-typedef struct {
-    _Atomic uint64_t seq;
-    uint64_t time_ns;
-    uint32_t width, height, stride, age_us;
-} Slot;
-typedef struct {
-    char magic[4];
-    uint32_t version, slots, capacity, width, height, stride, pad;
-    _Atomic uint64_t seq;
-    _Atomic uint32_t latest;
-    uint32_t reserved;
-    _Atomic uint64_t want_ns, held;
-    Slot records[4];
-    _Atomic uint64_t submits, superseded, watchdog, copied, ready, wait_ns, wait_max_ns,
-                     copy_ns, copy_max_ns, pid;
-} Ring;
-_Static_assert(sizeof(Slot) == 32 && offsetof(Ring, records) == 64 &&
-               offsetof(Ring, seq) == 32 && offsetof(Ring, submits) == 192 &&
-               offsetof(Ring, pid) == 264, "SFBR layout");
 
 typedef struct {
     Ring *ring;
@@ -397,7 +380,8 @@ static int consume(const Reader *reader, const Options *opts) {
     Frame frame = { .pixels = malloc(reader->capacity) };
     if (!frame.pixels) fail("frame buffer");
     const int rgb = is_format(opts, "fbring");
-    const int encoded = !rgb && !is_format(opts, "bgra");
+    const int png = is_format(opts, "png") && bx_png_available();
+    const int encoded = !png && !rgb && !is_format(opts, "bgra");
     const uint64_t initial = atomic_load(&r->seq);
     advertise(reader);
     if (opts->fresh_ms || atomic_load(&r->held)) {
@@ -471,7 +455,8 @@ static int consume(const Reader *reader, const Options *opts) {
         if ((displayed || opts->has_after) && frame.seq > after && frame.seq - after > 1)
             dropped += frame.seq - after - 1;
         after = frame.seq;
-        if (!emit_frame(out, &frame, rgb)) {
+        int ok = png ? bx_png_write(out, frame.pixels, frame.w, frame.h) : emit_frame(out, &frame, rgb);
+        if (!ok) {
             if (!stop) status = 1;
             break;
         }

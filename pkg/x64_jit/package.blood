@@ -10,6 +10,7 @@ Package {
             "munmap"
             "mprotect"
             "madvise"
+            "mincore"
             "prctl"
             "ioctl"
             "sysconf"

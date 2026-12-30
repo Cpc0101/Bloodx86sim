@@ -47,6 +47,8 @@ pub extern service LinuxVm {
 
     fn madvise(addr: u64, len: std.ffi.CSize, advice: i32) -> i32 = "madvise"
 
+    fn mincore(addr: u64, len: std.ffi.CSize, @ptr mut pages: [u8]) -> i32 = "mincore"
+
     fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 = "prctl"
 
     fn sysconf(name: i32) -> std.ffi.CLong = "sysconf"
@@ -80,6 +82,17 @@ pub struct ChainContext {
     pub guest_mxcsr: u32
     pub exceptions: u32
     pub scratch: u32
+    // Keep the reservation in the per-entry context across linked blocks.
+    // No shared code or dispatch entry contains guest-local monitor state.
+    pub address: u64
+    pub width: u64
+    pub expected: u64
+    pub expected_hi: u64
+    pub serial: u64
+    pub cx16: u64
+    pub fpcr: u64
+    pub fpsr: u64
+    pub host_fp: u64
 }
 
 // Indirect call into JIT/AOT-emitted x86-64 machine code.

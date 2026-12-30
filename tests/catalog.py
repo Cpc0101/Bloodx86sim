@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import struct
 import subprocess
@@ -63,6 +64,38 @@ class Catalog(unittest.TestCase):
         self.assertEqual(before, self.manifest.read_bytes())
         self.execute(126, BLOODX86SIM_SHARD_PROFILE=str(self.manifest))
         self.assertEqual(before, self.manifest.read_bytes())
+
+    def test_watch_live(self):
+        folder = self.directory / "profiles"
+        cmd = [CLI, "aot", "cache", self.cache, self.out, "--watch-live", folder, "--limit", "1"]
+
+        def line(stream):
+            self.assertTrue(select.select([stream], [], [], 10)[0], "maintainer did not respond")
+            return stream.readline()
+
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as worker:
+            try:
+                self.assertEqual(json.loads(line(worker.stdout))["blocks"], 0)
+                live = folder / "startup.live"
+                self.assertEqual(self.execute(BLOODX86SIM_SHARD_PROFILE=str(live))["aot_hits"], 0)
+                self.assertEqual(json.loads(line(worker.stdout))["blocks"], 1)
+                self.assertEqual(self.execute()["aot_hits"], 1)
+                before = self.manifest.read_bytes()
+                other = folder / "other.resident.live"
+                other.write_bytes(bytes(16))
+                self.assertIn(b"retaining previous catalog", line(worker.stderr))
+                self.assertEqual(self.manifest.read_bytes(), before)
+                missed = next(x["pc"] for x in json.loads(before) if not x["blocks"])
+                temp = folder / "writing"
+                temp.write_bytes(live.read_bytes()[:8] + struct.pack("<Q", missed))
+                temp.replace(other)
+                self.assertEqual(json.loads(line(worker.stdout))["blocks"], 1)
+                hot = [x["pc"] for x in json.loads(self.manifest.read_text()) if x["blocks"]]
+                self.assertEqual(hot, [missed])
+                self.assertEqual(self.execute()["aot_hits"], 1)
+            finally:
+                worker.terminate()
+                worker.wait(timeout=5)
 
     def test_resident_budget(self):
         self.build("--index-only")

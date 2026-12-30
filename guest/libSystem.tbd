@@ -1,0 +1,46 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios-simulator ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ arm64-ios-simulator ]
+    symbols: [ _posix_memalign, _malloc_size, _exit, _memset_pattern4, _memset_pattern8, _memset_pattern16, _malloc, _calloc, _realloc, _free, _abort, _bzero, _memcpy, _memmove, _memset, _memcmp,
+               _strcmp, _strncmp, _strstr, _strchr, _memchr, _strlen, _strdup, _strndup, _strtol, _strtod, _qsort, _vsnprintf, _sched_yield, _read, _write, _poll, _mmap, _munmap, _getpid, _ftruncate, _clock_gettime_nsec_np,
+               __dyld_register_func_for_add_image, __tlv_bootstrap, __NSGetExecutablePath,
+               _pthread_key_init_np, _os_unfair_lock_lock, _os_unfair_lock_unlock,
+               _pthread_create, _pthread_detach, _pthread_exit, _pthread_key_create,
+               _pthread_setspecific, _pthread_getspecific, _pthread_self, _dlopen, _dlclose, _dlsym,
+               _dup, _dup2, _creat, _lseek, _pwrite, _fsync, _access, _getppid, _sleep, _isatty,
+               _fork, _wait, _waitpid, _execv, _execve, __exit, _posix_spawn,
+               _posix_spawnattr_init, _posix_spawnattr_destroy, _posix_spawnattr_getflags, _posix_spawnattr_setflags,
+               _posix_spawnattr_getsigmask, _posix_spawnattr_setsigmask, _posix_spawnattr_getsigdefault,
+               _posix_spawnattr_setsigdefault, _posix_spawn_file_actions_init, _posix_spawn_file_actions_destroy,
+               _posix_spawn_file_actions_addclose, _posix_spawn_file_actions_addopen,
+               _posix_spawn_file_actions_adddup2, _posix_spawn_file_actions_addinherit_np,
+               _dladdr, _getdirentries64, _fcntl, _open_dprotected_np, _rename, _mkstemp, ___error, _fchflags, _chflags, _fsetxattr, _setxattr, _getxattr, _fgetxattr, _flistxattr,
+               _listxattr, _removexattr, _fremovexattr, _open, _close, _unlink, _getenv, _setenv, _pread, _printf, _sprintf, ___stderrp, ___stdoutp, _puts, _usleep, _snprintf,
+               _uuid_unparse_upper, _uuid_generate_random, _mkdir, _rmdir, _stat, _mkdtemp, _basename, _dirname, _openat, _fopen, _fdopen, _fclose, _fseek,
+               _ftell, _fileno, _fflush, _feof, _ferror, _clearerr, _rewind, _fputs, _fputc, _fgetc,
+               _ungetc, _fprintf, _fscanf, _sscanf, _fgets, _fread, _fwrite,
+               __dispatch_main_q, _dispatch_main, _dispatch_get_main_queue, ___bx_main_poll, ___bx_text_mask, _pthread_main_np,
+               _dispatch_group_enter, _dispatch_group_leave, _dispatch_group_async, _dispatch_group_notify,
+               _dispatch_sync_f, _dispatch_async_f, _dispatch_after_f, _dispatch_group_async_f,
+               _dispatch_group_notify_f, _dispatch_group_create, _dispatch_group_wait,
+               _dispatch_semaphore_create, _dispatch_semaphore_signal, _dispatch_semaphore_wait,
+               _dispatch_queue_create, _dispatch_get_global_queue, _dispatch_time,
+               _inet_pton, _inet_ntop, _socketpair, _pipe, _dispatch_source_set_event_handler,
+               _dispatch_source_cancel, _dispatch_source_create, _dispatch_source_get_data,
+               _dispatch_source_get_handle, _dispatch_resume, _dispatch_suspend,
+               __dispatch_source_type_timer, _dispatch_source_set_timer,
+               __dispatch_source_type_read, __dispatch_source_type_write,
+               __dispatch_source_type_proc, __dispatch_source_type_mach_recv, __dispatch_source_type_mach_send,
+               ___bx_cancel_block, _dispatch_source_set_cancel_handler, _dispatch_source_set_cancel_handler_f,
+               _dispatch_retain, _dispatch_activate, _dispatch_source_testcancel, _dispatch_source_set_event_handler_f,
+               _mach_task_self_, _mach_msg, _mach_port_allocate, _mach_port_insert_right, _mach_port_get_refs,
+               _mach_port_mod_refs, _mach_port_destroy, _mach_port_deallocate, _mach_port_type,
+               _mach_port_request_notification, _mach_port_extract_right, _task_for_pid, _task_name_for_pid, _pid_for_task,
+               ___bx_source_block, _dispatch_release, _dispatch_once, _dispatch_once_f, _dispatch_async,
+               _dispatch_sync, _dispatch_after,
+               __Block_copy, __Block_release, __Block_object_assign, __Block_object_dispose,
+               __NSConcreteGlobalBlock, __NSConcreteStackBlock, __NSConcreteMallocBlock ]
+...

@@ -1,0 +1,123 @@
+namespace x64_jit
+
+// Fold Wn into the low part of the input before shifting. RAX retains
+// unconsumed bytes above bit 31 for CRC32X. SBB turns the outgoing bit
+// into a mask. Neither instruction set extensions nor table pointers
+// are required in a shared cache.
+@overflow(wrap)
+fn emit_crc(mut a: Asm, i: a64_core.DecodedInsn) {
+    emit_load_x(mut a, RAX, i.rm, false)
+    emit_load_x(mut a, RDX, i.rn, false)
+    if i.shift < 2u8 { a.and_ri(RAX, if i.shift == 0u8 { 255i32 } else { 65535i32 }, false) }
+    a.mov_rr32(RDX, RDX)
+    a.xor_rr(RAX, RDX, i.shift == 3u8)
+    let poly = if (i.raw & 0x1000u32) != 0u32 { 0x82f63b78u32 } else { 0xedb88320u32 }
+    a.mov_ri64(RCX, 8u64 << i.shift.to_u64())
+    let start = a.pos()
+    a.shift_ri(5u8, RAX, 1u8, true)
+    a.alu_rr(0x19u8, RDX, RDX, false)
+    a.and_ri(RDX, poly.to_i32(), false)
+    a.xor_rr(RAX, RDX, true)
+    a.sub_ri(RCX, 1i32, false)
+    let again = a.jcc_rel32(CC_NE, 0i32)
+    a.patch_rel32(again, start)
+    emit_store_x(mut a, i.rd, RAX, false, false)
+}
+
+@overflow(wrap)
+fn emit_flag_op(mut a: Asm, i: a64_core.DecodedInsn) {
+    a.mov_rm32(RAX, RDI, a64_core.OFF_NZCV)
+    if i.raw == 0xd500401fu32 {
+        a.xor_ri(RAX, 0x20000000i32, false)
+    } else if i.raw == 0xd500405fu32 {
+        // AXFLAG: Z' = Z | V, C' = C & !V.
+        a.mov_rr32(RCX, RAX)
+        a.shift_ri(4u8, RCX, 1u8, false)
+        a.mov_rr32(RDX, RCX)
+        a.shift_ri(4u8, RDX, 1u8, false)
+        a.or_rr(RAX, RDX, false)
+        a.and_ri(RAX, 0x60000000i32, false)
+        a.and_ri(RCX, 0x20000000i32, false)
+        a.not_r(RCX, false)
+        a.and_rr(RAX, RCX, false)
+    } else if i.raw == 0xd500403fu32 {
+        // XAFLAG: index the four NZCV nibbles by Z:C.
+        a.mov_rr32(RCX, RAX)
+        a.shift_ri(5u8, RCX, 27u8, false)
+        a.and_ri(RCX, 12i32, false)
+        a.mov_ri64(RAX, 0x6328u64)
+        a.shift_rcl(5u8, RAX, false)
+        a.shift_ri(4u8, RAX, 28u8, false)
+    } else if (i.raw & 0x80000000u32) != 0u32 {
+        // RMIF preserves unselected flags even when the operand is XZR.
+        emit_load_x(mut a, RCX, i.rn, false)
+        a.shift_ri(1u8, RCX, ((i.raw >> 15u32) & 63u32).to_u8(), true)
+        a.shift_ri(4u8, RCX, 28u8, false)
+        a.xor_rr(RCX, RAX, false)
+        a.and_ri(RCX, ((i.raw & 15u32) << 28u32).to_i32(), false)
+        a.xor_rr(RAX, RCX, false)
+    } else {
+        // SETF8/16: V is the difference between the sign and the
+        // first discarded bit, Z tests only the selected low bits.
+        let top = if (i.raw & 0x4000u32) != 0u32 { 15u8 } else { 7u8 }
+        a.and_ri(RAX, 0x20000000i32, false)
+        emit_load_x(mut a, RCX, i.rn, false)
+        a.mov_rr32(RDX, RCX)
+        a.shift_ri(5u8, RDX, 1u8, false)
+        a.xor_rr(RDX, RCX, false)
+        a.shift_ri(4u8, RDX, 28u8 - top, false)
+        a.and_ri(RDX, 0x10000000i32, false)
+        a.or_rr(RAX, RDX, false)
+        a.mov_ri64(RDX, 0u64)
+        a.shift_ri(4u8, RCX, 31u8 - top, false)
+        a.setcc(CC_E, RDX)
+        a.and_ri(RCX, 0x80000000u32.to_i32(), false)
+        a.shift_ri(4u8, RDX, 30u8, false)
+        a.or_rr(RAX, RCX, false)
+        a.or_rr(RAX, RDX, false)
+    }
+    a.mov_mr64(RDI, a64_core.OFF_NZCV, RAX)
+}
+
+@overflow(wrap)
+fn emit_cssc(mut a: Asm, i: a64_core.DecodedInsn) {
+    emit_load_x(mut a, RAX, i.rn, false)
+    let wide = i.is_64
+    if i.ra == 6u8 {
+        // BSF sets ZF when the input is zero, leaving the value undefined.
+        a.mov_ri64(RCX, if wide { 64u64 } else { 32u64 })
+        if wide { a.buf.push_byte(0x48u8) }
+        a.buf.push_byte(0x0fu8)
+        a.buf.push_byte(0xbcu8)
+        a.buf.push_byte(0xc0u8)
+        a.cmovcc_rr(CC_E, RAX, RCX, wide)
+    } else if i.ra == 7u8 {
+        // MOVD/Q clears all unused bytes. PSADBW reduces the low eight
+        // byte counts without depending on the optional POPCNT feature.
+        a.buf.push_byte(0x66u8)
+        if wide { a.buf.push_byte(0x48u8) }
+        a.buf.push_byte(0x0fu8)
+        a.buf.push_byte(0x6eu8)
+        a.buf.push_byte(0xc0u8)
+        count_byte_bits(mut a)
+        a.simd_rr(0xefu8, XMM1, XMM1)
+        a.simd_rr(0xf6u8, XMM0, XMM1)
+        a.simd_rr(0x7eu8, XMM0, RAX)
+    } else if i.ra == 8u8 {
+        a.mov_rr64(RCX, RAX)
+        a.neg_r(RAX, wide)
+        a.cmovcc_rr(CC_S, RAX, RCX, wide)
+    } else {
+        if (i.raw & 0x08000000u32) != 0u32 { emit_load_x(mut a, RCX, i.rm, false) }
+        else { a.mov_ri64(RCX, i.imm.to_u64()) }
+        let cc = match i.ra & 3u8 {
+            0u8 => CC_L
+            1u8 => CC_B
+            2u8 => CC_G
+            _ => CC_A
+        }
+        a.cmp_rr(RAX, RCX, wide)
+        a.cmovcc_rr(cc, RAX, RCX, wide)
+    }
+    emit_store_x(mut a, i.rd, RAX, false, wide)
+}

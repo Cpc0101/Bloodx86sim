@@ -1,0 +1,158 @@
+namespace x64_jit
+
+// The effective address is in RSI+RAX. RSP in the index field encodes
+// "no index", so accesses to the split V register file use only RDI.
+fn copy_lane(mut a: Asm, offset: i32, lane: i32, size: u8, load: bool) {
+    if load {
+        a.load_sib(RDX, RSI, RAX, offset, size)
+        a.store_sib(RDI, RSP, lane, RDX, size)
+    } else {
+        a.load_sib(RDX, RDI, RSP, lane, size)
+        a.store_sib(RSI, RAX, offset, RDX, size)
+    }
+}
+
+fn structure_lane(mut a: Asm, i: a64_core.DecodedInsn, load: bool) {
+    let replicate = (i.raw & 0xc000u32) == 0xc000u32
+    let size = i.shift
+    if replicate && size < 3u8 {
+        let bits = 8u64 << size.to_u64()
+        a.mov_ri64(RCX, 0xffffffffffffffffu64 / ((1u64 << bits) - 1u64))
+    }
+    for k in 0..i.ra.to_u64() {
+        let reg = (i.rd + k.to_u8()) & 31u8
+        let offset = k.to_i32() << size.to_i32()
+        if replicate {
+            a.load_sib(RDX, RSI, RAX, offset, size)
+            if size < 3u8 { a.imul_rr(RDX, RCX, true) }
+            a.mov_mr64(RDI, lane_address(reg, 0u8), RDX)
+            if i.is_64 { a.mov_mr64(RDI, lane_address(reg, 8u8), RDX) }
+            else { a.mov_mi64(RDI, lane_address(reg, 8u8), 0i32) }
+        } else {
+            copy_lane(mut a, offset, lane_address(reg, i.shift_amt << size), size, load)
+        }
+    }
+}
+
+fn contiguous_vectors(mut a: Asm, i: a64_core.DecodedInsn, load: bool) {
+    for k in 0..i.ra.to_u64() {
+        let reg = (i.rd + k.to_u8()) & 31u8
+        if !i.is_64 {
+            copy_lane(mut a, k.to_i32() * 8i32, lane_address(reg, 0u8), 3u8, load)
+            if load { a.mov_mi64(RDI, lane_address(reg, 8u8), 0i32) }
+        } else if load {
+            a.movdqu_xm_sib(XMM0, RSI, RAX, k.to_i32() * 16i32)
+            store_vector(mut a, XMM0, reg, true)
+        } else {
+            load_vector(mut a, XMM0, reg, true)
+            a.movdqu_mx_sib(RSI, RAX, k.to_i32() * 16i32, XMM0)
+        }
+    }
+}
+
+fn store_interleaved_pair(mut a: Asm, x: u8, y: u8, size: u8, q: bool, offset: i32) {
+    if q { a.simd_rr(0x6fu8, XMM6, x) }
+    a.simd_rr(unpack_opcode(size, false), x, y)
+    a.movdqu_mx_sib(RSI, RAX, offset, x)
+    if q {
+        a.simd_rr(unpack_opcode(size, true), XMM6, y)
+        a.movdqu_mx_sib(RSI, RAX, offset + 16i32, XMM6)
+    }
+}
+
+fn load_interleaved_pair(mut a: Asm, size: u8, q: bool, offset: i32) {
+    a.movdqu_xm_sib(XMM0, RSI, RAX, offset)
+    if q { a.movdqu_xm_sib(XMM1, RSI, RAX, offset + 16i32) }
+    else { a.simd_rr(0xefu8, XMM1, XMM1) }
+    pair_inputs(mut a, size, true)
+}
+
+// For LD4, first separate AC from BD, then split each pair. ST4 does
+// the inverse. Both the 64-bit and full-register layouts use exact
+// 16-byte loads and stores, including unaligned and page-crossing forms.
+fn interleaved_vectors(mut a: Asm, i: a64_core.DecodedInsn, load: bool) {
+    let q = i.is_64
+    let size = i.shift
+    let d = i.rd
+    let e = (d + 1u8) & 31u8
+    let f = (d + 2u8) & 31u8
+    let g = (d + 3u8) & 31u8
+    if i.ra == 3u8 {
+        // Three-channel layouts have a different phase at each 16-byte
+        // boundary. Never over-read the final RGB pixel for a shuffle.
+        let lanes = (if q { 16u64 } else { 8u64 }) >> size.to_u64()
+        for k in 0..lanes {
+            for j in 0..3u64 {
+                let slot = (k * 3u64 + j).to_i32() << size.to_i32()
+                let reg = (d + j.to_u8()) & 31u8
+                copy_lane(mut a, slot, lane_address(reg, k.to_u8() << size), size, load)
+            }
+        }
+        if load && !q {
+            for j in 0..3u64 {
+                a.mov_mi64(RDI, lane_address((d + j.to_u8()) & 31u8, 8u8), 0i32)
+            }
+        }
+    } else if load {
+        load_interleaved_pair(mut a, size, q, 0i32)
+        if i.ra == 2u8 {
+            store_vector(mut a, XMM0, d, q)
+            store_vector(mut a, XMM1, e, q)
+        } else {
+            a.simd_rr(0x6fu8, XMM6, XMM0)
+            a.simd_rr(0x6fu8, XMM7, XMM1)
+            load_interleaved_pair(mut a, size, q, if q { 32i32 } else { 16i32 })
+            a.simd_rr(0x6fu8, XMM2, XMM1)
+            a.simd_rr(0x6fu8, XMM1, XMM0)
+            a.simd_rr(0x6fu8, XMM0, XMM6)
+            pair_inputs(mut a, size, q)
+            store_vector(mut a, XMM0, d, q)
+            store_vector(mut a, XMM1, f, q)
+            a.simd_rr(0x6fu8, XMM0, XMM7)
+            a.simd_rr(0x6fu8, XMM1, XMM2)
+            pair_inputs(mut a, size, q)
+            store_vector(mut a, XMM0, e, q)
+            store_vector(mut a, XMM1, g, q)
+        }
+    } else {
+        load_vector(mut a, XMM0, d, q)
+        load_vector(mut a, XMM1, e, q)
+        if i.ra == 2u8 { store_interleaved_pair(mut a, XMM0, XMM1, size, q, 0i32) }
+        else {
+            load_vector(mut a, XMM2, f, q)
+            load_vector(mut a, XMM3, g, q)
+            a.simd_rr(0x6fu8, XMM4, XMM0)
+            a.simd_rr(0x6fu8, XMM5, XMM1)
+            a.simd_rr(unpack_opcode(size, false), XMM0, XMM2)
+            a.simd_rr(unpack_opcode(size, false), XMM1, XMM3)
+            store_interleaved_pair(mut a, XMM0, XMM1, size, true, 0i32)
+            if q {
+                a.simd_rr(unpack_opcode(size, true), XMM4, XMM2)
+                a.simd_rr(unpack_opcode(size, true), XMM5, XMM3)
+                store_interleaved_pair(mut a, XMM4, XMM5, size, true, 32i32)
+            }
+        }
+    }
+}
+
+fn emit_structure(mut a: Asm, i: a64_core.DecodedInsn, pc: u64, completed: u64) {
+    let load = i.data_prot() == a64_core.READ
+    emit_load_x(mut a, RAX, i.rn, true)
+    // Validate the entire 1..64 byte footprint before writing any lane,
+    // store or base register. The trailing page may be inaccessible.
+    checked_address(mut a, pc, i.imm.to_i32(), completed, i.data_prot(), i.atomic())
+    if !load && i.atomic() { a.mfence() }
+    if (i.raw & 0x01000000u32) != 0u32 { structure_lane(mut a, i, load) }
+    else if (i.raw & 0x3000u32) == 0u32 { interleaved_vectors(mut a, i, load) }
+    else { contiguous_vectors(mut a, i, load) }
+    if load && i.atomic() { a.mfence() }
+    if (i.raw & 0x00800000u32) != 0u32 {
+        emit_load_x(mut a, RAX, i.rn, true)
+        if i.rm == 31u8 { a.add_ri(RAX, i.imm.to_i32(), true) }
+        else {
+            emit_load_x(mut a, RCX, i.rm, false)
+            a.add_rr(RAX, RCX, true)
+        }
+        emit_store_x(mut a, i.rn, RAX, true, true)
+    }
+}

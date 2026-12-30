@@ -1,6 +1,6 @@
 # 设备控制、测试与画面采集
 
-在 Linux x86-64 上执行 `make build`，再从仓库根目录运行以下示例。构建生成的 `target/bloodx86sim`、`target/simfb` 需放在同一目录。通过 `BLOODX86SIM_BACKEND` 指定 x86Sim 的可执行文件，缺省使用 PATH 中的 `x86sim`。路径允许包含空格，参数单独传递。
+在 Linux x86-64 上执行 `make build`，再从仓库根目录运行以下示例。分发时将 `bloodx86sim`、`arm64host`、`libblood_arm64jit.so`、`simfb`、`simulator_runtime.py`、`runtime_image.py` 和 `dyld_aot.py` 放在同一目录。通过 `BLOODX86SIM_BACKEND` 指定 x86Sim 的可执行文件，缺省使用 PATH 中的 `x86sim`。路径允许包含空格，参数单独传递。
 
 ```sh
 B="$PWD/target/bloodx86sim"
@@ -11,6 +11,24 @@ export BLOODX86SIM_BACKEND="$HOME/.local/opt/x86sim-0.23.0/AppRun"
 ```
 
 Blood 负责命令适配、设备清单合并、内存监管和覆盖率统计。启动模拟器、安装应用、读取辅助功能树、运行 XCTest 和网络调试都需要可用的 x86Sim 后端及对应的 Apple 组件。启动设备仍使用后端配置的翻译器。前台命令以独立参数数组直接执行，继承终端和标准流。使用 `upstream COMMAND ...` 可访问后端的其余命令。
+
+## 启动前检查与离线导入
+
+`"$B" check --darling --json` 对进程自己的一个字节分别执行 `process_vm_readv` 和 `process_vm_writev`。成功返回 0，失败返回 1，并给出两个 errno。Linux 上 38 表示系统调用不可用，Darling 可能在等待 shell 时超时。成功只说明当前进程可使用这两个调用，还要用 `"$B" upstream check --no-aot` 检查后端和运行时。运行 `tests/device.py` 时先完成这两步。
+
+可将有权使用、来源可信的本地 Apple Simulator Runtime 离线导入 x86Sim 数据目录。示例假设 `X86SIM_DATA` 已设为当前 AppRun 使用的数据目录。直接使用后端可执行文件时使用其 `X86SIM_ROOT`。导入目录的选择顺序为 `--data`、`X86SIM_ROOT`、`X86SIM_DATA`。使用两个不同的后端时应显式传入目录。
+
+```sh
+"$B" runtime inspect "/path/to/iOS.dmg"
+"$B" runtime inspect "/path/to/iOS 27.2.simruntime"
+"$B" simctl runtime add "/path/to/iOS 27.2.simruntime" --data "$X86SIM_DATA"
+"$B" runtime installed --json
+```
+
+- `runtime import PATH` 和 `simctl runtime add PATH` 可读取包含一个 .simruntime 的本地未加密 UDIF 磁盘映像，也可读取已解包的 .simruntime、RuntimeRoot 及其安装目录。映像由 `BX_7Z`、`$BX_APP/bin/7zz` 或 PATH 上支持 DMG 的 7-Zip 解包，不挂载文件系统。映像检查同样需要临时解包空间，退出时清理，报告中 `runtimeRoot` 为 null。离线用例使用现场生成的 HFS+ 映像，尚未用 Apple APFS 映像验收。
+- `runtime inspect` 报告 `cacheBuilder` 时，导入会在复制后运行本机 x86Sim 的缓存构建器。旧 dyld_sim 需要按实际 inode 与修改时间生成缓存，不能直接搬用另一目录中的缓存。缺省从 `$BX_APP/bin` 或 PATH 查找工具，亦可用 `X86SIM_DSC_BUILDER`、`X86SIM_DSC_BUILDER_1323` 和 `X86SIM_DSC_HOST_LIBS_DIR` 指定。仅允许使用可移植预建缓存时加 `--no-build-cache`。构建失败不发布半成品。
+- 导入器读取 SystemVersion.plist，检查 dyld_sim、launchd_sim 及缓存映射表，复制文件并转换指向访客根目录的绝对链接。它保留 .simruntime 的目录布局与机型约束文件，在目标磁盘暂存后一次性发布，拒绝覆盖已有目录。请确保源文件在复制期间保持不变并预留完整副本所需空间。
+- 输出 JSON 中的 `runtimeRoot` 可传给 `exec --runtime-root` 和 `aot cache`。后端列出运行时、成功创建设备档案、真正进入桌面是三项独立检查。
 
 ## 选择设备与运行时
 
@@ -26,7 +44,7 @@ Blood 负责命令适配、设备清单合并、内存监管和覆盖率统计�
 
 - `simctl list -j` 输出 `devices`、`devicetypes`、`runtimes`、`pairs`。型号来自 `device models`，过滤了只支持实体机系统镜像的型号。设备类型标识由显示名生成，选型时优先采用本机清单的标识或完整名称。
 - 保留后端 `xcrun simctl` 提供的设备字段。后端有时会略过缺少运行时的设备，Blood 会从已登记模拟器的 `sim.env` 恢复其 UDID，并根据安装状态显示可用性。
-- `runtime installed --json` 与 `simctl runtime list -j` 列本地运行时。`runtime list ios --json` 查询 Apple 目录，`runtime url BUILD` 显示地址，`runtime fetch BUILD` 和 `simctl runtime add BUILD` 按构建号下载。后两条不导入本地 DMG。网络受限时可使用已有的运行时。
+- `runtime installed --json` 与 `simctl runtime list -j` 列本地运行时。`runtime list ios --json` 查询 Apple 目录，`runtime url BUILD` 显示地址，`runtime fetch BUILD` 和 `simctl runtime add BUILD` 按构建号下载。清单合并 `device runtimes` 的本地构建号和 xcrun 的设备信息，因此新装的版本在创建首台设备前就能查到。
 - `DEVICE` 可使用后端支持的名称、UDID 或目录。`booted` 仅在恰有一个设备已启动时解析。脚本宜保存新建设备的 UDID，避免误用其他设备。批量 `delete unavailable`、`delete all` 和 `erase all` 会实际删除或清除符合条件的档案。
 
 以下示例需已安装兼容的 iOS 模拟器运行时。每次用新名称创建一个独立的设备。
@@ -82,6 +100,8 @@ ID=$("$B" simctl getenv "$NAME" SIMULATOR_UDID)
   --object ./DemoTests --minimum 75 --json
 ```
 
+指定 `coverage export --full` 时，LLVM JSON 还包含函数、区间和逐行统计。离线 ARM64 应用可使用[本地插桩和托管测试](APPS.md#clang-源码覆盖率)。
+
 需要与编译器版本匹配的 `llvm-profdata` 和 `llvm-cov`，可用 `LLVM_PROFDATA`、`LLVM_COV` 覆盖其路径。输出目录必须是新目录。成功合并后目录包含 `Coverage.profdata`、`coverage.json`、`report.txt`、`lcov.info`。阈值未达标时仍保留整份报告以供诊断。
 
 ## Hub 与 MCP
@@ -115,6 +135,7 @@ ID=$("$B" simctl getenv "$NAME" SIMULATOR_UDID)
 "$B" frame stream /dev/shm/my-ring --format fbring --frames 1 > target/frame.rgb
 ```
 
+- 也可以用 `"$B" exec --frame-ring /my-screen.ring "$PROGRAM"` 运行遵循 simfb 协议的 ARM64 生产者。用 `"$B" frame snapshot /dev/shm/my-screen.ring --format png --output target/frame.png` 读取结果。普通程序需自行实现渲染和发布，该选项只提供显示通道。参见[访客帧环协议](RUNTIME.md#访客帧环)。
 - 发布者独占创建 0600 的 POSIX 共享内存，用三个槽保存连续的 BGRA 帧，发布 SFBR v2 序号并通知 futex 等待者。生产者退出后，最后的完整帧仍可读取。使用者自行移除本次创建的共享内存，读取期间不要截断或替换文件。
 - 读取器识别 SFBR v1 至 v3，校验帧大小和序号，移除行填充。读取当前用户的可写环时会更新 `want_ns`，使支持该字段的生产者保持活跃。`--fresh MS` 等待新序号，超时可返回上一帧并在标准错误标记 `fresh=false`。
 - 原始 `bgra` 和 `fbring` 只输出更改的帧。后者以小端 `u64` 时间戳和两个 `u32` 像素尺寸开头，后接 RGB 数据。`--after SEQ` 从保留的首个更大序号开始读取，`--timeout MS` 限制等待时间。标准错误包含帧数和被覆盖的帧数。
@@ -140,7 +161,7 @@ ID=$("$B" simctl getenv "$NAME" SIMULATOR_UDID)
 
 ```sh
 python3 tests/control.py -v
-BX_APP="$(dirname "$BLOODX86SIM_BACKEND")" python3 tests/backend.py -v
+BX_APP="${X86SIM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/x86sim}/app/0.23.0" python3 tests/backend.py -v
 BLOODX86SIM_TEST_SYSTEMD=1 python3 tests/control.py Guardian.test_user_scope_lifecycle
 python3 tests/device.py --model "iPhone 16 Pro" --video-seconds 3 \
   --app ./Demo.app --bundle org.example.Demo --xctestrun ./Demo.xctestrun --minimum-coverage 75

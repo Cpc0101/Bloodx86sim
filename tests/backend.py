@@ -75,8 +75,29 @@ class Backend(unittest.TestCase):
         self.assertEqual(len({item["identifier"] for item in types}), len(types))
         apple = json.loads(self.invoke("upstream", "tool", "xcrun", "simctl", "list", "-j").stdout)
         for runtime in apple["runtimes"]:
-            self.assertIn(runtime, data["runtimes"])
+            self.assertTrue(any(runtime.items() <= row.items() for row in data["runtimes"]))
         self.invoke("runtime", "installed")
+
+    @unittest.skipUnless(shutil.which("ld64.lld"), "requires LLVM's Darwin linker")
+    def test_imported_runtime_catalog(self):
+        from runtime_import import fixture
+        self.isolate_installation()
+        bundle, _, _, _ = fixture(self.root)
+        report = json.loads(self.invoke("runtime", "import", bundle).stdout)
+        self.assertEqual(Path(report["runtimeRoot"]).parent.parent, self.root / "runtimes")
+        self.assertIn(b"ios-27.2-24B8117-arm64", self.invoke("runtime", "installed").stdout)
+        runtimes = json.loads(self.invoke("simctl", "runtime", "list", "-j").stdout)["runtimes"]
+        self.assertIn("24B8117", [rt["buildversion"] for rt in runtimes])
+        # This only creates a profile. The synthetic runtime cannot boot.
+        name = "bx-imported"
+        device = self.invoke("simctl", "create", name, "iPhone 16 Pro", "27.2").stdout.decode().strip()
+        uuid.UUID(device)
+        self.assertEqual(self.invoke("simctl", "getenv", name, "SIMULATOR_UDID").stdout.decode().strip(), device)
+        listing = json.loads(self.invoke("simctl", "list", "-j").stdout)
+        self.assertEqual(listing["runtimes"], runtimes)
+        self.assertEqual(listing["devices"][runtimes[0]["identifier"]][0]["state"], "Shutdown")
+        self.invoke("simctl", "delete", device)
+        self.assertEqual(json.loads(self.invoke("simctl", "list", "devices", "-j").stdout)["devices"], {})
 
     def test_developer_tools(self):
         status = json.loads(self.invoke("dev", "status", "--json").stdout)

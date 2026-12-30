@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "loader.h"
+#include "codec_stream.h"
+#include "entropy.h"
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,5 +83,33 @@ int bx_zlib_call(struct bx_process *p, enum call nr, uint64_t *out) {
     }
     default: return 132;
     }
+    return -1;
+}
+
+int bx_codec_call(struct bx_process *p, enum call nr, uint64_t *out) {
+    if (!p->loader->has_compression) return 132;
+    *out = 0;
+    if (nr >= BX_compression_stream_init) return bx_codec_stream_call(p, nr, out);
+    if (nr == BX_compression_encode_scratch_buffer_size || nr == BX_compression_decode_scratch_buffer_size) {
+        // Report our actual workspace size for clients that preallocate.
+        // Host workspaces remain private even when the guest offers one.
+        if ((unsigned)p->cpu.x[0] == BX_LZFSE) *out = bx_fse_workspace(nr == BX_compression_encode_scratch_buffer_size);
+        return -1;
+    }
+    uint64_t *x = p->cpu.x, dst = bx_strip(x[0]), src = bx_strip(x[2]), cap = x[1], n = x[3];
+    if (!cap || cap > BX_HEAP || n > BX_HEAP) return -1;
+    if (!bx_access(p, dst, cap, BX_W) || (n && !bx_access(p, src, n, BX_R))) return 139;
+    if (n && dst < src + n && src < dst + cap) return -1;
+    const uint8_t *input = n ? p->ram + src : (const uint8_t *)"";
+    bool encode = nr == BX_compression_encode_buffer;
+    unsigned kind = x[5];
+    if (!encode && kind == BX_LZ4_RAW) {
+        size_t written;
+        if (bx_raw_lz4(p->ram + dst, 0, cap, input, n, &written, true)) *out = written;
+    } else if (!encode && (kind == BX_LZ4 || kind == BX_LZFSE))
+        *out = bx_unpack(kind, p->ram + dst, cap, input, n, true);
+    else if (kind == BX_DEFLATE)
+        *out = bx_deflate_guest(encode, p->ram + dst, cap, input, n);
+    else *out = bx_codec(kind, encode, p->ram + dst, cap, input, n);
     return -1;
 }

@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "internal.h"
+#include "events.h"
 #include <errno.h>
 #include <limits.h>
 #include <sched.h>
@@ -46,7 +46,7 @@ static void register_thread(struct bx_process *p, unsigned slot) {
     memcpy(p->ram + p->tls, initial, sizeof initial);
     p->cpu.tpidrro_el0 = p->tls;
     if (slot) {
-        p->stack = p->tls + BX_TLV_SPACE + 2 * BX_DARWIN_PAGE;
+        p->stack = p->tls + BX_TLV_SPACE + BX_EVENT_SPACE + 2 * BX_DARWIN_PAGE;
         pages(p, p->stack, p->stack_size, true);
         p->cpu.sp = p->stack + p->stack_size;
     }
@@ -71,6 +71,7 @@ int bx_task_begin(struct bx_process *p, struct bx_profile *profile) {
     p->task = t;
     p->host = pthread_self();
     t->serial = BX_TASK_PORT;
+    t->started = bx_clock_ns(CLOCK_MONOTONIC);
     t->profile = profile;
     t->envp = p->cpu.x[2];
     register_thread(p, 0);
@@ -83,7 +84,7 @@ static void discard(struct bx_process *p) {
     t->thread[p->slot] = NULL;
     if (t->active == p) t->active = NULL;
     bx_free_exits(&p->tlv_exits);
-    pages(p, p->tls, BX_DARWIN_PAGE + BX_TLV_SPACE, false);
+    pages(p, p->tls, BX_DARWIN_PAGE + BX_TLV_SPACE + BX_EVENT_SPACE, false);
     pages(p, p->stack, p->stack_size, false);
     free(p);
 }
@@ -92,6 +93,7 @@ int bx_task_end(struct bx_process *p, int code) {
     struct bx_task *t = p->task;
     if (!p->thread_exit) stop(t, code);
     while (t->workers) wait_for_change(t);
+    bx_family_end(t, t->status);
     bx_jit_close(p);
     if (bx_sampler_close(p)) t->status = 126;
     bx_debug_close(t);
@@ -103,9 +105,13 @@ int bx_task_end(struct bx_process *p, int code) {
         free(m);
     }
     bx_free_exits(&p->tlv_exits);
-    bx_ipc_close(t);
+    bx_streams_close(t);
+    t->status = bx_container_end(t, t->status);
     bx_storage_end(t);
-    free(t->events);
+    bx_ipc_close(t);
+    bx_bus_end(t);
+    bx_sems_end(t);
+    bx_dispatch_end(t);
     bx_heap_close(t);
     p->cpu.insn_count += t->worker_insns;
     code = t->status;
@@ -268,7 +274,7 @@ static int join_thread(struct bx_process *p, struct bx_process *q, uint64_t out)
     return 0;
 }
 
-static int mutex_call(struct bx_process *p, enum call nr, uint64_t addr) {
+static int mutex_call(struct bx_process *p, enum call nr, uint64_t addr, bool interruptible) {
     struct bx_task *t = p->task;
     if (!bx_access(p, addr, 4, BX_R | BX_W)) return 22;
     struct bx_mutex **slot = &t->mutexes;
@@ -311,7 +317,13 @@ static int mutex_call(struct bx_process *p, enum call nr, uint64_t addr) {
     if (nr == BX_pthread_mutex_trylock && m->owner) return 16;
     if (m->owner == p->port) return 11;
     ++m->waiters;
-    while (m->owner && !t->stopping) wait_for_change(t);
+    while (m->owner && !t->stopping) {
+        if (interruptible && (p->pending & ~p->sigmask)) {
+            --m->waiters;
+            return 4;
+        }
+        bx_wait(p, NULL);
+    }
     --m->waiters;
     if (t->stopping) return 4;
     m->owner = p->port;
@@ -337,14 +349,16 @@ static int condition(struct bx_process *p, enum call nr, uint64_t a, uint64_t b,
                 if (until.tv_nsec >= 1000000000) { ++until.tv_sec; until.tv_nsec -= 1000000000; }
             }
         }
-        int rc = mutex_call(p, BX_pthread_mutex_unlock, b);
+        int rc = mutex_call(p, BX_pthread_mutex_unlock, b, false);
         if (rc) return rc;
         p->waited_cond = a;
-        while (p->waited_cond && !t->stopping && !rc) {
+        while (p->waited_cond && !t->stopping && !rc && !(p->pending & ~p->sigmask)) {
             rc = bx_wait(p, nr == BX_pthread_cond_wait ? NULL : &until);
         }
         p->waited_cond = 0;
-        int lock = mutex_call(p, BX_pthread_mutex_lock, b);
+        // A signal can wake the wait, but the condition ABI guarantees
+        // that the caller holds the mutex again before it resumes.
+        int lock = mutex_call(p, BX_pthread_mutex_lock, b, false);
         return lock ? lock : rc == ETIMEDOUT ? 60 : rc;
     }
     for (unsigned i = 0; i < BX_THREADS; ++i) {
@@ -490,11 +504,12 @@ static int semaphore(struct bx_process *p, enum call nr, uint32_t a, uint64_t b)
         }
         p->wait_sem = a;
         int rc = 0;
-        while (!t->stopping && p->wait_sem && s->port == a && !rc)
+        while (!t->stopping && p->wait_sem && s->port == a && !rc && !(p->pending & ~p->sigmask))
             rc = bx_wait(p, nr == BX_semaphore_timedwait ? &until : NULL);
+        bool interrupted = p->wait_sem && (p->pending & ~p->sigmask);
         bool timed_out = rc == ETIMEDOUT && p->wait_sem;
         p->wait_sem = 0;
-        return s->port != a ? 37 : timed_out ? 49 : 0;
+        return s->port != a ? 37 : interrupted ? 14 : timed_out ? 49 : 0;
     }
     bool woke = false;
     for (unsigned i = 0; i < BX_THREADS; ++i) {
@@ -606,8 +621,10 @@ int bx_thread_call(struct bx_process *p, enum call nr, uint64_t *out) {
         *out = attr_mutex(p, nr, a, b);
     else if (nr >= BX_pthread_attr_init && nr <= BX_pthread_attr_setdetachstate)
         *out = attr_call(p, nr, a, b);
-    else if (nr >= BX_pthread_mutex_init && nr <= BX_pthread_mutex_unlock)
-        *out = mutex_call(p, nr, a);
+    else if (nr >= BX_pthread_mutex_init && nr <= BX_pthread_mutex_unlock) {
+        *out = mutex_call(p, nr, a, nr == BX_pthread_mutex_lock);
+        if (*out == 4 && nr == BX_pthread_mutex_lock) bx_restart(p, true, out);
+    }
     else if (nr >= BX_pthread_cond_init && nr <= BX_pthread_cond_signal)
         *out = condition(p, nr, a, b, c);
     else if (nr >= BX_pthread_key_create && nr <= BX_pthread_setspecific)
@@ -633,10 +650,10 @@ int bx_thread_call(struct bx_process *p, enum call nr, uint64_t *out) {
             else memcpy(p->ram + b, q->name, strlen(q->name) + 1);
             break;
         case BX_os_unfair_lock_lock: case BX_os_unfair_lock_unlock:
-            if (mutex_call(p, nr == BX_os_unfair_lock_lock ? BX_pthread_mutex_lock : BX_pthread_mutex_unlock, a))
+            if (mutex_call(p, nr == BX_os_unfair_lock_lock ? BX_pthread_mutex_lock : BX_pthread_mutex_unlock, a, false))
                 return 134;
             break;
-        case BX_os_unfair_lock_trylock: *out = !mutex_call(p, BX_pthread_mutex_trylock, a); break;
+        case BX_os_unfair_lock_trylock: *out = !mutex_call(p, BX_pthread_mutex_trylock, a, false); break;
         case BX_thread_info: *out = thread_info(p, q, b, c, bx_strip(x[3])); break;
         case BX_pthread_create: *out = bx_spawn(p, a, b, c, x[3], NULL); break;
         case BX_pthread_join: *out = join_thread(p, q, b); break;

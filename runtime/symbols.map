@@ -1,6 +1,12 @@
 {
     global:
         a64_host_main;
+        a64_call_on_stack;
+        a64_ncall;
+        a64_tramp_entry;
+        a64_gbt_dump;
+        x86sim_a64_key_scheme;
+        x86sim_a64_dyld_patches;
         bloodx86_*;
         blood_thread_enter;
         blood_thread_leave;

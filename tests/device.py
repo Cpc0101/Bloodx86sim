@@ -96,7 +96,13 @@ def main():
         if path and not path.exists():
             parser.error(f"missing input: {path}")
 
-    command("upstream", "check", "--no-aot")
+    # Report independent prerequisites together, before creating a profile.
+    failed = []
+    for probe in (("check", "--darling"), ("upstream", "check", "--no-aot")):
+        if subprocess.run([CLI, *probe], timeout=120).returncode:
+            failed.append(" ".join(probe))
+    if failed:
+        raise SystemExit("device preflight failed, no device created: " + ", ".join(failed))
     name = "bx-test-" + uuid.uuid4().hex
     out = CLI.parent / name
     out.mkdir(mode=0o700)

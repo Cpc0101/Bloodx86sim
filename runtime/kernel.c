@@ -270,6 +270,7 @@ int bx_kernel_call(struct bx_process *p, enum call nr, uint64_t *out) {
         break;
     default: return 132;
     }
+    if (err == 4 && (nr == BX_read || nr == BX_write) && bx_restart(p, false, out)) return -1;
     if (err) return bx_errno(p, out, err);
     return -1;
 }

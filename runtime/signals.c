@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "internal.h"
+#include "events.h"
 #include <errno.h>
 #include <string.h>
 #include <time.h>
@@ -8,7 +8,7 @@
 // Darwin ARM64 ABI values. None of the guest actions, masks, jumps or
 // handler pointers are installed in the Linux process.
 enum { ONSTACK = 1, RESTART = 2, RESETHAND = 4, NODEFER = 16,
-       D_ILL = 4, D_TRAP = 5, D_SEGV = 11, D_ALRM = 14,
+       D_ILL = 4, D_TRAP = 5, D_ABRT = 6, D_BUS = 10, D_SEGV = 11, D_ALRM = 14,
        SS_DISABLED = 4, RED_ZONE = 128, UC_SIZE = 64,
        MC_SIZE = 816, INFO_SIZE = 112, FRAME_SIZE = UC_SIZE + MC_SIZE + INFO_SIZE };
 struct alt { uint64_t base, size; uint32_t flags, pad; };
@@ -58,6 +58,10 @@ static void encode_machine(struct bx_process *p, uint64_t *mc, uint64_t far) {
 static int restore(struct bx_process *p) {
     if (!p->depth) return 132;
     struct bx_frame *frame = &p->frames[--p->depth];
+    if (frame->aborting) {
+        p->task->fatal_signal = D_ABRT;
+        return 128 + D_ABRT;
+    }
     struct context uc;
     if (!bx_access(p, frame->uc, sizeof uc, BX_R)) return 139;
     memcpy(&uc, p->ram + frame->uc, sizeof uc);
@@ -84,7 +88,10 @@ static int deliver(struct bx_process *p, unsigned sig, uint64_t far, bool synchr
     struct bx_action *act = p->task->action + sig;
     a64_core_GuestState *s = &p->cpu;
     if (ignored(sig, act->handler) && !synchronous) return -1;
-    if (!act->handler || act->handler == 1 || p->depth == 32 || !p->gateway) return 128 + sig;
+    if (!act->handler || act->handler == 1 || p->depth == 32 || !p->gateway) {
+        p->task->fatal_signal = sig;
+        return 128 + sig;
+    }
     bool alt = (act->flags & ONSTACK) && p->alt_size && !on_alt(p);
     uint64_t top = alt ? p->alt_base + p->alt_size : s->sp;
     if (top < FRAME_SIZE + RED_ZONE) return 139;
@@ -97,10 +104,22 @@ static int deliver(struct bx_process *p, unsigned sig, uint64_t far, bool synchr
     uint64_t *mc = (uint64_t *)(p->ram + uc.mc);
     encode_machine(p, mc, far);
     uint64_t info = uc.mc + MC_SIZE;
-    uint32_t details[] = {sig, 0, synchronous ? 1u : 0u, bx_pid(p), (uint32_t)getuid()};
+    uint32_t code = synchronous ? (sig == D_SEGV ? 2u : 1u) : 0;
+    if (synchronous && (sig == D_BUS || sig == D_SEGV)) {
+        // ARM64 exception state, instruction abort vs data abort.
+        bool fetch = far == s->pc && !bx_access(p, s->pc, 4, BX_X);
+        uint32_t esr = ((fetch ? 0x20u : 0x24u) << 26) | (1u << 25) | (sig == D_SEGV ? 7u : 15u);
+        if (!fetch && bx_access(p, s->pc, 4, BX_X)) {
+            uint32_t op;
+            memcpy(&op, p->ram + s->pc, 4);
+            if ((op & 0x0a000000u) == 0x08000000u && !(op & (1u << 22))) esr |= 1u << 6;
+        }
+        mc[1] = esr;
+    }
+    uint32_t details[] = {sig, 0, code, bx_pid(p), (uint32_t)getuid()};
     memcpy(p->ram + info, details, sizeof details);
     memcpy(p->ram + info + 24, &far, 8);
-    p->frames[p->depth++] = (struct bx_frame){base, p->saved_mask, p->restore_mask};
+    p->frames[p->depth++] = (struct bx_frame){base, p->saved_mask, p->restore_mask, false};
     p->restore_mask = false;
     p->sigmask |= act->mask;
     if (!(act->flags & NODEFER)) p->sigmask |= bit(sig);
@@ -117,13 +136,43 @@ static int deliver(struct bx_process *p, unsigned sig, uint64_t far, bool synchr
     return -1;
 }
 
+unsigned bx_memory_signal(struct bx_process *p, uint64_t address) {
+    bool guard = address < p->stack && p->stack - address <= BX_DARWIN_PAGE;
+    return guard || (address < p->size && p->pages[address / BX_PAGE]) ? D_BUS : D_SEGV;
+}
+
+// Restart the guest wrapper if the signal handler repairs the mapping.
+// No guest memory is accessed by a native strlen/memcpy after copyin fails.
+int bx_library_fault(struct bx_process *p, uint64_t address) {
+    unsigned sig = bx_memory_signal(p, address);
+    p->cpu.pc -= 4;
+    if (p->sigmask & bit(sig)) { p->task->fatal_signal = sig; return 139; }
+    return deliver(p, sig, address, true);
+}
+
+int bx_abort_signal(struct bx_process *p, uint64_t *out) {
+    p->sigmask &= ~bit(D_ABRT);
+    p->pending &= ~bit(D_ABRT);
+    if (p->task->action[D_ABRT].handler <= 1) {
+        p->task->fatal_signal = D_ABRT;
+        return 128 + D_ABRT;
+    }
+    p->cpu.pc -= 4;
+    int rc = deliver(p, D_ABRT, 0, false);
+    if (rc < 0) {
+        p->frames[p->depth - 1].aborting = true;
+        *out = D_ABRT;
+    }
+    return rc;
+}
+
 bool bx_exception(struct bx_process *p) {
     a64_core_GuestState *s = &p->cpu;
-    unsigned sig = s->exit_reason == BX_FAULT ? D_SEGV : s->exit_reason == BX_UNIMPL ? D_ILL :
+    unsigned sig = s->exit_reason == BX_FAULT ? bx_memory_signal(p, s->exit_imm) : s->exit_reason == BX_UNIMPL ? D_ILL :
                    s->exit_reason == BX_BRK ? D_TRAP : 0;
     if (!sig || p->task->action[sig].handler <= 1 || (p->sigmask & bit(sig))) return false;
     if (sig == D_TRAP) s->pc -= 4;
-    return deliver(p, sig, sig == D_SEGV ? s->exit_imm : s->pc, true) < 0;
+    return deliver(p, sig, s->exit_reason == BX_FAULT ? s->exit_imm : s->pc, true) < 0;
 }
 
 void bx_signal_queue(struct bx_process *q, unsigned sig) {
@@ -151,7 +200,19 @@ static void expire(struct bx_process *p) {
     bx_signal_queue(p, D_ALRM);
 }
 
+// Resume at the guest SVC after its handler returns. Unwind all host-side
+// waits and descriptor pins first, so siglongjmp cannot leave them behind.
+bool bx_restart(struct bx_process *p, bool always, uint64_t *out) {
+    unsigned ready = p->pending & ~p->sigmask;
+    if (!ready || p->task->stopping) return false;
+    if (!always && !(p->task->action[__builtin_ctz(ready) + 1].flags & RESTART)) return false;
+    p->cpu.pc -= 4;
+    *out = p->cpu.x[0];
+    return true;
+}
+
 int bx_signals(struct bx_process *p) {
+    if (p->task->family) bx_child_signals(p);
     if (p->task->timer_due) expire(p);
     uint32_t ready = p->pending & ~p->sigmask;
     if (!ready) return -1;
@@ -180,8 +241,50 @@ int bx_wait(struct bx_process *p, const struct timespec *deadline) {
             timer = true;
         }
     }
+    // A fork child cannot signal its parent's task-private condvar. Only
+    // opt-in multiprocess tasks need to check remote pipes and mailboxes.
+    struct timespec poll_at;
+    bool polling = false;
+    if (t->family) {
+        clock_gettime(CLOCK_REALTIME, &poll_at);
+        poll_at.tv_nsec += 2000000;
+        if (poll_at.tv_nsec >= 1000000000) { ++poll_at.tv_sec; poll_at.tv_nsec -= 1000000000; }
+        if (!deadline || poll_at.tv_sec < deadline->tv_sec ||
+            (poll_at.tv_sec == deadline->tv_sec && poll_at.tv_nsec < deadline->tv_nsec)) {
+            deadline = &poll_at;
+            polling = true;
+        }
+    }
+    // Arm once when the task becomes quiet. No extra thread, recurring
+    // timer or per-instruction clock read. Any guest dispatch disarms it.
+    struct timespec trim_at;
+    bool trimming = false;
+    if (t->idle.interval && !t->stopping && t->idle.deadline != UINT64_MAX) {
+        uint64_t now = bx_clock_ns(CLOCK_MONOTONIC);
+        if (!t->idle.deadline) t->idle.deadline = now + t->idle.interval;
+        if (now >= t->idle.deadline) bx_jit_trim(p);
+        else {
+            uint64_t delta = t->idle.deadline - now;
+            clock_gettime(CLOCK_REALTIME, &trim_at);
+            trim_at.tv_sec += delta / BX_NS;
+            trim_at.tv_nsec += delta % BX_NS;
+            if (trim_at.tv_nsec >= BX_NS) { ++trim_at.tv_sec; trim_at.tv_nsec -= BX_NS; }
+            if (!deadline || trim_at.tv_sec < deadline->tv_sec ||
+                (trim_at.tv_sec == deadline->tv_sec && trim_at.tv_nsec < deadline->tv_nsec)) {
+                deadline = &trim_at;
+                trimming = true;
+            }
+        }
+    }
     int rc = deadline ? pthread_cond_timedwait(&t->change, &t->gate, deadline) :
                         pthread_cond_wait(&t->change, &t->gate);
+    if (t->family) bx_child_signals(p);
+    if (trimming && rc == ETIMEDOUT) {
+        if (!t->stopping && t->idle.deadline && bx_deadline_elapsed(t->idle.deadline))
+            bx_jit_trim(p);
+        return 0; // internal wakeup, not a timeout of the guest operation
+    }
+    if (polling && rc == ETIMEDOUT) return 0;
     if (timer && rc == ETIMEDOUT) { expire(p); return 0; }
     return rc;
 }
@@ -322,8 +425,11 @@ int bx_signal_call(struct bx_process *p, enum call nr, uint64_t *out) {
     case BX_kill: case BX_raise: case BX_pthread_kill: {
         unsigned sig = nr == BX_raise ? a : b;
         struct bx_process *q = nr == BX_pthread_kill ? bx_find_thread(p, a, false) : p;
-        int err = !q || q->finished || (nr == BX_kill && (uint32_t)a != bx_pid(p)) ? 3 :
-                  sig && !valid(sig) ? 22 : 0;
+        if (nr == BX_kill && (uint32_t)a != bx_pid(p)) {
+            int rc = bx_child_kill(p, a, sig);
+            return rc ? bx_errno(p, out, rc) : -1;
+        }
+        int err = !q || q->finished ? 3 : sig && !valid(sig) ? 22 : 0;
         if (err && nr == BX_kill) return bx_errno(p, out, err);
         if (err) *out = err;
         else bx_signal_queue(q, sig);

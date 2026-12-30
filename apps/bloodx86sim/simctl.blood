@@ -14,6 +14,7 @@ fn simctl_help() needs { std.sys.Stdio } {
     write_line("  openurl|addmedia|push|spawn|getenv|log|logs|logverbose|icloud_sync DEVICE [ARGS...]")
     write_line("  pair WATCH PHONE | unpair|pair_activate|pair_set PAIR [ARGS...] | monitor | diagnose | darwinup")
     write_line("  runtime list|installed [--json] | runtime add|fetch|url|delete BUILD")
+    write_line("  runtime inspect PATH | runtime add|import PATH [--data X86SIM_DATA] [--no-build-cache]")
     write_line("DEVICE accepts a name, path, UDID or booted when exactly one simulator is booted.")
 }
 
@@ -149,7 +150,7 @@ fn batch_devices(action: str, selector: str) needs { std.sys.Env, std.sys.Proces
         let cmd = backend_command()
         if action == "delete" { cmd.args.push("device") }
         cmd.args.push(if action == "shutdown" { "stop" } else { action.clone() })
-        cmd.args.push(udid.clone())
+        cmd.args.push(if action == "delete" { delete_target(udid) } else { udid.clone() })
         let code = execute(cmd)
         if code != 0u8 { std.sys.Process.exit(code) }
     }
@@ -238,6 +239,22 @@ fn simctl_video(mut cmd: std.sys.Command, args: Vec<str>, start: u64) needs { st
     cmd.args.push(output)
 }
 
+fn local_runtime(args: Vec<str>) needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let worker = try {
+        std.path.join(std.path.parent(std.sys.Fs.read_link("/proc/self/exe")?)?, "simulator_runtime.py")
+    } catch {
+        _ => {
+            control_error("cannot locate simulator_runtime.py next to bloodx86sim", 127u8)
+            return
+        }
+    }
+    let cmd = std.sys.command("python3")
+    cmd.args.push(worker)
+    cmd.args.push(if args[1u64] == "inspect" { "inspect" } else { "import" })
+    append_args(mut cmd, args, 2u64)
+    dispatch(cmd)
+}
+
 fn simctl(args: Vec<str>) needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
     let action = arg_at(args, 0u64)
     let first = arg_at(args, 1u64)
@@ -264,8 +281,14 @@ fn simctl(args: Vec<str>) needs { std.sys.ProcSys, std.sys.Env, std.sys.Process,
             simctl_list(listing)
             return
         }
-        if first == "add" && (second == "" || second.contains("/") || second.ends_with(".dmg") || second.ends_with(".simruntime")) {
-            control_error("runtime add requires an Apple catalog build number", 2u8)
+        if first == "add" && second == "" {
+            control_error("runtime add requires a catalog build, .dmg or .simruntime directory", 2u8)
+        }
+        if first == "import" || first == "inspect" || (first == "add" &&
+            (second.contains("/") || second.ends_with(".simruntime") || second.ends_with(".dmg") ||
+                second.ends_with(".DMG") || second == "RuntimeRoot")) {
+            local_runtime(args)
+            return
         }
         cmd.args.push("runtime")
         cmd.args.push(if first == "add" { "fetch" } else { first.clone() })
@@ -313,7 +336,7 @@ fn simctl(args: Vec<str>) needs { std.sys.ProcSys, std.sys.Env, std.sys.Process,
     } else if action == "delete" {
         cmd.args.push("device")
         cmd.args.push("delete")
-        cmd.args.push(device)
+        cmd.args.push(delete_target(device))
     } else if positional_device(action) {
         cmd.args.push(action.clone())
         cmd.args.push(device)

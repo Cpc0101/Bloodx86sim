@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "storage.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -25,7 +26,10 @@ int bx_backing_grow(struct bx_backing *o, uint64_t n) {
     if (!o->owner || n > BX_STORAGE_LIMIT) return -1;
     n = rounded(n);
     if (n <= o->capacity) return 0;
-    if (n - o->capacity > BX_STORAGE_LIMIT - o->owner->capacity || ftruncate(o->fd, n)) return -1;
+    if (n - o->capacity > BX_STORAGE_LIMIT - o->owner->capacity) return -1;
+    // The public ring is fixed size. Reserve tmpfs space before guest stores
+    // so a full /dev/shm is reported as ENOSPC instead of a host SIGBUS.
+    if (o->frame ? (o->capacity || posix_fallocate(o->fd, 0, n)) : ftruncate(o->fd, n)) return -1;
     o->owner->capacity += n - o->capacity;
     o->capacity = n;
     return 0;

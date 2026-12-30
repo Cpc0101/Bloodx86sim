@@ -428,6 +428,10 @@ pub const XMM0: u8 = 0u8
 pub const XMM1: u8 = 1u8
 pub const XMM2: u8 = 2u8
 pub const XMM3: u8 = 3u8
+pub const XMM4: u8 = 4u8
+pub const XMM5: u8 = 5u8
+pub const XMM6: u8 = 6u8
+pub const XMM7: u8 = 7u8
 
 // movsd xmm, [base + disp] (loads low 64 bits, zeros high 64 bits)
 pub fn Asm.movsd_xm(mut a: Asm, xmm: u8, base: u8, disp: i32) {

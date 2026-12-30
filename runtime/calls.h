@@ -29,6 +29,16 @@
     M(bzero) M(getenv) M(atof) M(time) M(gettimeofday) M(clock_gettime) \
     M(clock_gettime_nsec_np) M(nanosleep) M(sleep) M(usleep) M(__error)
 
+#define BX_EXEC_CALLS(M) M(setenv) M(unsetenv) M(execv) M(execve) \
+    M(posix_spawnattr_init) M(posix_spawnattr_destroy) M(posix_spawnattr_getflags) M(posix_spawnattr_setflags) \
+    M(posix_spawnattr_getsigmask) M(posix_spawnattr_setsigmask) \
+    M(posix_spawnattr_getsigdefault) M(posix_spawnattr_setsigdefault) \
+    M(posix_spawn_file_actions_init) M(posix_spawn_file_actions_destroy) \
+    M(posix_spawn_file_actions_addclose) M(posix_spawn_file_actions_adddup2) \
+    M(posix_spawn_file_actions_addinherit_np) M(posix_spawn_file_actions_addopen) M(posix_spawn)
+#define BX_PROCESS_CALLS(M) M(fork) M(wait) M(waitpid) M(wait4) M(proc_pid_rusage) M(getrusage)
+#define BX_SEM_CALLS(M) M(sem_open) M(sem_unlink) M(sem_post) M(sem_close) M(sem_trywait) M(sem_wait)
+
 #define BX_SIGNAL_CALLS(M) \
     M(sigaction) M(signal) M(sigaltstack) M(sigpending) M(sigsuspend) M(pause) \
     M(raise) M(kill) M(pthread_kill) M(setitimer) M(getitimer) M(alarm) \
@@ -49,11 +59,16 @@
     M(strncat) M(strlcat) M(strlcpy) M(__strcpy_chk) M(__strncpy_chk) M(__strcat_chk) \
     M(__strncat_chk) M(__strlcpy_chk) M(__strlcat_chk) M(__memset_chk) M(__memmove_chk) \
     M(memchr) M(bcmp) M(bcopy) M(memset_pattern4) M(memset_pattern8) M(memset_pattern16) \
-    M(setvbuf) M(setbuf) M(fputs) M(fputc) M(perror) M(strerror) M(strerror_r) M(fileno) \
+    M(perror) M(strerror) M(strerror_r) \
     M(sprintf) M(vsnprintf) M(vsprintf) M(vprintf) M(vfprintf) M(__snprintf_chk) M(__sprintf_chk) \
     M(abs) M(labs) M(llabs) M(arc4random) M(arc4random_uniform) M(arc4random_buf) M(getentropy) \
     M(rand_r) M(aligned_alloc) M(valloc) M(malloc_good_size) M(malloc_default_zone) \
     M(malloc_zone_malloc) M(malloc_zone_calloc) M(malloc_zone_free) M(malloc_zone_size) M(abort)
+
+#define BX_STREAM_CALLS(M) \
+    M(setvbuf) M(setbuf) M(fputs) M(fputc) M(fileno) M(fopen) M(fdopen) M(fclose) M(fread) \
+    M(fgets) M(fgetc) M(getc) M(getchar) M(ungetc) M(feof) M(ferror) M(clearerr) \
+    M(fseek) M(fseeko) M(ftell) M(ftello) M(rewind) M(fscanf) M(sscanf) M(scanf) M(putc)
 
 #define BX_KERNEL_CALLS(M) \
     M(sysctl) M(sysctlbyname) M(proc_pidinfo) M(getuid) M(geteuid) M(getgid) M(getegid) \
@@ -67,19 +82,34 @@
 #define BX_ZLIB_CALLS(M) \
     M(zlibVersion) M(compressBound) M(crc32) M(adler32) M(compress) M(compress2) M(uncompress)
 
+#define BX_CODEC_CALLS(M) \
+    M(compression_encode_scratch_buffer_size) M(compression_decode_scratch_buffer_size) \
+    M(compression_encode_buffer) M(compression_decode_buffer) \
+    M(compression_stream_init) M(compression_stream_reinit) M(compression_stream_process) M(compression_stream_destroy)
+
 #define BX_CACHE_CALLS(M) \
     M(_dyld_get_shared_cache_range) M(_dyld_get_shared_cache_uuid) M(dyld_shared_cache_file_path) \
     M(__shared_region_check_np)
 
 #define BX_MACH_CALLS(M) \
+    M(mach_port_request_notification) M(mach_port_extract_right) M(task_for_pid) M(task_name_for_pid) M(pid_for_task) \
+    M(mach_port_construct) M(mach_port_destruct) M(task_set_special_port) M(task_get_special_port) \
     M(mach_port_allocate) M(mach_port_insert_right) M(mach_port_mod_refs) M(mach_port_type) \
     M(mach_port_get_refs) M(mach_port_set_attributes) M(mach_port_destroy) M(mach_host_self) \
     M(host_create_mach_voucher) M(mach_voucher_extract_attr_content) M(mach_reply_port) M(mig_get_reply_port) M(mig_dealloc_reply_port) M(mach_msg) M(mach_error_string)
 
 #define BX_FILE_CALLS(M) \
-    M(open) M(openat) M(creat) M(unlink) M(access) M(stat) M(lstat) M(fstat) M(mkstemp) \
-    M(pipe) M(fcntl) M(dup) M(dup2) M(pread) M(pwrite) M(lseek) M(ftruncate) M(fsync) \
-    M(getcwd) M(isatty) M(uuid_unparse) M(uuid_unparse_upper) M(uuid_unparse_lower) \
+    M(mkdir) M(rmdir) M(mkdtemp) M(dirname) M(basename) \
+    M(open) M(openat) M(creat) M(unlink) M(rename) M(access) M(stat) M(lstat) M(fstat) M(mkstemp) \
+    M(pipe) M(fcntl) M(flock) M(dup) M(dup2) M(pread) M(pwrite) M(lseek) M(ftruncate) M(fsync) \
+    M(socket) M(socketpair) M(bind) M(listen) M(connect) M(accept) M(getsockname) M(getpeername) \
+    M(setsockopt) M(getsockopt) M(shutdown) M(recvfrom) M(sendto) M(recv) M(send) \
+    M(statfs) M(fstatfs) M(getfsstat) M(getattrlist) M(setattrlist) M(fgetattrlist) M(fsetattrlist) \
+    M(umask) M(open_dprotected_np) M(openat_dprotected_np) M(__open_dprotected_np) \
+    M(guarded_open_np) M(guarded_open_dprotected_np) M(guarded_close_np) M(getdirentries64) \
+    M(chflags) M(fchflags) M(getxattr) M(fgetxattr) M(setxattr) M(fsetxattr) \
+    M(removexattr) M(fremovexattr) M(listxattr) M(flistxattr) \
+    M(inet_pton) M(inet_ntop) M(fsctl) M(ffsctl) M(getcwd) M(isatty) M(uuid_unparse) M(uuid_unparse_upper) M(uuid_unparse_lower) \
     M(uuid_generate) M(uuid_generate_random) M(uuid_copy) M(uuid_compare) M(uuid_clear) M(uuid_is_null)
 
 #define BX_SHARE_CALLS(M) \
@@ -89,6 +119,7 @@
 #define BX_AIO_CALLS(M) M(aio_fsync) M(aio_return) M(aio_suspend) M(aio_cancel) M(aio_error) M(aio_read) M(aio_write) M(lio_listio)
 
 #define BX_DISPATCH_CALLS(M) \
+    M(dispatch_main) M(dispatch_get_main_queue) M(__bx_main_poll) \
     M(dispatch_time) M(dispatch_walltime) M(dispatch_get_global_queue) M(dispatch_queue_create) \
     M(dispatch_semaphore_create) M(dispatch_semaphore_wait) M(dispatch_semaphore_signal) \
     M(dispatch_group_create) M(dispatch_group_enter) M(dispatch_group_leave) M(dispatch_group_wait) \
@@ -96,6 +127,7 @@
     M(dispatch_group_notify_f) M(dispatch_retain) M(dispatch_release) M(dispatch_source_create) \
     M(dispatch_source_set_timer) M(dispatch_source_set_event_handler_f) M(dispatch_source_cancel) \
     M(dispatch_source_testcancel) M(dispatch_set_context) M(dispatch_get_context) \
+    M(dispatch_source_get_data) M(dispatch_source_get_handle) M(__bx_source_block) M(__bx_cancel_block) M(dispatch_source_set_cancel_handler_f) \
     M(dispatch_suspend) M(dispatch_resume) M(dispatch_activate)
 
 #define BX_ULOCK_CALLS(M) \
@@ -114,11 +146,16 @@ enum call {
     ABSOLUTE_TIME, TIMEBASE_INFO, ATOI,
     BX_THREAD_CALLS(BX_NUMBER)
     BX_LIBC_CALLS(BX_NUMBER)
+    BX_EXEC_CALLS(BX_NUMBER)
+    BX_PROCESS_CALLS(BX_NUMBER)
+    BX_SEM_CALLS(BX_NUMBER)
     BX_SIGNAL_CALLS(BX_NUMBER)
     BX_DYLD_CALLS(BX_NUMBER)
     BX_POSIX_CALLS(BX_NUMBER)
+    BX_STREAM_CALLS(BX_NUMBER)
     BX_KERNEL_CALLS(BX_NUMBER)
     BX_ZLIB_CALLS(BX_NUMBER)
+    BX_CODEC_CALLS(BX_NUMBER)
     BX_CACHE_CALLS(BX_NUMBER)
     BX_MACH_CALLS(BX_NUMBER)
     BX_FILE_CALLS(BX_NUMBER)
@@ -127,6 +164,7 @@ enum call {
     BX_DISPATCH_CALLS(BX_NUMBER)
     BX_ULOCK_CALLS(BX_NUMBER)
     BX_EVENT_CALLS(BX_NUMBER)
+    BX___bx_text_mask,
     END_CALLS
 };
 #endif

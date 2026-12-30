@@ -1,0 +1,53 @@
+namespace x64_jit
+
+// mincore counts pages resident at the time of the query. Include only
+// anonymous dispatch and code memory. File-backed AOT page cache is shared
+// and the untouched part of a large reservation need not be scanned.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct EngineMemory {
+    pub dispatch_resident: u64
+    pub slab_resident: u64
+    pub dispatch_capacity: u64
+    pub slab_capacity: u64
+}
+
+fn resident(addr: u64, len: u64, pg: u64) -> u64 needs { LinuxVm } {
+    let vector: [u8; 1024] = [0u8; 1024]
+    let offset = 0u64
+    let count = 0u64
+    while offset < len {
+        let n = (len - offset) / pg
+        if n > 1024u64 { n = 1024u64 }
+        if n == 0u64 || LinuxVm.mincore(addr + offset, std.ffi.CSize.from_u64(n * pg), mut vector) != 0i32 {
+            return MAP_FAILED
+        }
+        for i in 0..n {
+            count = count + (vector[i] & 1u8).to_u64()
+        }
+        offset = offset + n * pg
+    }
+    count * pg
+}
+
+pub fn JitEngine.memory(e: JitEngine) -> Option<EngineMemory> needs { LinuxVm } {
+    let dispatch = resident(e.dispatch.base, e.dispatch.byte_len, e.slab.page_sz)
+    let slab = resident(e.slab.base, e.slab.high_water, e.slab.page_sz)
+    if dispatch == MAP_FAILED || slab == MAP_FAILED { return .None }
+    .Some(EngineMemory {
+        dispatch_resident: dispatch
+        slab_resident: slab
+        dispatch_capacity: e.dispatch.byte_len
+        slab_capacity: e.slab.capacity
+    })
+}
+
+// 1 = available, 0 = unsupported by this host, -1 = busy/invalid engine.
+@export("bloodx86_engine_memory")
+pub fn export_memory(handle: u64, mut out: EngineMemory) -> i32 {
+    let .Some(eng) = std.hot.try_box_take<JitEngine>(handle) else { return -1i32 }
+    let result = provide { LinuxVm } { eng.memory() }
+    let _ = std.hot.try_box_put(handle, move eng)
+    if result is .Some(stats) { out = stats; return 1i32 }
+    0i32
+}

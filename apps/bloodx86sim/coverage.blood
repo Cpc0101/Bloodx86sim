@@ -2,7 +2,7 @@ namespace bloodx86sim
 
 fn coverage_help() needs { std.sys.Stdio } {
     write_line("coverage summary RESULTS.json|DIR [--json] [--minimum PERCENT]")
-    write_line("coverage export NEW_DIR PROGRAM PROFILE... [--object PROGRAM]... [--json] [--minimum PERCENT]")
+    write_line("coverage export NEW_DIR PROGRAM PROFILE... [--object PROGRAM]... [--full] [--json] [--minimum PERCENT]")
     write_line("xctest [DEVICE] TEST_OPTIONS --coverage [--minimum-coverage PERCENT] [--json FILE|-]")
 }
 
@@ -92,7 +92,7 @@ fn gated_test(args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.Stdi
     coverage_verdict(result.stdout, minimum, false, true)
 }
 
-fn export_reports(dir: str, programs: Vec<str>, profiles: Vec<str>) -> u8 needs {
+fn export_reports(dir: str, programs: Vec<str>, profiles: Vec<str>, full: bool) -> u8 needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError } {
     let profdata = std.path.join(dir, "Coverage.profdata")
@@ -112,7 +112,7 @@ fn export_reports(dir: str, programs: Vec<str>, profiles: Vec<str>) -> u8 needs 
         cmd.args.push(if file == "report.txt" { "report" } else { "export" })
         cmd.args.push("-instr-profile=${profdata}")
         if file == "lcov.info" { cmd.args.push("-format=lcov") }
-        else if file == "coverage.json" { cmd.args.push("-summary-only") }
+        else if file == "coverage.json" && !full { cmd.args.push("-summary-only") }
         for i in 0u64..programs.len() {
             if i > 0u64 { cmd.args.push("-object") }
             cmd.args.push(programs[i].clone())
@@ -132,7 +132,7 @@ fn export_reports(dir: str, programs: Vec<str>, profiles: Vec<str>) -> u8 needs 
     0u8
 }
 
-fn export_coverage(dir: str, programs: Vec<str>, profiles: Vec<str>) needs {
+fn export_coverage(dir: str, programs: Vec<str>, profiles: Vec<str>, full: bool) needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
 } {
     // Build in a new private sibling. Publish only a complete set of reports.
@@ -141,7 +141,7 @@ fn export_coverage(dir: str, programs: Vec<str>, profiles: Vec<str>) needs {
     try { std.sys.Fs.create_dir_mode(staging, 448u32)? } catch {
         _ => { control_error("cannot create ${staging}", 1u8) }
     }
-    let code = try { export_reports(staging, programs, profiles)? } catch {
+    let code = try { export_reports(staging, programs, profiles, full)? } catch {
         _ => {
             std.sys.Stdio.eprintln("check LLVM_PROFDATA, LLVM_COV and the output directory")
             1u8
@@ -175,6 +175,7 @@ fn cmd_coverage() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdi
         return
     }
     let minimum: f64 = 0.0
+    let full = false
     let as_json = false
     let programs = Vec.new<str>()
     let profiles = Vec.new<str>()
@@ -182,6 +183,7 @@ fn cmd_coverage() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdi
     while i < args.len() {
         let arg = args[i]
         if arg == "--json" || arg == "-j" { as_json = true }
+        else if export && arg == "--full" { full = true }
         else if arg == "--minimum" {
             i = i + 1u64
             minimum = coverage_minimum(arg_at(args, i))
@@ -200,7 +202,7 @@ fn cmd_coverage() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdi
             control_error("coverage export NEW_DIR PROGRAM PROFILE...", 2u8)
             return
         }
-        export_coverage(path, programs, profiles)
+        export_coverage(path, programs, profiles, full)
     }
     coverage_verdict(read_coverage(path), minimum, as_json, false)
 }

@@ -3,12 +3,11 @@ namespace x64_jit
 // SSE2 covers ordinary arithmetic. The block prologue guards every
 // optional FMA3 instruction using the current CPU's ChainContext.
 fn packed_supported(i: a64_core.DecodedInsn) -> bool {
-    if (i.raw & 0x11000000u32) != 0u32 || i.shift == 16u8 { return false }
+    if i.shift == 16u8 { return false }
     let u = (i.raw & 0x20000000u32) != 0u32
-    // FDIV.2S would set IOC on both unused 0/0 lanes of DIVPS.
-    if u && i.ra == 7u8 && !i.is_64 { return false }
-    let alt = (i.raw & 0x800000u32) != 0u32
-    ((!u && (i.ra == 1u8 || i.ra == 2u8)) || (u && !alt && (i.ra == 3u8 || i.ra == 7u8)))
+    if (i.raw & 0x01000000u32) != 0u32 { return i.ra == 1u8 || !u }
+    i.ra == 1u8 || i.ra == 2u8 || i.ra == 4u8 || i.ra == 5u8 ||
+        (u && (i.ra == 3u8 || i.ra == 7u8))
 }
 
 fn load_fp(mut a: Asm, xmm: u8, reg: u8, single: bool, high: bool) {
@@ -116,48 +115,87 @@ fn emit_exception_guard(mut a: Asm, result: u8, packed: bool, double: bool, chec
 }
 
 fn emit_fp_math(mut a: Asm, i: a64_core.DecodedInsn, pc: u64, idx: u64, fused_len: u64) {
-    let packed = i.op == .NeonFp
-    let fma = i.op == .ScalarFp || (packed && i.ra == 1u8)
-    let double = if packed || fma { i.shift == 64u8 } else { i.is_64 }
+    let scalar = i.op == .ScalarFp
+    let neon = i.op == .NeonFp
+    let unary = i.op == .NeonFpUnary
+    let u = (i.raw & 0x20000000u32) != 0u32
+    let packed = (neon || unary) && (i.raw & 0x10000000u32) == 0u32
     let high = packed && i.is_64
+    let double = if neon || scalar || unary { i.shift == 64u8 } else { i.is_64 }
     let single = !packed && !double
-    let alt = (i.raw & 0x800000u32) != 0u32
+    let fma = (scalar && (i.raw & 0xff000000u32) == 0x1f000000u32) || (neon && i.ra == 1u8)
+    let indexed = neon && (i.raw & 0x01000000u32) != 0u32
+    let alt = (i.raw & (if indexed { 0x4000u32 } else { 0x800000u32 })) != 0u32
+    if scalar && !fma {
+        if scalar_bits(i) { emit_scalar_bits(mut a, i); return }
+        if (i.raw & 0x5f200c00u32) == 0x1e200400u32 { conditional_compare(mut a, i); return }
+        if (i.raw & 0x5f207c00u32) == 0x1e204000u32 {
+            let root = ((i.raw >> 15u32) & 63u32) == 3u32
+            let result_double = if root { double } else { !double }
+            load_fp(mut a, XMM0, i.rn, single, false)
+            a.fp_rr(if root { 0x51u8 } else { 0x5au8 }, XMM0, XMM0, double)
+            emit_exception_guard(mut a, XMM0, false, result_double, !root && double, pc, idx, fused_len)
+            store_fp_result(mut a, i.rd, XMM0, !result_double, false)
+            return
+        }
+    }
+    if (neon && (i.ra == 4u8 || i.ra == 5u8)) || (unary && (i.raw & 0x10000u32) == 0u32) {
+        emit_vector_predicate(mut a, i)
+        return
+    }
     load_fp(mut a, XMM0, i.rn, single, high)
-    load_fp(mut a, XMM1, i.rm, single, high)
+    if unary {
+        fp_binary(mut a, 0x51u8, XMM0, XMM0, packed, double)
+        emit_exception_guard(mut a, XMM0, packed, double, false, pc, idx, fused_len)
+        store_fp_result(mut a, i.rd, XMM0, single, high)
+        return
+    }
+    if indexed {
+        let offset = i.shift_amt * (if double { 8u8 } else { 4u8 })
+        if double {
+            a.movsd_xm(XMM1, RDI, lane_address(i.rm, offset))
+            if high { a.simd_rr(0x6cu8, XMM1, XMM1) }
+        } else {
+            a.movss_xm(XMM1, RDI, lane_address(i.rm, offset))
+            // Keep unused lanes zero, including when multiplying by Inf.
+            if packed { shuffle_words(mut a, XMM1, XMM1, if high { 0u8 } else { 0xf0u8 }) }
+        }
+    } else { load_fp(mut a, XMM1, i.rm, single, high) }
     let result = XMM0
+    let product = i.op == .Fmul || scalar || (neon && i.ra == 3u8)
+    let division = i.op == .Fdiv || (neon && i.ra == 7u8)
     if fma {
-        load_fp(mut a, XMM2, if packed { i.rd } else { i.ra }, single, high)
-        let negate = !packed && (i.raw & 0x200000u32) != 0u32
-        let sub = if packed { alt } else { (i.raw & 0x8000u32) != 0u32 }
+        load_fp(mut a, XMM2, if neon { i.rd } else { i.ra }, single, high)
+        let negate = scalar && (i.raw & 0x200000u32) != 0u32
+        let sub = if neon { alt } else { (i.raw & 0x8000u32) != 0u32 }
         emit_fma231(mut a, !packed, double, sub != negate, negate)
         result = XMM2
     } else {
-        let opcode = if i.op == .Fadd || (packed && i.ra == 2u8 && !alt) { 0x58u8 }
-            else if i.op == .Fsub || (packed && i.ra == 2u8) { 0x5cu8 }
-            else if i.op == .Fmul || (packed && i.ra == 3u8) { 0x59u8 }
-            else { 0x5eu8 }
-        if !packed { a.fp_rr(opcode, XMM0, XMM1, double) }
-        else {
-            if double { a.buf.push_byte(0x66u8) }
-            a.buf.push_byte(0x0fu8)
-            a.buf.push_byte(opcode)
-            a.buf.push_byte(0xc1u8)
+        if neon && i.ra == 2u8 && u && !alt { pair_inputs(mut a, vector_size(i.shift), high) }
+        if division && packed && !high {
+            // Duplicate the two active lanes. DIVPS must not raise IOC
+            // from otherwise unused high lanes containing 0/0.
+            shuffle_words(mut a, XMM0, XMM0, 0x44u8)
+            shuffle_words(mut a, XMM1, XMM1, 0x44u8)
+        }
+        let opcode = if product { 0x59u8 } else if division { 0x5eu8 }
+            else if i.op == .Fsub || (neon && alt) { 0x5cu8 } else { 0x58u8 }
+        fp_binary(mut a, opcode, XMM0, XMM1, packed, double)
+        if scalar || (neon && i.ra == 2u8 && u && alt) {
+            // FNMUL negates after rounding. FABD takes the absolute
+            // value of the rounded subtraction.
+            let size = vector_size(i.shift)
+            let sign = sign_bit(size)
+            splat_lane(mut a, XMM2, if scalar { sign } else { sign - 1u64 }, size)
+            a.simd_rr(if scalar { 0xefu8 } else { 0xdbu8 }, XMM0, XMM2)
         }
     }
-    let check_tiny = fma || i.op == .Fmul || i.op == .Fdiv || (packed && (i.ra == 3u8 || i.ra == 7u8))
-    emit_exception_guard(mut a, result, packed, double, check_tiny, pc, idx, fused_len)
-    let lo = a64_core.OFF_V_LO + i.rd.to_i32() * 8i32
-    let hi = a64_core.OFF_V_HI + i.rd.to_i32() * 8i32
-    if single {
-        a.mov_mi64(RDI, lo, 0i32)
-        a.movss_mx(RDI, lo, result)
-    } else { a.movsd_mx(RDI, lo, result) }
-    if high { a.movhpd_mx(RDI, hi, result) }
-    else { a.mov_mi64(RDI, hi, 0i32) }
+    emit_exception_guard(mut a, result, packed, double, fma || product || division, pc, idx, fused_len)
+    store_fp_result(mut a, i.rd, result, single, high)
 }
 
 // A native chain may cross several FP blocks. Save the caller's complete
-// MXCSR, use ARM's default rounding/denormal mode and collect only the
+// MXCSR, apply the guest rounding mode and collect only the
 // guest's cumulative exceptions. Every side exit runs the same epilogue.
 fn mxcsr_op(mut a: Asm, store: bool, offset: i32) {
     a.buf.push_byte(0x0fu8)
@@ -181,5 +219,5 @@ fn emit_fp_leave(mut a: Asm) {
 }
 
 fn mxcsr_flags(bits: u32) -> u32 {
-    (bits & 1u32) | ((bits >> 1u32) & 30u32)
+    (bits & (1u32 | a64_core.FPSR_QC)) | ((bits >> 1u32) & 30u32)
 }

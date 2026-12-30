@@ -140,9 +140,9 @@ pub fn JitEngine.load_aot_file(mut e: JitEngine, path: str, expected_key: u64) -
 }
 
 fn JitEngine.enter_chain(mut e: JitEngine, entry: u64, mut st: a64_core.GuestState, mut mem: [u8], budget: u64, pages: [u8], page_table: u64) -> u64 needs { JitExec } {
-    let chain = e.view().chain(entry, budget, page_table, e.local.fpcr)
+    let chain = e.view().chain(entry, budget, page_table, e.local, 1u64)
     let _ = JitExec.enter(entry, mut st, mut chain)
-    e.local.fpsr = e.local.fpsr | mxcsr_flags(chain.exceptions)
+    chain.resume(mut e.local)
     let ran = budget - chain.remaining
     let interpreted = 0u64
     if st.exit_reason == NEEDS_GUEST_MEMORY {
@@ -178,6 +178,7 @@ fn JitEngine.recycle(mut e: JitEngine, discard_aot: bool) needs { LinuxVm } fail
     }
     e.slab.used = 0u64
     e.stats.code_bytes_used = 0u64
+    e.stats.slab_committed_bytes = 0u64
     e.cold_hits.clear()
     e.victims.clear()
     e.queue.epoch = e.queue.epoch + 1u64
@@ -329,17 +330,19 @@ pub fn JitEngine.run_mapped(
     blocks_run
 }
 
-// Reclaims idle memory (drops FastDispatch pages + unused slab tail + clean AOT pages + cold map).
+// Retire all pointers and pending publications before dropping the RX
+// pages. Once the dispatch and victim tables are gone, no old private
+// translation can be found again. A file-backed AOT remains reloadable.
+// Return bytes advised or unmapped, which can exceed the RSS change.
 pub fn JitEngine.trim_idle(mut e: JitEngine) -> u64 needs { LinuxVm } {
-    let d_freed = e.dispatch.trim()
+    try { e.recycle(false)? } catch { _ => return 0u64 }
+    let d_freed = e.dispatch.byte_len
     let s_freed = e.slab.trim_unused()
     let a_freed: u64 = match e.shared_aot {
         .Some(m) => m.trim()
         .None => 0u64
     }
-    e.cold_hits.clear()
-    e.victims.clear()
-    let regions = if d_freed != 0u64 { e.catalog.release() } else { 0u64 }
+    let regions = e.catalog.release()
     let total = d_freed + s_freed + a_freed + regions
     e.stats.trimmed_bytes = e.stats.trimmed_bytes + total
     total

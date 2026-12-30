@@ -210,9 +210,10 @@ pub fn run_macho_cached(
     let entry_pc = a64_core.load_macho_into(img, macho_raw, mut guest_mem.slice_mut(0u64, mem_size), load_base)?
 
     let eng = x64_jit.JitEngine.create(1024u64 * 1024u64, 12u32, jit_threshold)?
-    if profile {
-        trace.push_u64_le(macho_key(macho_raw))
-    }
+    let counts = x64_jit.LiveCounts.new()
+    let keyed = if profile { macho_key(macho_raw) } else { 0u64 }
+    let compact = false
+    if profile { trace.push_u64_le(keyed) }
     if cache_path.len() != 0u64 {
         try {
             let _ = eng.load_aot_file(cache_path, macho_key(macho_raw))?
@@ -237,9 +238,16 @@ pub fn run_macho_cached(
         // 1 MiB and retain the same 10,000-block execution budget per round.
         let ran = 0u64
         while ran < 10000u64 {
-            let sample = profile && trace.len() < 1048576u64
-            if sample { trace.push_u64_le(st.pc) }
-            let limit = if sample { 1u64 } else { 10000u64 - ran }
+            if profile {
+                if trace.len() == x64_jit.LIVE_LIMIT {
+                    counts.merge(trace.view_of()[8u64..trace.len()])
+                    trace.clear()
+                    trace.push_u64_le(keyed)
+                    compact = true
+                }
+                trace.push_u64_le(st.pc)
+            }
+            let limit = if profile { 1u64 } else { 10000u64 - ran }
             let n = eng.run(mut st, mut guest_mem.slice_mut(0u64, mem_size), 0u64, limit)?
             ran = ran + n
             if n == 0u64 || st.exit_reason != a64_core.EXIT_NONE { break }
@@ -262,6 +270,14 @@ pub fn run_macho_cached(
         }
     }
 
+    if compact {
+        counts.merge(trace.view_of()[8u64..trace.len()])
+        let out = std.bytes.Bytes.zeroed(x64_jit.LIVE_LIMIT - 8u64)
+        let used = counts.write(mut out.slice_mut(0u64, out.len()))
+        trace.clear()
+        trace.push_u64_le(keyed)
+        trace.push_bytes(out.view_of()[0u64..used])
+    }
     let res = MachORunResult {
         exit_code
         blocks_executed: total_blocks

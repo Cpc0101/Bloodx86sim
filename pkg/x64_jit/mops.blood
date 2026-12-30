@@ -1,0 +1,239 @@
+namespace x64_jit
+
+// DC ZVA implements the 64-byte line advertised by DCZID_EL0.
+fn emit_zero_line(mut a: Asm, i: a64_core.DecodedInsn, pc: u64, completed: u64) {
+    emit_load_x(mut a, RAX, i.rn, false)
+    a.and_ri(RAX, -64i32, true)
+    checked_address(mut a, pc, 64i32, completed, a64_core.WRITE, false)
+    a.simd_rr(0xefu8, XMM0, XMM0)
+    for j in 0..4u64 {
+        a.movdqu_mx_sib(RSI, RAX, j.to_i32() * 16i32, XMM0)
+    }
+}
+
+// CPY(F) and SET option A. The tagged bases R12/R13 are fixed for the
+// main and epilogue phases. R14 is a signed residue, negative for a
+// forward copy. R15/RBX point at the first byte to be touched, and RBP
+// bounds this chunk by the distance to *both* guest page boundaries.
+fn mops_restore(mut a: Asm) {
+    a.pop(RBP)
+    a.pop(RBX)
+    a.pop(R15)
+    a.pop(R14)
+    a.pop(R13)
+    a.pop(R12)
+}
+
+fn mops_span(mut a: Asm, address: u8, base: u8, backward: bool) {
+    a.mov_rr64(address, base)
+    a.add_rr(address, R14, true)
+    if backward { a.sub_ri(address, 1i32, true) }
+    a.mov_ri64(RCX, a64_core.TBI_MASK)
+    a.and_rr(address, RCX, true)
+    a.mov_rr32(RCX, address)
+    a.and_ri(RCX, 4095i32, false)
+    if backward { a.add_ri(RCX, 1i32, false) }
+    else {
+        a.neg_r(RCX, false)
+        a.add_ri(RCX, 4096i32, false)
+    }
+    a.cmp_rr(RBP, RCX, true)
+    a.cmovcc_rr(CC_A, RBP, RCX, true)
+}
+
+// One page per operand and chunk. The high end must also be checked
+// against the byte length when the last page is partially mapped.
+fn mops_check(mut a: Asm, address: u8, backward: bool, permission: u8, fault: u64) {
+    a.mov_rr64(RAX, address)
+    a.mov_rr64(RCX, address)
+    if backward { a.add_ri(RCX, 1i32, true) }
+    else { a.add_rr(RCX, RBP, true) }
+    a.mov_rm64(RDX, RDI, a64_core.OFF_MEM_SIZE)
+    a.cmp_rr(RCX, RDX, true)
+    let oob = a.jcc_rel32(CC_A, 0i32)
+    a.patch_rel32(oob, fault)
+    a.mov_rm64(RDX, RSP, 48i32)
+    a.mov_rm64(RDX, RDX, 56i32)
+    a.test_rr(RDX, RDX, true)
+    let flat = a.jcc_rel32(CC_E, 0i32)
+    a.mov_rr64(RCX, address)
+    test_access(mut a, permission)
+    let denied = a.jcc_rel32(CC_E, 0i32)
+    a.patch_rel32(denied, fault)
+    a.patch_rel32(flat, a.pos())
+}
+
+// Copy from the high end without changing the host direction flag.
+// Overlap by a single byte is safe because each complete source vector
+// is loaded before the corresponding destination vector is modified.
+fn mops_reverse(mut a: Asm) {
+    a.mov_rr64(RCX, RBP)
+    let vectors = a.pos()
+    a.cmp_ri(RCX, 16i32, true)
+    let tail = a.jcc_rel32(CC_B, 0i32)
+    a.sub_ri(RBX, 16i32, true)
+    a.sub_ri(R15, 16i32, true)
+    a.movdqu_xm_sib(XMM0, RSI, RBX, 0i32)
+    a.movdqu_mx_sib(RSI, R15, 0i32, XMM0)
+    a.sub_ri(RCX, 16i32, true)
+    let next = a.jmp_rel32(0i32)
+    a.patch_rel32(next, vectors)
+    a.patch_rel32(tail, a.pos())
+    a.test_rr(RCX, RCX, true)
+    let complete = a.jcc_rel32(CC_E, 0i32)
+    let bytes = a.pos()
+    a.sub_ri(RBX, 1i32, true)
+    a.sub_ri(R15, 1i32, true)
+    a.load_sib(RAX, RSI, RBX, 0i32, 0u8)
+    a.store_sib(RSI, R15, 0i32, RAX, 0u8)
+    a.sub_ri(RCX, 1i32, true)
+    let more = a.jcc_rel32(CC_NE, 0i32)
+    a.patch_rel32(more, bytes)
+    a.patch_rel32(complete, a.pos())
+}
+
+fn mops_forward(mut a: Asm, fill: bool) {
+    a.push(RDI)
+    a.push(RSI)
+    a.mov_rr64(RDI, RSI)
+    a.add_rr(RDI, R15, true)
+    if fill { a.mov_rr32(RAX, R13) }
+    else { a.add_rr(RSI, RBX, true) }
+    a.mov_rr64(RCX, RBP)
+    a.buf.push_byte(0xf3u8)
+    a.buf.push_byte(if fill { 0xaau8 } else { 0xa4u8 }) // rep stosb / movsb
+    a.pop(RSI)
+    a.pop(RDI)
+}
+
+fn mops_copy(mut a: Asm, fill: bool, backward: bool) {
+    if fill { mops_forward(mut a, true); return }
+    if backward {
+        a.add_ri(RBX, 1i32, true)
+        a.add_ri(R15, 1i32, true)
+        mops_reverse(mut a)
+        return
+    }
+    // Even for CPYF, match the interpreter's per-chunk memmove semantics.
+    a.mov_rr64(RCX, R15)
+    a.sub_rr(RCX, RBX, true)
+    a.cmp_rr(RCX, RBP, true)
+    let ordinary = a.jcc_rel32(CC_AE, 0i32)
+    a.add_rr(RBX, RBP, true)
+    a.add_rr(R15, RBP, true)
+    mops_reverse(mut a)
+    let done = a.jmp_rel32(0i32)
+    a.patch_rel32(ordinary, a.pos())
+    mops_forward(mut a, false)
+    a.patch_rel32(done, a.pos())
+}
+
+fn mops_phase(mut a: Asm, i: a64_core.DecodedInsn, backward: bool, fault: u64, invalid: u64) {
+    let fill = i.shift == 2u8
+    let top = a.pos()
+    a.mov_rr64(RBP, R14)
+    if !backward { a.neg_r(RBP, true) }
+    if i.ra == 2u8 {
+        a.cmp_ri(RBP, 4096i32, true)
+        let too_many = a.jcc_rel32(CC_AE, 0i32)
+        a.patch_rel32(too_many, invalid)
+    }
+    a.cmp_ri(RBP, if i.ra == 1u8 { 4096i32 } else { 1i32 }, true)
+    let done = a.jcc_rel32(CC_B, 0i32)
+    mops_span(mut a, R15, R12, backward)
+    if !fill {
+        mops_span(mut a, RBX, R13, backward)
+        mops_check(mut a, RBX, backward, a64_core.READ, fault)
+    }
+    mops_check(mut a, R15, backward, a64_core.WRITE, fault)
+    mops_copy(mut a, fill, backward)
+    a.mov_rm64(RCX, RSP, 48i32)
+    a.mov_mi64(RCX, CHAIN_WIDTH, 0i32)
+    if backward { a.sub_rr(R14, RBP, true) }
+    else { a.add_rr(R14, RBP, true) }
+    // Only completed chunks publish progress. Retry at the faulting PC
+    // uses the already advanced count even if it is a pinned register.
+    emit_store_x(mut a, i.rn, R14, false, true)
+    if i.ra != 0u8 {
+        let more = a.jmp_rel32(0i32)
+        a.patch_rel32(more, top)
+    }
+    a.patch_rel32(done, a.pos())
+}
+
+fn emit_mops(mut a: Asm, i: a64_core.DecodedInsn, pc: u64, completed: u64) {
+    let prologue = i.ra == 0u8
+    let generic = i.shift == 1u8
+    let fill = i.shift == 2u8
+    a.push(R12)
+    a.push(R13)
+    a.push(R14)
+    a.push(R15)
+    a.push(RBX)
+    a.push(RBP)
+    let body = a.jmp_rel32(0i32)
+    let fault = a.pos()
+    mops_restore(mut a)
+    a.mov_mr64(RDI, a64_core.OFF_EXIT_IMM, RAX)
+    a.mov_mi64(RDI, a64_core.OFF_EXIT_REASON, a64_core.EXIT_FAULT.to_i32())
+    a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, completed.to_i32())
+    emit_flush_pinned(mut a)
+    a.mov_ri64(RAX, pc)
+    a.mov_mr64(RDI, a64_core.OFF_PC, RAX)
+    a.pop(RSI)
+    emit_fp_leave(mut a)
+    a.ret()
+    let invalid = a.pos()
+    if !prologue {
+        mops_restore(mut a)
+        a.add_mi64(RDI, a64_core.OFF_INSN_COUNT, completed.to_i32() + 1i32)
+        emit_exit_const(mut a, pc, a64_core.EXIT_UNIMPL, i.raw.to_u64())
+    }
+    a.patch_rel32(body, a.pos())
+    emit_load_x(mut a, R12, i.rd, false)
+    emit_load_x(mut a, R13, i.rm, false)
+    emit_load_x(mut a, R14, i.rn, false)
+    let reverse = 0u64
+    if prologue {
+        a.mov_ri64(RCX, if generic { 0x007fffffffffffffu64 } else { 0x7fffffffffffffffu64 })
+        a.cmp_rr(R14, RCX, true)
+        a.cmovcc_rr(CC_A, R14, RCX, true)
+        if generic {
+            a.mov_ri64(RDX, a64_core.TBI_MASK)
+            a.mov_rr64(RAX, R12)
+            a.and_rr(RAX, RDX, true)
+            a.mov_rr64(RCX, R13)
+            a.and_rr(RCX, RDX, true)
+            a.sub_rr(RAX, RCX, true)
+            let equal = a.jcc_rel32(CC_E, 0i32)
+            a.cmp_rr(RAX, R14, true)
+            reverse = a.jcc_rel32(CC_B, 0i32)
+            a.patch_rel32(equal, a.pos())
+        }
+        a.add_rr(R12, R14, true)
+        if !fill { a.add_rr(R13, R14, true) }
+        a.neg_r(R14, true)
+    } else {
+        a.mov_rm32(RAX, RDI, a64_core.OFF_NZCV)
+        a.and_ri(RAX, 0x20000000i32, false)
+        let bad_mode = a.jcc_rel32(CC_NE, 0i32)
+        a.patch_rel32(bad_mode, invalid)
+        if generic {
+            a.test_rr(R14, R14, true)
+            reverse = a.jcc_rel32(CC_NS, 0i32)
+        }
+    }
+    mops_phase(mut a, i, false, fault, invalid)
+    if generic {
+        let finish = a.jmp_rel32(0i32)
+        a.patch_rel32(reverse, a.pos())
+        mops_phase(mut a, i, true, fault, invalid)
+        a.patch_rel32(finish, a.pos())
+    }
+    if prologue {
+        a.mov_mi64(RDI, a64_core.OFF_NZCV, 0i32)
+        emit_store_x(mut a, i.rd, R12, false, true)
+        if !fill { emit_store_x(mut a, i.rm, R13, false, true) }
+    }
+    mops_restore(mut a)
+}

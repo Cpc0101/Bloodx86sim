@@ -6,68 +6,133 @@
 #include <sys/mman.h>
 #include <time.h>
 
-// Allocator metadata belongs to the host. A guest can modify the bytes of
-// an allocation but cannot rewrite the list of valid allocation boundaries.
+// The guest cannot rewrite this metadata. Address order permits coalescing,
+// while each chunk also belongs to a free size class or a live address hash.
+// Both lookups stay off the long list of unrelated live objects.
 struct bx_chunk {
-    struct bx_chunk *next;
-    uint64_t addr, capacity, used;
+    struct bx_chunk *prev, *next, *link, **slot;
+    uint64_t addr;
+    uint32_t capacity, used;
 };
-
+struct bx_heap {
+    struct bx_chunk *last, *bins[32], **live;
+    unsigned count, buckets;
+};
+static void insert(struct bx_chunk **head, struct bx_chunk *c) {
+    c->slot = head;
+    c->link = *head;
+    if (*head) (*head)->slot = &c->link;
+    *head = c;
+}
+static void detach(struct bx_chunk *c) {
+    *c->slot = c->link;
+    if (c->link) c->link->slot = c->slot;
+}
+static unsigned bin(uint32_t capacity) { return 31 - __builtin_clz(capacity); }
+static unsigned bucket(const struct bx_heap *h, uint64_t ptr) {
+    // Fold high address bits in for page-aligned allocations.
+    uint64_t hash = (ptr >> 4) * UINT64_C(0x9e3779b97f4a7c15);
+    return (hash >> 32) & (h->buckets - 1);
+}
+static bool reserve(struct bx_heap *h) {
+    if (h->buckets && (h->count < 2 * h->buckets || h->buckets >= 1 << 20)) return true;
+    unsigned n = h->buckets ? 2 * h->buckets : 64;
+    struct bx_chunk **table = calloc(n, sizeof *table);
+    if (!table) return h->buckets != 0;
+    h->buckets = n;
+    for (struct bx_chunk *c = h->last; c; c = c->prev)
+        if (c->used) insert(table + bucket(h, c->addr), c);
+    free(h->live);
+    h->live = table;
+    return true;
+}
 static struct bx_chunk *live(struct bx_process *p, uint64_t ptr) {
-    for (struct bx_chunk *c = p->task->chunks; c; c = c->next)
-        if (c->addr == ptr && c->used) return c;
+    struct bx_heap *h = p->task->allocations;
+    if (h && h->live) {
+        for (struct bx_chunk *c = h->live[bucket(h, ptr)]; c; c = c->link)
+            if (c->addr == ptr) return c;
+    }
     return NULL;
 }
 
-static struct bx_chunk *split(struct bx_chunk *c, uint64_t n) {
+static void after(struct bx_heap *h, struct bx_chunk *prev, struct bx_chunk *next, struct bx_chunk *c) {
+    c->prev = prev;
+    c->next = next;
+    if (prev) prev->next = c;
+    if (next) next->prev = c;
+    else h->last = c;
+}
+static struct bx_chunk *split(struct bx_heap *h, struct bx_chunk *c, uint32_t n) {
     struct bx_chunk *tail = calloc(1, sizeof *tail);
     if (!tail) return NULL;
     tail->addr = c->addr + n;
     tail->capacity = c->capacity - n;
-    tail->next = c->next;
-    c->next = tail;
+    after(h, c, c->next, tail);
     c->capacity = n;
     return tail;
+}
+static void join(struct bx_heap *h, struct bx_chunk *c) {
+    struct bx_chunk *next = c->next;
+    c->capacity += next->capacity;
+    c->next = next->next;
+    if (c->next) c->next->prev = c;
+    else h->last = c;
+    free(next);
 }
 
 uint64_t bx_alloc(struct bx_process *p, uint64_t size, uint64_t alignment) {
     if (alignment < 16) alignment = 16;
     if (alignment > BX_HEAP || (alignment & (alignment - 1)) || size > BX_HEAP) return 0;
     if (!size) size = 1;
-    uint64_t n = (size + 15) & ~UINT64_C(15);
-    struct bx_chunk *c = p->task->chunks;
-    uint64_t prefix = 0;
-    for (; c; c = c->next) {
-        if (c->used) continue;
-        prefix = -c->addr & (alignment - 1);
-        if (c->capacity >= n + prefix) break;
+    struct bx_heap *h = p->task->allocations;
+    if (!h) p->task->allocations = h = calloc(1, sizeof *h);
+    if (!h || !reserve(h)) return 0;
+    uint32_t n = (size + 15) & ~UINT64_C(15), prefix = 0;
+    struct bx_chunk *c = NULL;
+    for (unsigned i = bin(n); !c && i < 32; ++i) {
+        for (c = h->bins[i]; c; c = c->link) {
+            prefix = -c->addr & (alignment - 1);
+            if (c->capacity >= n + prefix) break;
+        }
     }
-    if (!c) {
+    if (c) detach(c);
+    else {
         c = calloc(1, sizeof *c);
         if (!c) return 0;
-        uint64_t bytes = n + (alignment > BX_DARWIN_PAGE ? alignment : 0);
+        uint64_t bytes = n + (alignment > BX_DARWIN_PAGE ? alignment - BX_DARWIN_PAGE : 0);
         bytes = (bytes + BX_DARWIN_PAGE - 1) & -(uint64_t)BX_DARWIN_PAGE;
         uint64_t args[] = {0, bytes, BX_R | BX_W, 0x1002};
         if (bx_vm_trap(p, 197, args, &c->addr)) { free(c); return 0; }
         memset(p->pages + c->addr / BX_PAGE, BX_R | BX_W | BX_MANAGED | BX_PRESENT, bytes / BX_PAGE);
         c->capacity = bytes;
-        struct bx_chunk **slot = &p->task->chunks;
-        while (*slot && (*slot)->addr < c->addr) slot = &(*slot)->next;
-        c->next = *slot;
-        *slot = c;
+        struct bx_chunk *prev = h->last, *next = NULL;
+        while (prev && prev->addr > c->addr) { next = prev; prev = prev->prev; }
+        after(h, prev, next, c);
         prefix = -c->addr & (alignment - 1);
     }
-    if (prefix && !(c = split(c, prefix))) return 0;
-    if (c->capacity > n && !split(c, n)) return 0;
+    if (prefix) {
+        struct bx_chunk *aligned = split(h, c, prefix);
+        insert(&h->bins[bin(c->capacity)], c);
+        if (!aligned) return 0;
+        c = aligned;
+    }
+    if (c->capacity > n) {
+        struct bx_chunk *tail = split(h, c, n);
+        if (tail) insert(&h->bins[bin(tail->capacity)], tail);
+    }
     c->used = size;
+    insert(h->live + bucket(h, c->addr), c);
+    ++h->count;
     return c->addr;
 }
 
 int bx_release(struct bx_process *p, uint64_t addr) {
     if (!addr) return 0;
-    struct bx_chunk *prev = NULL, *c = p->task->chunks;
-    while (c && c->addr != addr) { prev = c; c = c->next; }
-    if (!c || !c->used) return -1;
+    struct bx_chunk *c = live(p, addr);
+    if (!c) return -1;
+    struct bx_heap *h = p->task->allocations;
+    detach(c);
+    --h->count;
     // Zero unaligned edges, including sub-page frees. Return every interior
     // page without dirtying it or touching neighbouring allocations.
     uint64_t start = (c->addr + BX_PAGE - 1) & -(uint64_t)BX_PAGE;
@@ -79,27 +144,30 @@ int bx_release(struct bx_process *p, uint64_t addr) {
         memset(p->ram + end, 0, c->addr + c->capacity - end);
     }
     c->used = 0;
-    if (prev && !prev->used && prev->addr + prev->capacity == addr) {
-        prev->capacity += c->capacity;
-        prev->next = c->next;
-        free(c);
-        c = prev;
+    if (c->prev && !c->prev->used && c->prev->addr + c->prev->capacity == addr) {
+        c = c->prev;
+        detach(c);
+        join(h, c);
     }
     if (c->next && !c->next->used && c->addr + c->capacity == c->next->addr) {
-        struct bx_chunk *next = c->next;
-        c->capacity += next->capacity;
-        c->next = next->next;
-        free(next);
+        detach(c->next);
+        join(h, c);
     }
+    insert(&h->bins[bin(c->capacity)], c);
     return 0;
 }
 
 void bx_heap_close(struct bx_task *t) {
-    while (t->chunks) {
-        struct bx_chunk *c = t->chunks;
-        t->chunks = c->next;
+    struct bx_heap *h = t->allocations;
+    if (!h) return;
+    while (h->last) {
+        struct bx_chunk *c = h->last;
+        h->last = c->prev;
         free(c);
     }
+    free(h->live);
+    free(h);
+    t->allocations = NULL;
 }
 
 static uint64_t environment(struct bx_process *p, const char *key) {

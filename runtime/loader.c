@@ -96,7 +96,14 @@ static int directory_len(const char *path) {
     return last ? (int)(last - path) : 0;
 }
 
+static bool in_runtime(struct bx_loader *l, const char *path) {
+    if (!l->runtime) return false;
+    size_t n = strlen(l->runtime);
+    return !strncmp(path, l->runtime, n) && path[n] == '/';
+}
+
 static bool below_root(struct bx_loader *l, const char *path) {
+    if (in_runtime(l, path)) return true;
     const char *exe = l->images[0].path;
     int len = directory_len(exe);
     if (len > 0 && !strncmp(exe, path, len) && path[len] == '/') return true;
@@ -116,6 +123,11 @@ static bool below_root(struct bx_loader *l, const char *path) {
 static int open_dependency(struct bx_process *p, const char *path) {
     if (*path != '/' || !below_root(p->loader, path)) return -1;
     if (p->api) return bx_open_image(p, path);
+    return bx_open_canonical(path, O_RDONLY | O_NONBLOCK);
+}
+
+int bx_open_canonical(const char *path, int final_flags) {
+    if (*path != '/') return -1;
     int dir = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
     char part[NAME_MAX + 1];
     const char *s = path + 1;
@@ -124,7 +136,8 @@ static int open_dependency(struct bx_process *p, const char *path) {
         if (!n || n >= sizeof part) { close(dir); return -1; }
         memcpy(part, s, n);
         part[n] = 0;
-        int flags = s[n] ? O_PATH | O_DIRECTORY : O_RDONLY | O_NONBLOCK;
+        if (!strcmp(part, "..") || !strcmp(part, ".")) { close(dir); return -1; }
+        int flags = s[n] ? O_PATH | O_DIRECTORY : final_flags;
         int fd = openat(dir, part, flags | O_CLOEXEC | O_NOFOLLOW);
         close(dir);
         if (!s[n]) return fd;
@@ -132,6 +145,22 @@ static int open_dependency(struct bx_process *p, const char *path) {
         s += n + 1;
     }
     return -1;
+}
+
+int bx_open_cache_file(struct bx_process *p, const char *path) {
+    if (!p->loader->runtime) return bx_open_image(p, path);
+    // Open every part of the selected runtime cache without following
+    // symlinks. A subcache must not redirect the loader into another tree.
+    if (!in_runtime(p->loader, path)) return -1;
+    if (p->api) {
+        // Resolve in the Darwin namespace too. A link to another directory
+        // (even an otherwise allowed library root) is not a cache part.
+        char *resolved = canonical(p, path);
+        bool exact = resolved && !strcmp(resolved, path);
+        free(resolved);
+        if (!exact) return -1;
+    }
+    return open_dependency(p, path);
 }
 
 static char *expand(struct bx_process *p, struct bx_image *from,
@@ -148,6 +177,17 @@ static char *expand(struct bx_process *p, struct bx_image *from,
         prefix = from->path;
     }
     char buf[PATH_MAX];
+    if (!prefix && p->loader->runtime &&
+        (!strncmp(path, "/usr/lib/", 9) || !strncmp(path, "/System/Library/", 16))) {
+        int len = snprintf(buf, sizeof buf, "%s%s%s", p->loader->runtime, path, tail);
+        if (len < 0 || (size_t)len >= sizeof buf) return NULL;
+        char *resolved = canonical(p, buf);
+        if (resolved && !in_runtime(p->loader, resolved)) {
+            free(resolved);
+            return NULL;
+        }
+        return resolved;
+    }
     int n = snprintf(buf, sizeof buf, "%.*s%s%s%s", prefix ? directory_len(prefix) : 0,
                      prefix ? prefix : "", prefix && *path && *path != '/' ? "/" : "", path, tail);
     if (n < 1 || (size_t)n >= sizeof buf) return NULL;
@@ -302,6 +342,11 @@ struct bx_image *bx_load_dylib(struct bx_process *p, struct bx_image *from, cons
                                bool no_load, bool local) {
     struct bx_loader *l = p->loader;
     if (system_library(name)) return &l->system;
+    if (!strcmp(name, "/usr/lib/libcompression.dylib")) {
+        if (no_load && !l->has_compression) return NULL;
+        l->has_compression = true;
+        return &l->compression;
+    }
     if (!strcmp(name, "/usr/lib/libz.1.dylib") || !strcmp(name, "/usr/lib/libz.dylib"))
         return bx_zlib_open(p, no_load);
     for (unsigned i = 0; i < l->count; ++i) {
@@ -412,6 +457,49 @@ int bx_link_group(struct bx_process *p, unsigned first) {
     return 0;
 }
 
+// Resolve only explicitly requested guest dylibs. Use the same allowed
+// roots, cache identities and fixup validation as an LC_LOAD_DYLIB.
+static int preload(struct bx_process *p, const char *list) {
+    struct bx_loader *l = p->loader;
+    while (list) {
+        size_t n = strcspn(list, ":");
+        char name[PATH_MAX];
+        if (!n || n >= sizeof name || l->npreload == BX_IMAGES) return -1;
+        memcpy(name, list, n);
+        name[n] = 0;
+        struct bx_image *im = bx_load_dylib(p, l->images, name, false, false);
+        if (!im || im == l->images) {
+            fprintf(stderr, "blood dyld: cannot load guest dylib %s\n", name);
+            return -1;
+        }
+        // libSystem reexports these optional SDK-free libraries. Never
+        // resolve them from anywhere except the explicit guest preloads.
+        if (im->id && (!strcmp(im->id, "/usr/lib/system/libsystem_blocks.dylib") ||
+                       !strcmp(im->id, "/usr/lib/system/libunwind.dylib") ||
+                       !strcmp(im->id, "/usr/lib/system/libxpc.dylib"))) {
+            struct bx_image *sys = &l->system;
+            unsigned n = sys->info.dependencies;
+            bool found = false;
+            for (unsigned i = 0; i < n; ++i) {
+                struct bx_image *old = sys->deps[i].target;
+                if (strcmp(old->id, im->id)) continue;
+                if (old != im) return -1;
+                found = true;
+            }
+            if (!found) {
+                struct bx_dependency *deps = reallocarray(sys->deps, n + 1, sizeof *deps);
+                if (!deps) return -1;
+                sys->deps = deps;
+                sys->deps[n] = (struct bx_dependency){im, true};
+                sys->info.dependencies = n + 1;
+            }
+        }
+        l->preload[l->npreload++] = im;
+        list = list[n] ? list + n + 1 : NULL;
+    }
+    return 0;
+}
+
 int bx_link(struct bx_process *p, const uint8_t *raw, const struct stat *st,
             const x64_jit_MachOInfo *info, const char *path, char **env) {
     struct bx_loader *l = p->loader = calloc(1, sizeof *l);
@@ -425,13 +513,30 @@ int bx_link(struct bx_process *p, const uint8_t *raw, const struct stat *st,
     l->pool = p->gateway + BX_DYLD_DATA;
     l->next = l->pool + BX_IMAGE_POOL;
     memset(p->pages + l->pool / BX_PAGE, BX_R, BX_IMAGE_POOL / BX_PAGE);
-    if (bx_system_image(p) || bx_cache_open(p, bx_env(env, "BLOODX86SIM_DYLD_CACHE"))) return -1;
+    const char *cache = bx_env(env, "BLOODX86SIM_DYLD_CACHE");
+    const char *runtime = bx_env(env, "BLOODX86SIM_RUNTIME_ROOT");
+    char cache_path[PATH_MAX];
+    if (runtime) {
+        if (cache || !*runtime || !(l->runtime = canonical(p, runtime)) ||
+            l->runtime[0] != '/' || !strcmp(l->runtime, "/")) {
+            fputs("blood dyld: expected a RuntimeRoot without --dyld-cache\n", stderr);
+            return -1;
+        }
+        int n = snprintf(cache_path, sizeof cache_path,
+                         "%s/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64",
+                         l->runtime);
+        if (n < 0 || (size_t)n >= sizeof cache_path) return -1;
+        cache = cache_path;
+    }
+    if (bx_system_image(p) || bx_cache_open(p, cache)) return -1;
     l->count = 1;
     struct bx_image *exe = l->images;
     *exe = (struct bx_image){.info = *info, .base = info->text, .raw = raw, .identity = *st,
                               .path = canonical(p, path)};
     if (!exe->path) exe->path = strdup(path);
-    if (!exe->path || scan(p, exe) || bx_link_group(p, 0)) return -2;
+    if (!exe->path || scan(p, exe) ||
+        (!p->launch_proxy && preload(p, bx_env(env, "BLOODX86SIM_LOAD_DYLIB"))) ||
+        bx_link_group(p, 0)) return -2;
     return 1;
 }
 
@@ -440,10 +545,12 @@ void bx_loader_close(struct bx_process *p) {
     if (!l) return;
     while (l->count) free_image(l->images + --l->count);
     free_image(&l->system);
+    free_image(&l->compression);
     free_image(&l->zlib);
     bx_zlib_close(l);
     bx_cache_close(&l->cache);
     free(l->roots);
+    free(l->runtime);
     bx_free_exits(&l->exits);
     free(l);
     p->loader = NULL;

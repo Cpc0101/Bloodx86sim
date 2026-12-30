@@ -143,11 +143,11 @@ int bx_format_args(struct bx_process *p, int stream, uint64_t format, uint64_t d
             p->ram[dst + n] = 0;
         }
     } else {
-        if (stream != 1 && stream != 2) goto done;
-        if (p->task->closed_stdio & (1u << stream)) goto done;
-        FILE *file = stream == 1 ? stdout : stderr;
-        if (fwrite(out, 1, used, file) != used) goto done;
-        if (p->task->flush_stdio & (1u << stream)) fflush(file);
+        uint64_t written = 0;
+        if (bx_stream_write(p, stream, out, used, &written) || written != used) {
+            rc = -2;
+            goto done;
+        }
     }
     rc = (int)used;
 done:

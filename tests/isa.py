@@ -109,10 +109,80 @@ def simd():
             yield f"{op} v0.{shape}, v1.{shape}, v2.{shape}"
 
 
+def jit_vectors():
+    for length in (8, 16):
+        for op in ("tbl", "tbx"):
+            yield f"{op} v0.{length}b, {{v30.16b, v31.16b, v0.16b, v1.16b}}, v0.{length}b"
+            yield f"{op} v31.{length}b, {{v31.16b}}, v31.{length}b"
+    # Explicit source/destination overlap, sign boundaries and the high
+    # vector registers. Also exercise the zeroing of unused destination bits.
+    for shape in ("8b", "16b", "4h", "8h", "2s", "4s", "2d"):
+        lane = shape[-1]
+        for op in ("addp", "cmeq", "cmgt", "cmtst", "cmhi", "cmhs", "cmge"):
+            yield f"{op} v1.{shape}, v2.{shape}, v1.{shape}"
+        for op in ("abs", "neg"):
+            yield f"{op} v31.{shape}, v31.{shape}"
+        for op in ("cmgt", "cmlt", "cmge", "cmle", "cmeq"):
+            yield f"{op} v2.{shape}, v2.{shape}, #0"
+        if lane == "d":
+            continue
+        for op in ("shadd", "uhadd", "uhsub", "shsub", "srhadd", "urhadd", "smin", "umax",
+                   "smaxp", "uminp", "sabd", "uabd", "saba", "uaba"):
+            yield f"{op} v31.{shape}, v31.{shape}, v2.{shape}"
+        for op in ("cls", "clz", "rev64"):
+            yield f"{op} v31.{shape}, v31.{shape}"
+        if lane == "b":
+            for op in ("cnt", "mvn", "rbit", "rev16", "rev32"):
+                yield f"{op} v1.{shape}, v1.{shape}"
+        if shape != "2s":
+            for op in ("sminv", "umaxv", "addv"):
+                yield f"{op} {lane}31, v31.{shape}"
+        if lane != "d":
+            for op in ("saddlp", "uaddlp", "sadalp", "uadalp"):
+                dst = f"{int(shape[:-1])//2}{'hsd'['bhs'.index(lane)]}"
+                yield f"{op} v31.{dst}, v31.{shape}"
+    for lane in "bhsd":
+        bits = 8 << "bhsd".index(lane)
+        for suffix in ("", "2"):
+            width = 128 if suffix else 64
+            shape = f"{width // bits}{lane}"
+            if bits <= width // 2:
+                for op in ("sqadd", "uqadd", "sqsub", "uqsub"):
+                    yield f"{op} v1.{shape}, v2.{shape}, v1.{shape}"
+                for op in ("sqneg", "sqabs", "usqadd", "suqadd"):
+                    yield f"{op} v2.{shape}, v2.{shape}"
+                for op in ("sqshl", "uqshl", "sqshlu", "sli", "shl"):
+                    for count in (0, bits - 1):
+                        yield f"{op} v31.{shape}, v31.{shape}, #{count}"
+                for op in ("sshr", "ushr", "srshr", "urshr", "srsra", "ursra", "sri"):
+                    for count in (1, bits):
+                        yield f"{op} v2.{shape}, v2.{shape}, #{count}"
+            if lane == "d":
+                continue
+            src = f"{64 // bits}{'hsd'['bhs'.index(lane)]}"
+            for op in ("shrn", "rshrn", "sqshrn", "sqrshrn", "uqshrn", "uqrshrn", "sqshrun", "sqrshrun"):
+                for count in (1, bits):
+                    yield f"{op}{suffix} v31.{shape}, v31.{src}, #{count}"
+            for op in ("xtn", "sqxtn", "uqxtn", "sqxtun"):
+                yield f"{op}{suffix} v1.{shape}, v1.{src}"
+            for op in ("addhn", "subhn", "raddhn", "rsubhn"):
+                yield f"{op}{suffix} v1.{shape}, v1.{src}, v2.{src}"
+            for op in ("sabal", "uabal", "sabdl", "uabdl"):
+                yield f"{op}{suffix} v1.{src}, v1.{shape}, v2.{shape}"
+        for op in ("sqabs", "sqneg", "suqadd", "usqadd"):
+            yield f"{op} {lane}1, {lane}2"
+        for op in ("sqadd", "uqadd", "sqsub", "uqsub"):
+            yield f"{op} {lane}0, {lane}1, {lane}2"
+    yield "fmov v31.d[1], x1"
+    yield "fmov x2, v1.d[1]"
+
+
 def shifts():
     for op in ("sshl", "ushl", "sqrshl", "uqrshl", "sqshl", "uqshl", "srshl", "urshl"):
         for shape in ("8b", "16b", "4h", "8h", "2s", "4s", "2d"):
             yield f"{op} v0.{shape}, v1.{shape}, v2.{shape}"
+            yield f"{op} v2.{shape}, v1.{shape}, v2.{shape}"
+            yield f"{op} v31.{shape}, v31.{shape}, v31.{shape}"
         yield f"{op} d0, d1, d2"
     for op in ("shrn", "rshrn", "sqshrn", "sqrshrn", "uqshrn", "uqrshrn", "sqshrun", "sqrshrun"):
         for dst, upper, src in (("8b", "16b", "8h"), ("4h", "8h", "4s"), ("2s", "4s", "2d")):
@@ -145,6 +215,38 @@ def copies():
     yield "movi v0.16b, #0x55"
     yield "movi d0, #0xff00ff"
     yield "movi v0.2d, #0xff0000ff00ff0000"
+
+
+def jit_fp_bits():
+    for lane in "hsd":
+        for op in ("fmov", "fabs", "fneg"):
+            yield f"{op} {lane}1, {lane}1"
+        for imm in ("-0.125", "1.0", "-31.0"):
+            yield f"fmov {lane}31, #{imm}"
+        for cond in ("eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc",
+                     "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"):
+            yield f"fcsel {lane}2, {lane}1, {lane}2, {cond}"
+    for gp in ("w", "x"):
+        yield f"fmov {gp}1, h1"
+        yield f"fmov h1, {gp}1"
+        yield f"fmov h1, {gp}zr"
+    for shape in ("4h", "8h", "2s", "4s", "2d"):
+        for op in ("fabs", "fneg"):
+            yield f"{op} v1.{shape}, v1.{shape}"
+
+
+def jit_fp_compare():
+    for lane in "sd":
+        for op in ("fccmp", "fccmpe"):
+            for cond in ("eq", "ne", "cs", "hi", "lt", "le", "al", "nv"):
+                yield f"{op} {lane}1, {lane}2, #15, {cond}"
+    for shape in ("2s", "4s", "2d", "s", "d"):
+        left, right = ((f"v1.{shape}", f"v2.{shape}") if len(shape) == 2 else
+                       (f"{shape}1", f"{shape}2"))
+        for op in ("fcmeq", "facgt", "facge", "fcmgt", "fcmge"):
+            yield f"{op} {right}, {left}, {right}"
+        for op in ("fcmeq", "fcmgt", "fcmge", "fcmlt", "fcmle"):
+            yield f"{op} {left}, {left}, #0.0"
 
 
 def vectors_fp():
@@ -461,6 +563,9 @@ def integer_ext():
     yield "mrs x1, nzcv"
     yield "msr nzcv, x1"
     yield "mrs x1, cntfrq_el0"
+    yield "rmif xzr, #63, #15"
+    yield "setf16 wzr"
+    yield "msr nzcv, xzr"
     for op in ("ssbb", "pssbb", "sb", "esb", "csdb", "dgh", "yield", "sev", "sevl"):
         yield op
 
@@ -469,8 +574,11 @@ def cssc():
     for reg in "wx":
         for op in ("ctz", "cnt", "abs"):
             yield f"{op} {reg}0, {reg}1"
+            yield f"{op} {reg}5, {reg}zr"
+            yield f"{op} {reg}1, {reg}1"
         for op in ("smax", "smin", "umax", "umin"):
             yield f"{op} {reg}0, {reg}1, {reg}2"
+            yield f"{op} {reg}1, {reg}zr, {reg}1"
             for imm in ((-128, 0, 127) if op[0] == "s" else (0, 1, 255)):
                 yield f"{op} {reg}0, {reg}1, #{imm}"
 
@@ -517,6 +625,13 @@ def lse128():
     for op in ("ldclrp", "ldsetp", "swpp"):
         for order in ("", "a", "l", "al"):
             yield f"{op}{order} x0, x1, [x20]"
+
+
+def cache_line():
+    # QEMU's max CPU advertises 512-byte lines. The Cortex-A76 advertises
+    # the same 64-byte zeroing block as Blood.
+    yield "mrs x1, dczid_el0"
+    yield "dc zva, x20"
 
 
 def mops():
@@ -670,7 +785,7 @@ def assemble(lines):
         return struct.unpack(f"<{len(lines)}I", raw)
 
 
-def compare_qemu(words, data, env):
+def compare_qemu(words, data, env, cpu="max"):
     # .cases is linked at the same addresses as the Blood instruction array.
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
@@ -684,7 +799,7 @@ def compare_qemu(words, data, env):
         subprocess.run(["ld.lld", "-static", "-m", "aarch64elf", "-Tdata=0x200000",
                         "-Ttext=0x80000", "--section-start=.cases=0x10000", tmp / "ref.o",
                         "-o", tmp / "ref"], check=True)
-        with subprocess.Popen(["qemu-aarch64", "-cpu", "max", tmp / "ref"],
+        with subprocess.Popen(["qemu-aarch64", "-cpu", cpu, tmp / "ref"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as ref:
             fds = (ref.stdin.fileno(), ref.stdout.fileno())
             try:
@@ -700,14 +815,17 @@ def compare_qemu(words, data, env):
 
 
 def main():
-    groups = (scalar_fp, vector_int, integer, memory, addressing, atomics, simd, shifts,
+    groups = (scalar_fp, vector_int, jit_vectors, integer, memory, addressing, atomics, simd, shifts,
               floating, extended, copies, vectors_fp, structures, unary_int, indexed, fp_extra,
               fp_complex, integer_ext, cssc, rcpc, rcpc3, lse128, mops, bfloat, crypto, sm, scalar_int,
-              boundaries, control)
+              boundaries, control, jit_fp_bits, jit_fp_compare, cache_line)
     parser = argparse.ArgumentParser()
     parser.add_argument("group", nargs="*")
     parser.add_argument("--list", action="store_true")
-    parser.add_argument("--oracle", choices=("qemu", "unicorn"), default="qemu")
+    parser.add_argument("--require-jit", action="store_true",
+                        help="fail if the engine cannot compile a case or uses the interpreter as fallback")
+    parser.add_argument("--oracle", choices=("qemu", "unicorn", "interp"), default="qemu",
+                        help="interp checks native code against Blood for extensions absent in the external engines")
     parser.add_argument("--flags", choices=("off", "interp", "both"), default="both",
                         help="compare FPCR and cumulative FPSR flags via the vCPU interface")
     parser.add_argument("--fpcr", type=lambda s: int(s, 0), default=0)
@@ -719,7 +837,8 @@ def main():
         parser.error("expected 1..65536 samples and a nonzero 64-bit seed")
     if args.fpcr & ~0x07c80000 or args.fpsr & ~0xf800009f:
         parser.error("unsupported control or status bits")
-    env = dict(os.environ, BX_ISA_SEED=str(args.seed), BX_ISA_SAMPLES=str(args.samples),
+    env = dict(os.environ, BX_ISA_INTERP=str(int(args.oracle == "interp")),
+               BX_ISA_REQUIRE_JIT=str(int(args.require_jit)), BX_ISA_SEED=str(args.seed), BX_ISA_SAMPLES=str(args.samples),
                BX_ISA_FPCR=str(args.fpcr), BX_ISA_FPSR=str(args.fpsr),
                BX_ISA_FLAGS=str(("off", "interp", "both").index(args.flags)))
     for name in args.group:
@@ -727,9 +846,17 @@ def main():
             parser.error("unknown test group " + name)
     # QEMU user 10.0 does not expose CSSC, LRCPC3 or LSE128. Their unit
     # tests run in Blood. Keep assembly selectable for newer oracles.
-    lines = [line for group in groups
-             if (not args.group and group not in (cssc, rcpc3, lse128)) or group.__name__ in args.group
-             for line in group()]
+    selected = [group for group in groups
+                if (not args.group and group not in (cssc, rcpc3, lse128)) or group.__name__ in args.group]
+    if args.oracle == "qemu" and not args.list and cache_line in selected:
+        selected.remove(cache_line)
+        cache = list(cache_line())
+        words = assemble(cache)
+        data = "".join(f"{word:08x} {line}\n" for word, line in zip(words, cache))
+        rc = compare_qemu(words, data, env, "cortex-a76")
+        if rc or not selected:
+            return rc
+    lines = [line for group in selected for line in group()]
     words = assemble(lines)
     data = "".join(f"{word:08x} {line}\n" for word, line in zip(words, lines))
     if args.list:

@@ -13,6 +13,8 @@ struct bx_image *bx_image_for_pc(struct bx_loader *l, uint64_t pc) {
         uint64_t span = im->cached ? im->text_size : im->info.span;
         if (pc >= im->base && pc - im->base < span) return im;
     }
+    if (pc >= l->compression.base && pc - l->compression.base < 8 * l->compression.nexports)
+        return l->has_compression ? &l->compression : NULL;
     if (pc >= l->zlib.base && pc < l->zlib.base + 8 * l->zlib.nexports) return l->z ? &l->zlib : NULL;
     if (pc >= l->system.base && pc - l->system.base < BX_DYLD_DATA) return &l->system;
     return NULL;
@@ -128,6 +130,12 @@ int bx_init_group(struct bx_process *p, unsigned first) {
         for (unsigned j = 0; j < callbacks; ++j) {
             uint64_t result;
             int code = bx_callback(p, l->add_callback[j], im->base, im->base - im->info.text, &result);
+            if (code >= 0) return code;
+        }
+    }
+    if (!first) {
+        for (unsigned i = 0; i < l->npreload; ++i) {
+            int code = init_image(p, l->preload[i]);
             if (code >= 0) return code;
         }
     }
@@ -266,13 +274,15 @@ int bx_dyld_call(struct bx_process *p, enum call nr, uint64_t *out) {
         break;
     }
     case BX__NSGetExecutablePath: {
-        uint32_t have, need = strlen(l->images->path) + 1;
+        const char *name = bx_string(p, l->images->guest_path, 4096);
+        if (!name) return 139;
+        uint32_t have, need = strlen(name) + 1;
         if (!bx_access(p, b, 4, BX_R | BX_W)) return 139;
         memcpy(&have, p->ram + b, 4);
         if (have < need) { memcpy(p->ram + b, &need, 4); *out = UINT32_MAX; }
         else {
             if (!bx_access(p, a, need, BX_W)) return 139;
-            memcpy(p->ram + a, l->images->path, need);
+            memmove(p->ram + a, name, need);
         }
         break;
     }

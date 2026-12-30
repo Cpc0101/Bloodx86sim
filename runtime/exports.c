@@ -38,12 +38,19 @@ int bx_add_export(struct bx_image *im, const char *name, uint64_t addr, unsigned
 struct trie {
     const uint8_t *start, *end;
     char name[4096];
+    uint64_t ancestors[128];
     unsigned visits;
 };
 
 static int walk(struct bx_image *im, struct trie *tree, uint64_t pos, size_t used, unsigned depth) {
     if (depth >= 128 || ++tree->visits > 4 * BX_SYMBOLS ||
         pos >= (size_t)(tree->end - tree->start)) return -1;
+    // Child offsets are relative to the trie, not to their parent. Some
+    // Apple linkers lay terminal records out before the branch that uses
+    // them. Reject a cycle on the current path, not every backward edge.
+    for (unsigned i = 0; i < depth; ++i)
+        if (tree->ancestors[i] == pos) return -1;
+    tree->ancestors[depth] = pos;
     const uint8_t *cur = tree->start + pos;
     uint64_t size, flags, value;
     if (!leb(&cur, tree->end, &size) || size >= (size_t)(tree->end - cur)) return -1;
@@ -80,7 +87,7 @@ static int walk(struct bx_image *im, struct trie *tree, uint64_t pos, size_t use
         memcpy(tree->name + used, children, len);
         children = end + 1;
         uint64_t next;
-        if (!leb(&children, tree->end, &next) || next <= pos ||
+        if (!leb(&children, tree->end, &next) ||
             walk(im, tree, next, used + len, depth + 1)) return -1;
     }
     return 0;
@@ -132,116 +139,129 @@ int bx_read_exports(struct bx_image *im, const uint8_t *data, size_t size, const
     return 0;
 }
 
-static uint64_t lookup(struct bx_image *im, const char *name, bool recurse, bool *seen) {
-    if (!im || seen[im->index]) return 0;
-    seen[im->index] = true;
+struct search {
+    const char *name;
+    uint64_t value;
+    bool seen[BX_IMAGE_SLOTS], active[BX_IMAGE_SLOTS];
+    bool prefer_strong, found, weak;
+    unsigned visits;
+};
+
+// Traversal order is significant for flat and weak binds. A zero-valued
+// N_ABS symbol is still a definition. Aliased re-exports may revisit a
+// previously searched image under another name, but never a cycle.
+static bool lookup(struct search *s, struct bx_image *im, const char *name, bool recurse) {
+    if (!im || s->active[im->index] || s->visits >= BX_IMAGE_SLOTS * 8) return false;
+    if (name == s->name) {
+        if (s->seen[im->index]) return false;
+        s->seen[im->index] = true;
+    }
+    ++s->visits;
     struct bx_export key = {.name = (char *)name};
     struct bx_export *e = im->nexports ? bsearch(&key, im->exports, im->nexports,
                                                  sizeof *e, compare_name) : NULL;
-    if (e) {
-        if (!(e->flags & BX_REEXPORT)) return e->address;
-        return lookup(im->deps[e->address - 1].target, e->alias ? e->alias : name, false, seen);
+    bool done = false;
+    s->active[im->index] = true;
+    if (e && (e->flags & BX_REEXPORT)) {
+        done = lookup(s, im->deps[e->address - 1].target, e->alias ? e->alias : name, false);
+    } else if (e && (!s->found || (s->weak && !(e->flags & BX_WEAK)))) {
+        s->value = e->address;
+        s->found = true;
+        s->weak = e->flags & BX_WEAK;
+        done = !s->weak || !s->prefer_strong;
     }
-    for (unsigned i = 0; i < im->info.dependencies; ++i) {
+    for (unsigned i = 0; !done && i < im->info.dependencies; ++i) {
         if (!recurse && !im->deps[i].reexport) continue;
-        uint64_t addr = lookup(im->deps[i].target, name, recurse, seen);
-        if (addr) return addr;
+        done = lookup(s, im->deps[i].target, name, recurse);
     }
-    return 0;
+    s->active[im->index] = false;
+    return done;
+}
+
+static void flat(struct search *s, struct bx_loader *l, const struct bx_image *from) {
+    for (unsigned i = 0; i < l->count; ++i) {
+        if (l->images[i].local && l->images + i != from) continue;
+        if (lookup(s, l->images + i, s->name, false)) return;
+    }
+    if (lookup(s, &l->system, s->name, false)) return;
+    if (l->z && lookup(s, &l->zlib, s->name, false)) return;
+    if (l->has_compression) lookup(s, &l->compression, s->name, false);
 }
 
 uint64_t bx_lookup(struct bx_loader *l, struct bx_image *im, const char *name, bool recurse) {
-    bool seen[BX_IMAGES + 2] = {0};
-    if (im) return lookup(im, name, recurse, seen);
-    for (unsigned i = 0; i < l->count; ++i) {
-        if (l->images[i].local) continue;
-        uint64_t addr = lookup(l->images + i, name, false, seen);
-        if (addr) return addr;
-    }
-    uint64_t system = lookup(&l->system, name, false, seen);
-    return !system && l->z ? lookup(&l->zlib, name, false, seen) : system;
+    struct search s = {.name = name};
+    if (im) lookup(&s, im, name, recurse);
+    else flat(&s, l, NULL);
+    return s.value;
 }
 
-struct binding {
-    const char *name;
-    uint64_t value;
-    uint32_t ordinal, priority;
+// The Blood decoder returns a bounded vector of borrowed name offsets. Sort
+// only the imports of this image, rather than materializing every export of
+// every image twice (once for flat lookup, once for weak coalescing).
+struct request {
+    uint32_t ordinal, weak;
+    union { uint64_t offset; const char *name; };
 };
-struct index {
-    struct binding *items;
-    size_t count, bytes;
-    bool seen[BX_IMAGES + 2];
-};
+_Static_assert(sizeof(struct request) == 16 && offsetof(struct request, offset) == 8, "import ABI");
 
-static int add_bindings(struct index *idx, struct bx_image *im, uint32_t ord) {
-    if (!im || idx->seen[im->index]) return 0;
-    idx->seen[im->index] = true;
-    size_t size = 16 * im->nexports + im->name_bytes;
-    if (size > BX_INDEX_LIMIT - idx->bytes) return -1;
-    if (im->nexports) {
-        void *buf = reallocarray(idx->items, idx->count + im->nexports, sizeof *idx->items);
-        if (!buf) return -1;
-        idx->items = buf;
-    }
-    idx->bytes += size;
-    for (unsigned i = 0; i < im->nexports; ++i) {
-        struct bx_export *e = im->exports + i;
-        uint64_t value = e->address;
-        if (e->flags & BX_REEXPORT) {
-            bool seen[BX_IMAGES + 2] = {0};
-            value = lookup(im, e->name, false, seen);
-            if (!value) continue;
-        }
-        uint32_t priority = idx->count;
-        if (ord == UINT32_MAX - 2 && (e->flags & BX_WEAK)) priority |= 0x80000000;
-        idx->items[idx->count++] = (struct binding){e->name, value, ord, priority};
-    }
-    for (unsigned i = 0; i < im->info.dependencies; ++i)
-        if (im->deps[i].reexport && add_bindings(idx, im->deps[i].target, ord)) return -1;
-    return 0;
-}
-
-static int compare_binding(const void *l, const void *r) {
-    const struct binding *a = l, *b = r;
+static int compare_request(const void *l, const void *r) {
+    const struct request *a = l, *b = r;
     if (a->ordinal != b->ordinal) return a->ordinal < b->ordinal ? -1 : 1;
-    int order = strcmp(a->name, b->name);
-    return order ? order : (a->priority > b->priority) - (a->priority < b->priority);
+    return strcmp(a->name, b->name);
 }
 
-static int serialize(struct index *idx, struct bx_loader *l, struct bx_image *im,
-                     uint8_t **symbols, size_t *size) {
-    idx->bytes = 8;
-    for (unsigned i = 0; i <= im->info.dependencies; ++i) {
-        memset(idx->seen, 0, sizeof idx->seen);
-        if (add_bindings(idx, i ? im->deps[i - 1].target : im, i)) return -1;
+static int plan(struct bx_loader *l, struct bx_image *im, struct request *items, int count,
+                uint8_t **symbols, size_t *size) {
+    size_t bytes = 8, length = im->identity.st_size;
+    for (int i = 0; i < count; ++i) {
+        uint64_t off = items[i].offset;
+        if (off >= length) return -1;
+        size_t len = length - off;
+        items[i].name = (const char *)im->raw + off;
+        if (!memchr(items[i].name, 0, len < 4097 ? len : 4097)) return -1;
     }
-    memset(idx->seen, 0, sizeof idx->seen);
-    if (add_bindings(idx, l->images, UINT32_MAX)) return -1;
-    // BIND_SPECIAL_DYLIB_FLAT_LOOKUP and WEAK_LOOKUP.
-    for (unsigned n = 1; n <= 2; ++n) {
-        memset(idx->seen, 0, sizeof idx->seen);
-        for (unsigned i = 0; i < l->count; ++i)
-            if ((!l->images[i].local || &l->images[i] == im) &&
-                add_bindings(idx, l->images + i, UINT32_MAX - n)) return -1;
-        if (add_bindings(idx, &l->system, UINT32_MAX - n)) return -1;
-        if (l->z && add_bindings(idx, &l->zlib, UINT32_MAX - n)) return -1;
+    if (count > 1) qsort(items, count, sizeof *items, compare_request);
+    unsigned n = 0;
+    for (int i = 0; i < count; ++i) {
+        if (n && !compare_request(items + i, items + n - 1)) {
+            items[n - 1].weak &= items[i].weak;
+            continue;
+        }
+        bytes += 16 + strlen(items[i].name) + 1;
+        if (bytes > BX_INDEX_LIMIT) return -1;
+        items[n++] = items[i];
     }
-    if (idx->count > 1) qsort(idx->items, idx->count, sizeof(*idx->items), compare_binding);
-    uint8_t *out = calloc(1, idx->bytes);
+    uint8_t *out = malloc(bytes);
     if (!out) return -1;
-    uint32_t pos = 8 + 16 * idx->count;
+    uint32_t pos = 8 + 16 * n;
     uint64_t used = 0;
-    for (size_t i = 0; i < idx->count; ++i) {
-        struct binding *b = idx->items + i;
-        if (i && b->ordinal == b[-1].ordinal && !strcmp(b->name, b[-1].name)) continue;
+    unsigned missing = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const struct request *r = items + i;
+        uint32_t ord = r->ordinal;
+        struct search s = {.name = r->name, .prefer_strong = ord == UINT32_MAX - 2};
+        if (!ord) lookup(&s, im, s.name, false);
+        else if (ord <= im->info.dependencies) lookup(&s, im->deps[ord - 1].target, s.name, false);
+        else if (ord == UINT32_MAX) lookup(&s, l->images, s.name, false);
+        else if (ord == UINT32_MAX - 1 || ord == UINT32_MAX - 2) flat(&s, l, im);
+        else { free(out); return -1; }
+        if (!s.found) {
+            if (!r->weak && ++missing <= (l->trace ? 64u : 1u))
+                fprintf(stderr, "blood dyld: unresolved import %.256s (ordinal %d) in %s\n",
+                        r->name, (int32_t)ord, im->path);
+            continue;
+        }
         uint8_t *entry = out + 8 + 16 * used++;
-        memcpy(entry, &b->ordinal, 4);
+        memcpy(entry, &ord, 4);
         memcpy(entry + 4, &pos, 4);
-        memcpy(entry + 8, &b->value, 8);
-        size_t n = strlen(b->name) + 1;
-        memcpy(out + pos, b->name, n);
-        pos += n;
+        memcpy(entry + 8, &s.value, 8);
+        size_t len = strlen(s.name) + 1;
+        memcpy(out + pos, s.name, len);
+        pos += len;
     }
+    if (missing) { free(out); return -1; }
+    if (l->trace) fprintf(stderr, "blood dyld: image %u linked %llu of %u imports (%u bytes)\n",
+                          im->index, (unsigned long long)used, n, pos);
     memcpy(out, &used, 8);
     *symbols = out;
     *size = pos;
@@ -249,11 +269,23 @@ static int serialize(struct index *idx, struct bx_loader *l, struct bx_image *im
 }
 
 int bx_bind_image(struct bx_process *p, struct bx_image *im) {
-    struct index idx = {0};
+    struct request small[64], *items = small;
+    int count = bloodx86_image_imports(im->raw, im->identity.st_size, (uint8_t *)small, sizeof small);
+    if (count < 0 || (size_t)count > BX_INDEX_LIMIT / sizeof *items) {
+        fprintf(stderr, "blood dyld: invalid import table in %s\n", im->path);
+        return -1;
+    }
+    if ((size_t)count > sizeof small / sizeof *items) {
+        items = malloc(count * sizeof *items);
+        if (!items) return -1;
+        int got = bloodx86_image_imports(im->raw, im->identity.st_size,
+                                         (uint8_t *)items, count * sizeof *items);
+        if (got != count) { free(items); return -1; }
+    }
     uint8_t *symbols;
     size_t bytes;
-    int rc = serialize(&idx, p->loader, im, &symbols, &bytes);
-    free(idx.items);
+    int rc = plan(p->loader, im, items, count, &symbols, &bytes);
+    if (items != small) free(items);
     if (rc) return -1;
     rc = bloodx86_image_link(im->raw, im->identity.st_size, p->ram + im->base, im->info.span,
         p->pages + im->base / BX_PAGE, (im->info.span + BX_PAGE - 1) / BX_PAGE,

@@ -1,0 +1,210 @@
+namespace x64_jit
+
+// Gather the containing dword. Loading from the selected halfword itself
+// could cross the end of V31 or the split between the two register banks.
+fn broadcast_element(mut a: Asm, i: a64_core.DecodedInsn, size: u8) {
+    let byte = i.shift_amt << size
+    a.movss_xm(XMM1, RDI, lane_address(i.rm, byte & 12u8))
+    if size == 1u8 {
+        if (byte & 2u8) != 0u8 { shift_vector(mut a, XMM1, 0x72u8, 2u8, 16u8) }
+        a.simd_rr(0x61u8, XMM1, XMM1)
+    }
+    shuffle_words(mut a, XMM1, XMM1, 0u8)
+}
+
+// Two groups of four partial dword sums -> interleaved pairs of two.
+// For each matrix row we reduce both columns together.
+fn fold_columns(mut a: Asm, left: u8, right: u8, size: u8) {
+    a.simd_rr(0x6fu8, XMM2, left)
+    a.simd_rr(unpack_opcode(size, false), left, right)
+    a.simd_rr(unpack_opcode(size, true), XMM2, right)
+    a.simd_rr(0xfeu8, left, XMM2)
+}
+
+fn emit_dot(mut a: Asm, i: a64_core.DecodedInsn) {
+    let indexed = (i.raw & 0x01000000u32) != 0u32
+    let matrix = !indexed && (i.raw & 0xf000u32) == 0xa000u32
+    let sx = (i.ra & 1u8) == 0u8
+    let sy = (i.ra & 2u8) == 0u8
+    if matrix {
+        load_part(mut a, XMM0, i.rn, false)
+        load_part(mut a, XMM1, i.rn, true)
+        load_part(mut a, XMM3, i.rm, false)
+        load_part(mut a, XMM4, i.rm, true)
+        widen(mut a, XMM0, 0u8, sx)
+        widen(mut a, XMM1, 0u8, sx)
+        widen(mut a, XMM3, 0u8, sy)
+        widen(mut a, XMM4, 0u8, sy)
+        a.simd_rr(0x6fu8, XMM5, XMM0)
+        a.simd_rr(0x6fu8, XMM6, XMM1)
+        a.simd_rr(0xf5u8, XMM0, XMM3)
+        a.simd_rr(0xf5u8, XMM5, XMM4)
+        a.simd_rr(0xf5u8, XMM1, XMM3)
+        a.simd_rr(0xf5u8, XMM6, XMM4)
+        fold_columns(mut a, XMM0, XMM5, 2u8)
+        fold_columns(mut a, XMM1, XMM6, 2u8)
+        fold_columns(mut a, XMM0, XMM1, 3u8)
+    } else {
+        // PMADDWD is exact for all signedness combinations of byte inputs.
+        // PMADDUBSW would lose carries for e.g. 255*127 + 255*127.
+        if indexed {
+            broadcast_element(mut a, i, 2u8)
+            widen(mut a, XMM1, 0u8, sy)
+        }
+        let parts = if i.is_64 { 2u64 } else { 1u64 }
+        for k in 0..parts {
+            load_part(mut a, XMM0, i.rn, k != 0u64)
+            widen(mut a, XMM0, 0u8, sx)
+            if !indexed {
+                load_part(mut a, XMM1, i.rm, k != 0u64)
+                widen(mut a, XMM1, 0u8, sy)
+            }
+            a.simd_rr(0xf5u8, XMM0, XMM1)
+            shuffle_words(mut a, XMM2, XMM0, 0xb1u8)
+            a.simd_rr(0xfeu8, XMM0, XMM2)
+            shuffle_words(mut a, XMM0, XMM0, 0x88u8)
+            if i.is_64 && k == 0u64 { a.simd_rr(0x6fu8, XMM3, XMM0) }
+        }
+        if i.is_64 {
+            a.simd_rr(0x6cu8, XMM3, XMM0)
+            a.simd_rr(0x6fu8, XMM0, XMM3)
+        }
+    }
+    accumulate(mut a, i.rd, 2u8, false, i.is_64)
+    store_vector(mut a, XMM0, i.rd, i.is_64)
+}
+
+// Full-width products from the low 64 bits of two vectors. SSE2 has no
+// PMULDQ. For signed dwords correct the high halves of the unsigned
+// products by subtracting y if x<0, x if y<0, modulo 2^32.
+fn multiply_wide(mut a: Asm, size: u8, signed: bool) {
+    if size == 0u8 {
+        widen(mut a, XMM0, size, signed)
+        widen(mut a, XMM1, size, signed)
+        a.simd_rr(0xd5u8, XMM0, XMM1)
+    } else if size == 1u8 {
+        a.simd_rr(0x6fu8, XMM2, XMM0)
+        a.simd_rr(0xd5u8, XMM0, XMM1)
+        a.simd_rr(if signed { 0xe5u8 } else { 0xe4u8 }, XMM2, XMM1)
+        a.simd_rr(0x61u8, XMM0, XMM2)
+    } else {
+        shuffle_words(mut a, XMM0, XMM0, 0x50u8)
+        shuffle_words(mut a, XMM1, XMM1, 0x50u8)
+        if signed {
+            a.simd_rr(0x6fu8, XMM2, XMM0)
+            a.simd_rr(0x6fu8, XMM3, XMM1)
+            shift_vector(mut a, XMM2, 0x72u8, 4u8, 31u8)
+            shift_vector(mut a, XMM3, 0x72u8, 4u8, 31u8)
+            a.simd_rr(0xdbu8, XMM2, XMM1)
+            a.simd_rr(0xdbu8, XMM3, XMM0)
+            a.simd_rr(0xfeu8, XMM2, XMM3)
+            shift_vector(mut a, XMM2, 0x73u8, 6u8, 32u8)
+        }
+        a.simd_rr(0xf4u8, XMM0, XMM1)
+        if signed { a.simd_rr(0xfbu8, XMM0, XMM2) }
+    }
+}
+
+// SQDMULL and SQDMLAL/SL saturate both the doubled product
+// and the final sum. MIN * MIN is the only overflowing product.
+fn emit_doubling_long(mut a: Asm, i: a64_core.DecodedInsn, accumulate_product: bool, sub: bool) {
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let size = i.shift + 1u8
+    let bytes = if scalar { 1u8 << size } else { 16u8 }
+    load_part(mut a, XMM0, i.rn, !scalar && i.is_64)
+    if (i.raw & 0x01000000u32) != 0u32 { broadcast_element(mut a, i, i.shift) }
+    else { load_part(mut a, XMM1, i.rm, !scalar && i.is_64) }
+    multiply_wide(mut a, i.shift, true)
+    splat_lane(mut a, XMM1, sign_bit(size) >> 1u64, size)
+    equal_lanes(mut a, size)
+    accumulate_qc(mut a, XMM2, bytes)
+    a.simd_rr(add_lanes(size), XMM0, XMM0)
+    a.simd_rr(add_lanes(size), XMM0, XMM2)
+    if accumulate_product {
+        a.simd_rr(0x6fu8, XMM1, XMM0)
+        load_vector(mut a, XMM0, i.rd, !scalar)
+        signed_saturating_sum(mut a, size, sub, bytes)
+    }
+    clear_above(mut a, bytes)
+    store_vector(mut a, XMM0, i.rd, !scalar)
+}
+
+// The doubled product can exceed the signed double-width range. Keep
+// one fewer fractional bit until the final rounding. For RDM the entire
+// accumulator is added before saturation, including when both inputs
+// are the most negative integer.
+fn emit_doubling_high(mut a: Asm, i: a64_core.DecodedInsn, round: bool, accumulate_product: bool, sub: bool) {
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let q = !scalar && i.is_64
+    let size = i.shift
+    let bits = 8u8 << size
+    let wide = size + 1u8
+    let parts = if q { 2u64 } else { 1u64 }
+    for k in 0..parts {
+        load_part(mut a, XMM0, i.rn, k != 0u64)
+        if (i.raw & 0x01000000u32) != 0u32 { broadcast_element(mut a, i, size) }
+        else { load_part(mut a, XMM1, i.rm, k != 0u64) }
+        multiply_wide(mut a, size, true)
+        if accumulate_product {
+            load_part(mut a, XMM1, i.rd, k != 0u64)
+            widen(mut a, XMM1, size, true)
+            shift_vector(mut a, XMM1, 0x70u8 + wide, 6u8, bits - 1u8)
+            if sub {
+                a.simd_rr(0xf8u8 + wide, XMM1, XMM0)
+                a.simd_rr(0x6fu8, XMM0, XMM1)
+            } else { a.simd_rr(add_lanes(wide), XMM0, XMM1) }
+        }
+        if round {
+            splat_lane(mut a, XMM1, sign_bit(size) >> 1u64, wide)
+            a.simd_rr(add_lanes(wide), XMM0, XMM1)
+        }
+        shift_vector(mut a, XMM0, 0x70u8 + wide, 2u8, bits - 1u8)
+        // Each wide result now has bits+1 significant bits. Opposite
+        // signs in the top two bits indicate saturation. High narrow
+        // lanes of the mask remain zero, also for negative results.
+        a.simd_rr(0x6fu8, XMM2, XMM0)
+        shift_vector(mut a, XMM2, 0x70u8 + wide, 2u8, 1u8)
+        a.simd_rr(0xefu8, XMM2, XMM0)
+        shift_vector(mut a, XMM2, 0x70u8 + size, 4u8, bits - 1u8)
+        a.simd_rr(0x6fu8, XMM1, XMM0)
+        shift_vector(mut a, XMM1, 0x70u8 + size, 4u8, bits - 1u8)
+        splat_lane(mut a, XMM3, sign_bit(size), size)
+        a.simd_rr(0xefu8, XMM1, XMM3)
+        clamp_lanes(mut a, if scalar { 1u8 << size } else { 16u8 })
+        if size == 1u8 {
+            shift_vector(mut a, XMM0, 0x72u8, 6u8, 16u8)
+            shift_vector(mut a, XMM0, 0x72u8, 4u8, 16u8)
+            a.simd_rr(0x6bu8, XMM0, XMM0)
+        } else { shuffle_words(mut a, XMM0, XMM0, 0x88u8) }
+        if q && k == 0u64 { a.simd_rr(0x6fu8, XMM4, XMM0) }
+    }
+    if q {
+        a.simd_rr(0x6cu8, XMM4, XMM0)
+        a.simd_rr(0x6fu8, XMM0, XMM4)
+    }
+    if scalar { clear_above(mut a, 1u8 << size) }
+    store_vector(mut a, XMM0, i.rd, q)
+}
+
+fn emit_vector_multiply(mut a: Asm, i: a64_core.DecodedInsn) {
+    let u = (i.raw & 0x20000000u32) != 0u32
+    let op = i.ra
+    if i.op == .NeonDot { emit_dot(mut a, i) }
+    else if i.op == .NeonMath { emit_doubling_high(mut a, i, u, false, false) }
+    else if i.op == .NeonLong { emit_doubling_long(mut a, i, op != 13u8, op == 11u8) }
+    else if op >= 12u8 { emit_doubling_high(mut a, i, op != 12u8, u, op == 15u8) }
+    else if (op & 1u8) != 0u8 { emit_doubling_long(mut a, i, op != 11u8, op == 7u8) }
+    else {
+        let long = (op & 2u8) != 0u8
+        if long { load_part(mut a, XMM0, i.rn, i.is_64) }
+        else { load_vector(mut a, XMM0, i.rn, i.is_64) }
+        broadcast_element(mut a, i, i.shift)
+        if long { multiply_wide(mut a, i.shift, !u) }
+        else { multiply_lanes(mut a, i.shift) }
+        if op < 8u8 {
+            let size = if long { i.shift + 1u8 } else { i.shift }
+            accumulate(mut a, i.rd, size, op >= 4u8, long || i.is_64)
+        }
+        store_vector(mut a, XMM0, i.rd, long || i.is_64)
+    }
+}

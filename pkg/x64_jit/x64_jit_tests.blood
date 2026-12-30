@@ -1,5 +1,24 @@
 namespace x64_jit
 
+test "live profile counts are bounded even when every PC is distinct" {
+    let counts = LiveCounts.new()
+    let raw = std.bytes.Bytes.with_capacity(LIVE_LIMIT)
+    raw.push_u64_le(0u64)
+    raw.push_u64_le(0u64)
+    counts.merge(raw.view_of())
+    raw.clear()
+    for i in 0u64..(LIVE_LIMIT / 8u64) { raw.push_u64_le(i * 4u64) }
+    counts.merge(raw.view_of())
+    // The full set cancelled once. The three hits on PC 0 became two
+    // and the very last distinct PC is admitted.
+    let result = std.bytes.Bytes.zeroed(24u64)
+    assert counts.write(mut result.slice_mut(0u64, 16u64)) == 0u64
+    assert counts.write(mut result.slice_mut(0u64, 24u64)) == 24u64
+    assert (a64_core.mem_read_u64(result.view_of(), 0u64) ?? 1u64) == 0u64
+    assert (a64_core.mem_read_u64(result.view_of(), 8u64) ?? 1u64) == 0u64
+    assert (a64_core.mem_read_u64(result.view_of(), 16u64) ?? 0u64) == (LIVE_LIMIT / 8u64 - 1u64) * 4u64
+}
+
 fn enc_movz64(rd: u32, imm16: u32, hw: u32) -> u32 {
     0xd2800000u32 | ((hw & 3u32) << 21u32) | ((imm16 & 0xffffu32) << 5u32) | (rd & 31u32)
 }
@@ -589,6 +608,30 @@ test "thread-local exclusive monitor survives block exits, observes interference
                 let next = if mode == 0u64 { 9u64 } else if mode == 1u64 { 13u64 } else { 7u64 }
                 assert a64_core.mem_read_u64(mem.view_of(), 512u64) == .Some(next)
             }
+            eng.destroy()
+        }
+    }
+}
+
+test "JIT branches to address zero only halt for a return" {
+    let mem = std.bytes.Bytes.zeroed(4096u64)
+    mem.put_u32_le(0u64, enc_movz64(0u32, 42u32, 0u32))
+    mem.put_u32_le(4u64, enc_ret())
+    mem.put_u32_le(8u64, 0xd61f0020u32)  // BR x1
+    mem.put_u32_le(12u64, 0xd63f0020u32) // BLR x1
+    mem.put_u32_le(16u64, 0xd65f0040u32) // RET x2
+    provide { std.Unsafe } {
+        provide { LinuxVm, JitExec } {
+            let eng = JitEngine.create(1048576u64, 12u32, 0u32)?
+            let a = a64_core.GuestState.new()
+            a.pc = 8u64
+            let _ = eng.run(mut a, mut mem.slice_mut(0u64, 4096u64), 0u64, 10u64)?
+            assert a.exit_reason == a64_core.EXIT_HALT && a.get_x(0u8) == 42u64
+            let b = a64_core.GuestState.new()
+            b.pc = 12u64
+            let _ = eng.run(mut b, mut mem.slice_mut(0u64, 4096u64), 0u64, 10u64)?
+            assert b.exit_reason == a64_core.EXIT_HALT && b.get_x(0u8) == 42u64
+            assert b.get_x(30u8) == 16u64 && b.insn_count == 4u64
             eng.destroy()
         }
     }

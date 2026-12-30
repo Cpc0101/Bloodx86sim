@@ -12,34 +12,80 @@ import mmap
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import subprocess
 import tempfile
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 CLI = HERE / "bloodx86sim" if HERE.name == "target" else HERE.parent / "target/bloodx86sim"
 CHUNK = 256 * 1024
+CACHE = Path("System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64")
 
 
-def mappings(stack, main):
-    suffix = re.compile(re.escape(main.name) + r"\.\d+(?:\.[a-zA-Z0-9_]+)*")
-    files = [main] + sorted(p for p in main.parent.iterdir() if suffix.fullmatch(p.name))
+def runtime_root(path):
+    if path.suffix == ".simruntime":
+        path = path / "Contents/Resources/RuntimeRoot"
+    elif (path / "RuntimeRoot").is_dir():
+        path = path / "RuntimeRoot"
+    return path.resolve(strict=True)
+
+
+def cache_parts(main, data, header_size, declared_only):
+    offset, count = struct.unpack_from("<II", data, 392) if header_size >= 400 else (0, 0)
+    if not count:
+        # Legacy loose collections had no table. Never mix those files into
+        # an installed runtime or one with explicit subcache identities.
+        if not declared_only:
+            pattern = re.compile(re.escape(main.name) + r"\.\d+(?:\.[a-zA-Z0-9_]+)*")
+            for path in sorted(main.parent.iterdir()):
+                if pattern.fullmatch(path.name):
+                    yield path, None, None
+        return
+    stride = 56 if header_size >= 460 else 24
+    if count > 128 or offset < header_size or offset + stride * count > len(data):
+        raise ValueError("invalid subcache table")
+    base, = struct.unpack_from("<Q", data, header_size)
+    for i in range(count):
+        pos = offset + i * stride
+        uuid, delta = struct.unpack_from("<16sQ", data, pos)
+        suffix = f".{i+1}"
+        if stride == 56:
+            raw, sep, _ = data[pos+24:pos+56].partition(b"\0")
+            if not sep or not raw.startswith(b".") or b"/" in raw:
+                raise ValueError("invalid subcache suffix")
+            suffix = raw.decode("ascii")
+        yield main.with_name(main.name + suffix), uuid, base + delta
+
+
+def mappings(stack, main, *, declared_only=False):
     table = []
-    for path in files:
+
+    def load(path, uuid=None, first_address=None):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"missing or linked cache file: {path}")
         with path.open("rb") as f:
             data = stack.enter_context(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))
-        if data[:7] != b"dyld_v1" or b"arm64" not in data[:16]:
+        if data[:16] != b"dyld_v1   arm64\0":
             raise ValueError(f"{path} is not an ARM64 dyld cache")
         start, count = struct.unpack_from("<II", data, 16)
-        if start + count * 32 > len(data):
+        if start < 104 or not 1 <= count <= 512 or start + count * 32 > len(data):
             raise ValueError(f"truncated mapping table in {path}")
+        if uuid is not None and (data[88:104] != uuid or struct.unpack_from("<Q", data, start)[0] != first_address):
+            raise ValueError(f"subcache UUID or address mismatch: {path}")
         for i in range(count):
             addr, size, offset = struct.unpack_from("<QQQ", data, start + 32 * i)
             if not size or addr + size >= 1 << 64 or offset + size > len(data):
                 raise ValueError(f"mapping exceeds {path}")
             table.append((addr, addr + size, offset, path, data))
+        return data, start
+
+    data, start = load(main)
+    for part in cache_parts(main, data, start, declared_only):
+        load(*part)
     table.sort(key=lambda m: m[0])
     for a, b in zip(table, table[1:]):
         if a[1] > b[0]:
@@ -107,8 +153,11 @@ def divide(name, path, data, offset, pc, size):
 
 
 def cache_jobs(main):
+    runtime = main.is_dir()
+    if runtime:
+        main = runtime_root(main) / CACHE
     with contextlib.ExitStack() as stack:
-        table = mappings(stack, main)
+        table = mappings(stack, main, declared_only=runtime)
         catalog = subprocess.check_output([CLI, "aot", "images", main], text=True)
         seen = set()
         for line in catalog.splitlines():
@@ -206,10 +255,13 @@ def hot_addresses(jobs, profiles, resident, limit):
     starts = [job.pc for job in jobs]
     for weight, inputs in ((1, profiles), (4, resident)):
         for path in inputs:
-            if not 16 <= path.stat().st_size <= 1 << 20:
+            with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    raise ValueError(f"expected a regular profile: {path}")
+                data = f.read((1 << 20) + 1)
+            if not 16 <= len(data) <= 1 << 20 or len(data) % 8:
                 raise ValueError(f"invalid profile length: {path}")
-            data = path.read_bytes()
-            if len(data) % 8 or int.from_bytes(data[:8], "little") != key:
+            if int.from_bytes(data[:8], "little") != key:
                 raise ValueError(f"profile does not match this code placement: {path}")
             for pc, in struct.iter_unpack("<Q", memoryview(data)[8:]):
                 if pc % 4:
@@ -310,12 +362,53 @@ def build(args):
         os.replace(temp, manifest)
     print(json.dumps(dict(shards=len(entries), reused=sum(hit for _, hit in results),
                           blocks=sum(item["blocks"] for item in entries),
-                          skipped=sum(item["skipped"] for item in entries))))
+                          skipped=sum(item["skipped"] for item in entries))), flush=True)
+
+
+def snapshot(folder):
+    # Profile writers publish with rename. Ignore their temporary files,
+    # links, pipes and subdirectories. Include inode to notice replacements.
+    files = {}
+    for path in sorted(folder.glob("*.live")):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            files[path] = (info.st_ino, info.st_mtime_ns, info.st_size)
+    return files
+
+
+def watch(args, fd):
+    folder = args.watch_live
+    folder.mkdir(parents=True, exist_ok=True)
+    previous = None
+    while True:
+        files = snapshot(folder)
+        if previous != files:
+            # Keep serving the last valid catalog when profiles are rotated
+            # away. Hold the writer lock only during an actual update.
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                if files or not (args.output / "manifest.json").exists():
+                    args.resident = [p for p in files if p.name.endswith(".resident.live")]
+                    args.live = [p for p in files if not p.name.endswith(".resident.live")]
+                    args.hot_only = bool(files)
+                    args.index_only = not files
+                    build(args)
+            except (OSError, ValueError, struct.error, subprocess.CalledProcessError) as exc:
+                if not (args.output / "manifest.json").is_file():
+                    raise
+                print(f"dyld AOT: retaining previous catalog: {exc}", file=sys.stderr, flush=True)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            previous = files
+        time.sleep(1)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cache", type=Path, help="dyld cache, image or placement root")
+    parser.add_argument("cache", type=Path, help="dyld cache, RuntimeRoot, .simruntime, image or placement root")
     parser.add_argument("output", type=Path)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--image", action="store_true", help="standalone Mach-O executable or dylib")
@@ -324,6 +417,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--index-only", action="store_true", help="catalog for initial .live collection")
     mode.add_argument("--hot-only", action="store_true", help="compile just the observed PCs")
+    mode.add_argument("--watch-live", type=Path, metavar="DIR",
+                      help="maintain hot shards from DIR/*.live at low priority until stopped")
     parser.add_argument("--live", action="append", type=Path, default=[], help="add a matching .live file")
     parser.add_argument("--resident", action="append", type=Path, default=[], help="resident profile, weight 4")
     parser.add_argument("--limit", type=int, help="maximum number of ranked entry points")
@@ -338,13 +433,17 @@ def main():
         parser.error("--index-only cannot consume profiles")
     if args.limit is not None and args.limit <= 0:
         parser.error("--limit must be positive")
-    if args.idle:
+    if args.watch_live and (args.live or args.resident):
+        parser.error("--watch-live reads its own profiles, use *.resident.live for resident code")
+    if args.idle or args.watch_live:
         os.nice(15)
     args.output.mkdir(parents=True, exist_ok=True)
     # A lock on the directory does not create a mutable lockfile beside
     # trusted executable shards. Readers always see one complete manifest.
     fd = os.open(args.output, os.O_DIRECTORY | os.O_RDONLY)
     try:
+        if args.watch_live:
+            return watch(args, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
         build(args)
     finally:

@@ -421,7 +421,8 @@ pub fn load_image(img: MachOImage, raw: [u8], mut mem: [u8], load_base: u64, act
             let size = rd32(slice, pos + 4u64)?.to_u64()
             if size == 0u64 { continue }
             if img.fixup_size != 0u64 { fail .BadFixups }
-            fixup_stream(img, slice[start..(start + size)], mut mem, load_base, actual, symbols, indexed, kind)?
+            let writer = import_writer(false)
+            fixup_stream(img, slice[start..(start + size)], mut mem, load_base, actual, symbols, indexed, kind, mut writer)?
         }
     }
     load_base + img.entry_off

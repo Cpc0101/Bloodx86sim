@@ -5,8 +5,8 @@
 #include <string.h>
 
 enum { MAX_EVENTS = 1024, ADD = 1, DEL = 2, ENABLE = 4, DISABLE = 8, ONE = 16,
-       CLEAR = 32, RECEIPT = 64, DISPATCH = 128, ERROR = 0x4000, EOF_FLAG = 0x8000,
-       READ = -1, WRITE = -2, TIMER = -7, MACHPORT = -8, USER = -10 };
+       CLEAR = 32, RECEIPT = 64, DISPATCH = 128, SPECIFIC = 256, VANISHED = 512, ERROR = 0x4000, EOF_FLAG = 0x8000,
+       READ = -1, WRITE = -2, PROC = -5, TIMER = -7, MACHPORT = -8, USER = -10 };
 struct event {
     uint64_t id;
     int16_t filter;
@@ -17,8 +17,9 @@ struct event {
 };
 struct watch {
     struct event e;
+    struct bx_message *held;
     uint64_t next, interval;
-    bool armed, pending, previous;
+    bool armed, pending, previous, vanished;
 };
 struct bx_kqueue {
     struct watch *list;
@@ -34,7 +35,31 @@ static void drop(struct bx_kqueue *q) {
     free(q);
 }
 
+// Closing a descriptor removes its read/write registrations. A new
+// description with the same number must never inherit old user data.
+void bx_kqueue_forget(struct bx_kqueue *q, unsigned fd) {
+    for (unsigned i = q->used; i; --i) {
+        struct event *e = &q->list[i-1].e;
+        if (e->id != fd || (e->filter != READ && e->filter != WRITE)) continue;
+        // EV_VANISHED with EV_DISPATCH2 keeps a detached registration
+        // until delivery or explicit deletion. Never watch the reused fd.
+        if ((e->flags & (DISPATCH | SPECIFIC | VANISHED)) == (DISPATCH | SPECIFIC | VANISHED))
+            q->list[i-1].vanished = true;
+        else q->list[i-1] = q->list[--q->used];
+    }
+}
+
+void bx_kqueue_exit(struct bx_kqueue *q, uint32_t pid, int status) {
+    for (unsigned i = 0; i < q->used; ++i) {
+        struct watch *w = q->list + i;
+        if (w->e.filter != PROC || w->e.id != pid || w->pending) continue;
+        w->e.data = status;
+        w->pending = true;
+    }
+}
+
 void bx_kqueue_close(struct bx_task *t, struct bx_kqueue *q) {
+    for (unsigned i = 0; i < q->used; ++i) bx_drop_event(t, q->list[i].held);
     q->closed = true;
     pthread_cond_broadcast(&t->change);
     drop(q);
@@ -76,7 +101,7 @@ static int poll_call(struct bx_process *p, const uint64_t *x, uint64_t *out) {
             struct descriptor *d = list + i;
             uint64_t bytes;
             d->result = d->fd < 0 ? 0 : bx_file_poll(p, d->fd, d->events, &bytes);
-            if ((unsigned)d->fd < 3) stdio = true;
+            if (bx_file_periodic(p, d->fd)) stdio = true;
             if (d->result) ++*out;
         }
         if (*out || bx_deadline_elapsed(end)) break;
@@ -118,7 +143,7 @@ static int select_call(struct bx_process *p, const uint64_t *x, bool precise, ui
             uint64_t bytes;
             int re = bx_file_poll(p, i, events, &bytes);
             if (re & 32) { err = 9; break; }
-            if (i < 3) stdio = true;
+            if (bx_file_periodic(p, i)) stdio = true;
             if ((events & 1) && (re & 25)) { ready[0][k] |= bit; ++*out; }
             if ((events & 4) && (re & 12)) { ready[1][k] |= bit; ++*out; }
             if ((events & 2) && (re & 2)) { ready[2][k] |= bit; ++*out; }
@@ -155,11 +180,26 @@ static int configure_timer(struct watch *w) {
     return 0;
 }
 
-static int apply(struct bx_kqueue *q, struct event e) {
-    unsigned i = 0;
-    while (i < q->used && (q->list[i].e.id != e.id || q->list[i].e.filter != e.filter)) ++i;
+static bool dispatch2(const struct event *e) {
+    return e->filter == MACHPORT && (e->flags & (DISPATCH | SPECIFIC)) == (DISPATCH | SPECIFIC);
+}
+
+static int apply(struct bx_task *t, struct bx_kqueue *q, struct event e) {
+    unsigned i;
+    for (i = 0; i < q->used; ++i) {
+        struct event *old = &q->list[i].e;
+        if (old->id == e.id && old->filter == e.filter &&
+            !((old->flags ^ e.flags) & SPECIFIC) &&
+            (!(e.flags & SPECIFIC) || old->cookie == e.cookie)) break;
+    }
+    if (i < q->used && q->list[i].held) return 36; // EINPROGRESS
     if (e.flags & DEL) {
         if (i == q->used) return 2;
+        struct watch *w = q->list + i;
+        if (w->armed && dispatch2(&w->e) && (w->e.notes & 2) && !w->e.ext[1]) {
+            w->held = bx_take_event(t, w->e.id);
+            if (w->held) return 36;
+        }
         q->list[i] = q->list[--q->used];
         return 0;
     }
@@ -168,6 +208,13 @@ static int apply(struct bx_kqueue *q, struct event e) {
         if (e.filter == TIMER) {
             int err = configure_timer(&w);
             if (err) return err;
+        } else if (e.filter == PROC) {
+            if (!(e.notes & 0x80000000u) || (e.notes & ~0x84000000u)) return 22;
+            int status = 0;
+            int rc = bx_child_status(t, e.id, &status);
+            if (rc < 0) return 3;
+            w.pending = rc != 0;
+            w.e.data = status;
         } else if (e.filter != READ && e.filter != WRITE && e.filter != MACHPORT && e.filter != USER)
             return 22;
         if (i == q->count) {
@@ -194,10 +241,23 @@ static int apply(struct bx_kqueue *q, struct event e) {
     return 0;
 }
 
-static bool fire(struct bx_process *p, struct watch *w, struct event *e, uint64_t *end) {
+static bool fire(struct bx_process *p, struct watch *w, struct event *e, uint64_t *end,
+                 unsigned *message_bytes) {
     *e = w->e;
     if (!w->armed) return false;
-    if (e->filter == TIMER) {
+    if (w->vanished) {
+        e->flags |= VANISHED | ONE;
+        e->data = 0;
+    } else if (e->filter == PROC) {
+        int status = w->e.data;
+        if (!w->pending) {
+            int rc = bx_child_status(p->task, e->id, &status);
+            if (rc < 0) { e->flags |= ERROR | ONE; e->data = 3; return true; }
+            if (!rc) return false;
+        }
+        e->flags |= EOF_FLAG | ONE;
+        e->data = e->notes & 0x04000000u ? status : 0;
+    } else if (e->filter == TIMER) {
         uint64_t now = bx_clock_ns(CLOCK_MONOTONIC);
         if (now < w->next) {
             if (w->next < *end) *end = w->next;
@@ -206,17 +266,21 @@ static bool fire(struct bx_process *p, struct watch *w, struct event *e, uint64_
         e->data = w->interval ? 1 + (now - w->next) / w->interval : 1;
         if (w->interval) w->next += e->data * w->interval;
     } else if (e->filter == MACHPORT) {
-        int rc = bx_port_event(p, e->id, &e->notes, e->ext);
+        if (w->held && !message_bytes) return false;
+        int rc = bx_port_event(p, e->id, &e->notes, e->ext, w->held,
+                               dispatch2(e) ? message_bytes : NULL);
         if (!rc) return false;
+        if (w->held) { w->held = NULL; e->flags |= DEL; }
         if (rc < 0) { e->flags |= ERROR | ONE; e->data = 2; }
     } else if (e->filter == USER) {
         if (!w->pending) return false;
         e->notes &= 0xffffff;
         if (e->flags & CLEAR) w->pending = false;
     } else {
+        e->flags &= ~VANISHED;
         uint64_t amount;
         int re = bx_file_poll(p, e->id, e->filter == READ ? 1 : 4, &amount);
-        if (e->id < 3) *end = periodic(*end, true);
+        if (bx_file_periodic(p, e->id)) *end = periodic(*end, true);
         if (!re) { w->previous = false; return false; }
         if ((e->flags & CLEAR) && w->previous) return false;
         w->previous = true;
@@ -243,7 +307,7 @@ static int process(struct bx_process *p, struct bx_kqueue *q, const uint64_t *x,
         memcpy(input + i, p->ram + changes + i * width, width);
     for (unsigned i = 0; i < n; ++i) {
         struct event e = input[i];
-        int err = apply(q, e);
+        int err = apply(p->task, q, e);
         if (!err && !(e.flags & RECEIPT)) continue;
         if (sent >= capacity) { free(input); return err ? err : 22; }
         e.flags = ERROR;
@@ -256,10 +320,11 @@ static int process(struct bx_process *p, struct bx_kqueue *q, const uint64_t *x,
         if (q->closed) return 9;
         if (!bx_access(p, result, capacity * width, BX_W)) return 14;
         uint64_t end = deadline;
+        unsigned message_bytes = 0;
         for (unsigned i = q->used; i && sent < capacity; --i) {
             struct event e;
-            if (!fire(p, q->list + i - 1, &e, &end)) continue;
-            if (e.flags & ONE) q->list[i-1] = q->list[--q->used];
+            if (!fire(p, q->list + i - 1, &e, &end, wide ? &message_bytes : NULL)) continue;
+            if (e.flags & (ONE | DEL)) q->list[i-1] = q->list[--q->used];
             memcpy(p->ram + result + sent++ * width, &e, width);
         }
         if (sent || bx_deadline_elapsed(deadline)) break;

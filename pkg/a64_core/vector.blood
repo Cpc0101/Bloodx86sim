@@ -84,18 +84,19 @@ fn vector_shift(mut st: GuestState, insn: DecodedInsn, mut local: CpuLocal) {
     let scalar = (insn.raw & 0x10000000u32) != 0u32
     let narrow = insn.op == .NeonNarrow
     let unsigned = (insn.raw & 0x20000000u32) != 0u32
-    let round = (insn.raw & 0x1000u32) != 0u32
-    let sat = (insn.raw & 0x800u32) != 0u32
+    // Narrowing and variable shifts give bits 12 and 11 different roles.
+    let mode = (insn.raw & 0x1000u32) != 0u32
+    let modifier = (insn.raw & 0x800u32) != 0u32
     let lanes = if scalar { 1u64 } else if narrow || !insn.is_64 { 64u64 / bits } else { 128u64 / bits }
     let low = 0u64
     let high = 0u64
     for lane in 0..lanes {
         let source = lane_bits(st.v_lo[n], st.v_hi[n], if narrow { bits * 2u64 } else { bits }, lane)
         let result = if narrow {
-            narrow_lane(source, bits, insn.shift_amt.to_u64(), unsigned, round, sat, mut local)
+            narrow_lane(source, bits, insn.shift_amt.to_u64(), unsigned, mode, modifier, mut local)
         } else {
             let count = sign_extend(lane_bits(st.v_lo[m], st.v_hi[m], bits, lane), 8u8)
-            shift_lane(source, bits, count, unsigned, round, sat, mut local)
+            shift_lane(source, bits, count, unsigned, mode, modifier, mut local)
         }
         let packed = (result & mask) << ((lane * bits) & 63u64)
         if lane * bits < 64u64 { low = low | packed } else { high = high | packed }

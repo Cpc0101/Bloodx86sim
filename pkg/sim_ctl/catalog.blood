@@ -130,3 +130,73 @@ test "simctl model parsing uses the resolution column and omits retail devices" 
     assert runtime_version("com.apple.CoreSimulator.SimRuntime.iOS-27-2") == "27.2"
     assert runtime_version("24B8117") == "24B8117"
 }
+
+// x86Sim 0.23 derives xcrun runtimes from registered devices. Merge the
+// independent "device runtimes" list so a first import is visible before
+// creating a device, including distinct builds of the same OS version.
+pub fn merge_runtimes(rows: Vec<std.json.Value>, installed: str) -> Vec<std.json.Value> {
+    let result = Vec.new<std.json.Value>()
+    let seen = Set.new<str>()
+    let versions = Set.new<str>()
+    for line in installed.lines() {
+        let parts = Vec.new<str>()
+        for part in line.split(" ") {
+            if part != "" { parts.push(part.clone()) }
+        }
+        if parts.len() != 4u64 { continue }
+        let os = parts[0u64]
+        let prefix = match os {
+            "iOS" => "ios"
+            "watchOS" => "watchos"
+            "tvOS" => "tvos"
+            "visionOS" | "xrOS" => "xros"
+            _ => ""
+        }
+        let version = parts[1u64]
+        let build = parts[2u64]
+        if prefix == "" || parts[3u64] != "${prefix}-${version}-${build}-arm64" { continue }
+        let label = if prefix == "xros" { "xrOS" } else { os.clone() }
+        let id = "com.apple.CoreSimulator.SimRuntime.${label}-${version.replace(".", "-")}"
+        if !seen.insert("${id}/${build}") { continue }
+        let _ = versions.insert(id.clone())
+        let fields = Map.new<str, std.json.Value>()
+        for row in rows {
+            if json_string(row, "identifier") != id { continue }
+            let existing = json_string(row, "buildversion")
+            if existing != "" && existing != build { continue }
+            fields = try {
+                std.json.decode<Map<str, std.json.Value>>(row.encode())?
+            } catch { _ => Map.new<str, std.json.Value>() }
+            if existing == build { break }
+        }
+        if fields.is_empty() {
+            fields.insert("name", .Str("${os} ${version}"))
+            fields.insert("identifier", .Str(id.clone()))
+            fields.insert("version", .Str(version.clone()))
+            fields.insert("isAvailable", .Bool(true))
+        }
+        fields.insert("buildversion", .Str(build.clone()))
+        let row = std.json.object()
+        for key in fields.keys_view() {
+            if fields.get_view(key) is .Some(value) { row.push(key.clone(), value.clone()) }
+        }
+        result.push(row.finish())
+    }
+    for row in rows {
+        let id = json_string(row, "identifier")
+        let build = json_string(row, "buildversion")
+        if build == "" && versions.contains(id) { continue }
+        if !seen.contains("${id}/${build}") { result.push(row.clone()) }
+    }
+    result
+}
+
+test "installed runtimes do not depend on device registration" {
+    let rows = Vec.new<std.json.Value>()
+    let installed = "iOS  27.2 24B8117 ios-27.2-24B8117-arm64\niOS 27.2 24B91016s ios-27.2-24B91016s-arm64\n"
+    let result = merge_runtimes(rows, installed)
+    assert result.len() == 2u64
+    assert json_string(result[0u64], "identifier") == "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+    assert json_string(result[1u64], "buildversion") == "24B91016s"
+    assert merge_runtimes(result, installed).len() == 2u64
+}

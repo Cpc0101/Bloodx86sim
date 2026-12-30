@@ -23,6 +23,7 @@ pub struct CodeSlab {
     pub page_sz: u64
     pub is_exec: bool
     pub rx_bytes: u64
+    pub high_water: u64
     pub write_count: u64
     pub trim_count: u64
 }
@@ -49,6 +50,7 @@ pub fn CodeSlab.create(capacity_bytes: u64) -> CodeSlab needs { LinuxVm } fails 
         page_sz: pg
         is_exec: false
         rx_bytes: 0u64
+        high_water: 0u64
         write_count: 0u64
         trim_count: 0u64
     }
@@ -77,6 +79,7 @@ pub fn CodeSlab.append_code(mut s: CodeSlab, code: [u8]) -> u64 needs { LinuxVm,
         dst.write_at(i, code[i])
     }
     s.used = aligned_off + code.len
+    if s.used > s.high_water { s.high_water = align_up(s.used, s.page_sz) }
     s.write_count = s.write_count + 1u64
     entry
 }
@@ -97,10 +100,11 @@ pub fn CodeSlab.make_executable(mut s: CodeSlab) needs { LinuxVm } fails { SlabE
 // Drops clean/unused tail pages above `used` back to the OS with MADV_DONTNEED.
 pub fn CodeSlab.trim_unused(mut s: CodeSlab) -> u64 needs { LinuxVm } {
     let used_end = align_up(s.used, s.page_sz)
-    if used_end >= s.capacity {
+    if used_end >= s.high_water {
         return 0u64
     }
-    let tail_len = s.capacity - used_end
+    // Untouched MAP_NORESERVE space was never backed by anonymous pages.
+    let tail_len = s.high_water - used_end
     let rc = LinuxVm.madvise(s.base + used_end, std.ffi.CSize.from_u64(tail_len), MADV_DONTNEED)
     if rc == 0i32 {
         s.trim_count = s.trim_count + 1u64
@@ -116,6 +120,7 @@ pub fn CodeSlab.destroy(mut s: CodeSlab) needs { LinuxVm } {
         let _ = LinuxVm.munmap(s.base, std.ffi.CSize.from_u64(s.capacity))
         s.base = 0u64
         s.capacity = 0u64
+        s.high_water = 0u64
         s.rx_bytes = 0u64
         s.used = 0u64
         s.is_exec = false

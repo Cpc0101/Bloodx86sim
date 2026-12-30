@@ -3,7 +3,8 @@
 #include "internal.h"
 #include <time.h>
 
-enum { BX_NS = 1000000000, BX_TIMER_TYPE = 256, BX_GLOBAL_QUEUE = 264 };
+enum { BX_NS = 1000000000, BX_TIMER_TYPE = 256, BX_GLOBAL_QUEUE = 264, BX_READ_TYPE = 272, BX_WRITE_TYPE = 280,
+       BX_MAIN_QUEUE = 288, BX_PROC_TYPE = 296, BX_MACH_SEND_TYPE = 304, BX_MACH_RECV_TYPE = 312 };
 static inline uint64_t bx_clock_ns(clockid_t id) {
     struct timespec ts;
     if (clock_gettime(id, &ts)) return 0;

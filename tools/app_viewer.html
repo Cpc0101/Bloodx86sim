@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bloodx86sim · App viewer</title>
+<style nonce="PAGE_NONCE">
+* { box-sizing:border-box }
+:root { color-scheme:dark; font:15px/1.5 system-ui,sans-serif; color:#e4eeef; background:#101819 }
+body { margin:0 }
+header { display:flex; align-items:center; gap:14px; height:68px; padding:0 5vw; border-bottom:1px solid #283537 }
+header b { font-size:18px; letter-spacing:-.6px }
+header output { margin-left:auto; font:13px ui-monospace,monospace; color:#9cd9c6 }
+main { max-width:930px; margin:0 auto; padding:4vh 20px; display:grid; align-items:center; grid-template-columns:1fr 320px; gap:clamp(28px,6vw,86px) }
+figure { margin:0; display:grid; place-items:center }
+#screen { display:block; max-height:calc(100dvh - 148px); max-width:100%; width:auto; height:auto; cursor:pointer;
+          box-shadow:0 30px 65px #0007,0 0 0 7px #090e10,0 0 0 9px #304549; border-radius:24px; touch-action:none; user-select:none }
+section { min-width:0 }
+h1 { margin:0; font-size:30px; letter-spacing:-.9px; overflow-wrap:anywhere }
+p { color:#aac0c0; margin:4px 0 22px }
+nav { display:flex; gap:8px; margin-bottom:28px }
+button { border:1px solid #314245; background:#1d2c2e; color:inherit; font:inherit; padding:9px 14px; border-radius:12px;
+         cursor:pointer; text-align:left; min-height:44px }
+button:hover,button:focus-visible { border-color:#85d4bc; color:#a1ebd5 }
+button[aria-pressed=true] { background:#b5e6d7; color:#152f32 }
+button:disabled { cursor:default; opacity:.5 }
+h2 { color:#9fb6b6; text-transform:uppercase; font-size:12px; letter-spacing:1.4px; margin:0 0 8px }
+#controls { display:grid; gap:6px; max-height:48dvh; overflow:auto; padding:2px }
+#controls button { display:flex; align-items:center; justify-content:space-between; gap:12px; overflow-wrap:anywhere }
+#controls label { display:grid; grid-template-columns:1fr auto; gap:4px 8px; align-items:center; padding:8px 14px;
+                  background:#1d2c2e; border-radius:12px; overflow-wrap:anywhere }
+#controls input { grid-column:1/-1; width:100%; accent-color:#85d4bc }
+#typing { margin:0 0 20px }
+#typing div { display:flex; gap:6px; margin-top:6px }
+#typing input { min-width:0; flex:1; border:1px solid #52736e; background:#111f21; color:inherit;
+                font:inherit; border-radius:10px; padding:8px 12px }
+#typing input:focus-visible { outline:2px solid #85d4bc }
+small { opacity:.72; font:12px ui-monospace,monospace }
+#message { color:#ffc49e; min-height:1.6em; margin:14px 2px 0 }
+@media (max-width:720px) {
+  main { grid-template-columns:1fr; gap:32px } header { height:56px } header span { display:none }
+  #screen { max-height:calc(100dvh - 130px) } section { width:min(100%,420px); margin:auto }
+}
+</style>
+<header><b>Bloodx86sim</b><span>App viewer</span><output id="seq">Connecting…</output></header>
+<main>
+  <figure><img alt="Live simulator screen" id="screen" draggable="false"></figure>
+  <section>
+    <h1 id="app"></h1><p id="size"></p>
+    <nav><button id="life">Background</button><button id="save">Save PNG</button></nav>
+    <div id="typing" hidden>
+      <label id="draftLabel" for="draft">Text input</label>
+      <div><input id="draft" maxlength="4096" autocomplete="off" spellcheck="false">
+           <button id="insert">Insert</button></div>
+      <div><button id="delete">Delete</button><button id="return">Return</button></div>
+    </div>
+    <h2>Controls</h2><div id="controls"></div>
+    <p id="message" role="status"></p>
+  </section>
+</main>
+<script nonce="PAGE_NONCE">
+"use strict";
+const el=id=>document.getElementById(id);
+const screenImage=el("screen"), life=el("life"), controls=el("controls");
+let field=null;
+let bg=false, last=0, url="", busy=false, working=false;
+const headers={"X-Blood-Session":"SESSION_KEY"};
+const fail=e=>el("message").textContent=e.message;
+async function request(path,body) {
+  const resp=await fetch(path,{headers:body?{...headers,"Content-Type":"application/json"}:headers,
+                                method:body?"POST":"GET",body:body?JSON.stringify(body):undefined});
+  if (!resp.ok) throw Error(await resp.text());
+  return resp;
+}
+async function draw(force=false) {
+  if(working)return;
+  working=true;
+  try {
+    const data=await (await request("/state")).json();
+    el("app").textContent=data.name;
+    el("size").textContent="ARM64  ·  "+data.width+" × "+data.height+" px";
+    if(!force && last===data.seq)return;
+    const blob=await (await request("/screen.png")).blob();
+    const next=URL.createObjectURL(blob);
+    const previous=url;
+    url=next;
+    screenImage.src=url;
+    if(previous)URL.revokeObjectURL(previous);
+    const tree=await (await request("/tree")).json();
+    const focus=document.activeElement?.dataset.identifier, scroll=controls.scrollTop;
+    const editing=tree.elements.find(e=>e.focused);
+    if(!editing || field!==editing.id) el("draft").value="";
+    field=editing?.id??null;
+    el("typing").hidden=!editing||bg;
+    if(editing) {
+      el("draftLabel").textContent=editing.label||editing.id||"Text input";
+      el("draft").type=editing.role==="secureTextField"?"password":"text";
+    }
+    controls.replaceChildren();
+    for(const item of tree.elements) {
+      if(!item.id)continue;
+      if(item.role==="slider") {
+        const label=document.createElement("label"), range=document.createElement("input");
+        label.textContent=item.label||item.id;
+        const value=document.createElement("small"); value.textContent=item.value;
+        range.type="range"; range.min=0; range.max=1; range.step=0.001; range.value=item.position;
+        range.dataset.identifier=item.id; range.disabled=bg||!item.enabled;
+        range.onchange=()=>send({action:"adjust",id:item.id,position:range.valueAsNumber});
+        label.append(value,range); controls.append(label);
+        if(item.id===focus)range.focus({preventScroll:true});
+        continue;
+      }
+      if(!["button","control","textField","secureTextField","switch"].includes(item.role))continue;
+      const button=document.createElement("button");
+      button.dataset.identifier=item.id;
+      button.disabled=bg||!item.enabled;
+      button.textContent=item.label||item.id;
+      button.setAttribute("aria-pressed",String(!!item.selected||!!item.focused||(item.role==="switch"&&item.value==="1")));
+      const id=document.createElement("small"); id.textContent=item.id; button.append(id);
+      button.onclick=()=>send({action:"press",id:item.id}); controls.append(button);
+      if(item.id===focus)button.focus({preventScroll:true});
+    }
+    controls.scrollTop=scroll;
+    last=data.seq;
+    el("seq").textContent=bg?"Background":"Frame "+last;
+  } finally { working=false }
+}
+const pending=[];
+async function send(body) {
+  if(busy) {
+    if(pending.length>=64) fail(Error("Waiting for the app to process input"));
+    else pending.push(body);
+    return;
+  }
+  busy=true;
+  try {
+    const reply=await (await request("/event",body)).json();
+    bg=reply.background;
+    life.textContent=bg?"Foreground":"Background";
+    el("message").textContent="";
+    last=0;
+    await draw(true);
+  } catch(e) {fail(e);pending.length=0} finally {
+    busy=false;
+    if(pending.length)send(pending.shift());
+  }
+}
+const draft=el("draft");
+el("insert").onclick=()=>{
+  if(!draft.value)return;
+  const text=draft.value;
+  draft.value="";
+  send({action:"type",text});
+  draft.focus();
+};
+for(const name of ["delete","return"]) el(name).onclick=()=>send({action:"key",name});
+draft.onkeydown=e=>{
+  if(e.isComposing)return;
+  if(e.key==="Enter") { e.preventDefault(); el(draft.value?"insert":"return").click() }
+  else if(e.key==="Backspace"&&!draft.value) { e.preventDefault(); el("delete").click() }
+};
+function point(e) {
+  const rect=screenImage.getBoundingClientRect(),w=screenImage.naturalWidth,h=screenImage.naturalHeight;
+  if(bg||!w||!h||!rect.width||!rect.height)return null;
+  return {x:Math.max(0,Math.min(w-1,Math.floor((e.clientX-rect.left)*w/rect.width))),
+          y:Math.max(0,Math.min(h-1,Math.floor((e.clientY-rect.top)*h/rect.height)))};
+}
+let drag=null;
+screenImage.onpointerdown=e=>{
+  const p=point(e);
+  if(!p||!e.isPrimary||e.button!==0)return;
+  screenImage.setPointerCapture(e.pointerId);
+  drag={...p,id:e.pointerId};
+};
+screenImage.onpointerup=e=>{
+  if(e.pointerId!==drag?.id)return;
+  const {x,y}=drag,p=point(e); drag=null;
+  if(!p)return;
+  if(Math.hypot(x-p.x,y-p.y)<5)send({action:"tap",x,y});
+  else send({action:"swipe",x,y,x2:p.x,y2:p.y});
+};
+screenImage.onlostpointercapture=screenImage.onpointercancel=e=>{if(e.pointerId===drag?.id)drag=null};
+screenImage.addEventListener("wheel",e=>{
+  const p=point(e);
+  if(!p||e.ctrlKey)return;
+  e.preventDefault();
+  if(busy)return;
+  const w=screenImage.naturalWidth,h=screenImage.naturalHeight;
+  const factor=e.deltaMode===0?h/screenImage.height:e.deltaMode===1?18:h*.7;
+  const x2=Math.min(w-1,Math.max(0,p.x-Math.round(e.deltaX*factor)));
+  const y2=Math.min(h-1,Math.max(0,p.y-Math.round(e.deltaY*factor)));
+  if(x2!==p.x||y2!==p.y)send({action:"swipe",...p,x2,y2});
+},{passive:false});
+life.onclick=()=>send({action:bg?"foreground":"background"});
+el("save").onclick=()=>{
+  if(!url)return;
+  const a=document.createElement("a"); a.href=url; a.download="frame-"+last+".png"; a.click();
+};
+async function update() {
+  if(!document.hidden&&!busy)try{await draw()}catch(e){fail(e);return}
+  setTimeout(update,250);
+}
+update();
+</script>
+</html>

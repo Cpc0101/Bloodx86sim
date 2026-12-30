@@ -3,6 +3,7 @@
 typedef unsigned long word;
 struct bucket { word value, selector; };
 struct klass { word isa, parent, cache; };
+extern int usleep(unsigned);
 extern word objc_msgSend(void *, word) __asm__("_objc_msgSend");
 
 static word answer(void *self, word selector) {
@@ -18,6 +19,7 @@ int main(int argc, char **argv) {
     table[0] = (struct bucket){value, 0x40};
     if (argc == 1) return (int)objc_msgSend(&object, 0x40);
     if (objc_msgSend(&object, 0x40) != 42) return 1;
+    if (argc == 3 && usleep(20000)) return 15;
     // Collision wraps around from index zero to three.
     table[3] = table[0];
     table[0].selector = 0x44;

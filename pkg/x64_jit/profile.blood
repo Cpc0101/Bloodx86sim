@@ -1,0 +1,103 @@
+namespace x64_jit
+
+// A .live file has room for the key and 131071 PCs. Keep short traces in
+// their original order. Longer runs feed complete batches to this counter,
+// so profiling a long hot loop cannot hide the code that follows it.
+pub const LIVE_LIMIT: u64 = 1048576u64
+const LIVE_PCS: u64 = LIVE_LIMIT / 8u64 - 1u64
+
+pub struct LiveCounts {
+    order: Vec<u64>
+    hits: std.Map<u64, u64>
+    total: u64
+}
+
+pub fn LiveCounts.new() -> LiveCounts {
+    LiveCounts { order: Vec.with_capacity<u64>(0u64), hits: std.Map.new<u64, u64>(), total: 0u64 }
+}
+
+// If even one copy per distinct PC will not fit, use the Misra-Gries
+// cancellation step. Each sweep consumes LIVE_PCS previous samples.
+fn LiveCounts.reduce(mut c: LiveCounts) {
+    let keep = Vec.with_capacity<u64>(c.order.len())
+    for pc in c.order {
+        let hits = c.hits.get(pc) ?? 0u64
+        if hits > 1u64 {
+            keep.push(pc)
+            let _ = c.hits.insert(pc, hits - 1u64)
+        } else {
+            let _ = c.hits.remove(pc)
+        }
+    }
+    c.total = c.total - c.order.len()
+    c.order = move keep
+}
+
+pub fn LiveCounts.merge(mut c: LiveCounts, pcs: [u8]) {
+    for i in 0u64..(pcs.len / 8u64) {
+        let pc = a64_core.mem_read_u64(pcs, i * 8u64) ?? 0u64
+        let hits = c.hits.get(pc) ?? 0u64
+        if hits == 0u64 {
+            if c.order.len() == LIVE_PCS {
+                c.reduce()
+                if c.order.len() == LIVE_PCS { continue }
+            }
+            c.order.push(pc)
+        }
+        // Both the total and the scaled remainder below must fit u64.
+        if hits < (1u64 << 46u64) {
+            let _ = c.hits.insert(pc, hits + 1u64)
+            c.total = c.total + 1u64
+        }
+    }
+}
+
+// Give every retained PC at least one occurrence. Use the excess counts
+// as weights for the remaining space, carrying integer rounding forward.
+pub fn LiveCounts.write(c: LiveCounts, mut out: [u8]) -> u64 {
+    let unique = c.order.len()
+    let size = if c.total <= LIVE_PCS { c.total } else { LIVE_PCS }
+    if out.len < size * 8u64 { return 0u64 }
+    let excess = c.total - unique
+    let carry = 0u64
+    let pos = 0u64
+    for pc in c.order {
+        let n = 1u64
+        if excess != 0u64 {
+            carry = carry + ((c.hits.get(pc) ?? 1u64) - 1u64) * (size - unique)
+            n = n + carry / excess
+            carry = carry % excess
+        }
+        for _ in 0u64..n {
+            let _ = a64_core.mem_write_u64(mut out, pos, pc)
+            pos = pos + 8u64
+        }
+    }
+    pos
+}
+
+// The host calls into Blood once per full batch, never per instruction.
+// The task gate serializes access across guest threads. Finishing consumes
+// the shared handle, including on cancellation (an empty output slice).
+@export("bloodx86_profile_merge")
+pub fn export_profile_merge(handle: u64, pcs: [u8]) -> u64 {
+    if pcs.len == 0u64 || pcs.len % 8u64 != 0u64 || pcs.len > LIVE_PCS * 8u64 { return 0u64 }
+    if handle == 0u64 {
+        let counts = LiveCounts.new()
+        counts.merge(pcs)
+        return match std.hot.try_box_new_shared(move counts) {
+            .Ok(h) => h
+            .Err(_) => 0u64
+        }
+    }
+    let .Some(counts) = std.hot.try_box_take<LiveCounts>(handle) else { return 0u64 }
+    counts.merge(pcs)
+    let _ = std.hot.try_box_put(handle, move counts)
+    handle
+}
+
+@export("bloodx86_profile_finish")
+pub fn export_profile_finish(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(counts) = std.hot.try_box_into_inner<LiveCounts>(handle) else { return 0u64 }
+    counts.write(mut out)
+}

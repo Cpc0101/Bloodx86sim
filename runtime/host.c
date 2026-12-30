@@ -1,8 +1,10 @@
 #define _GNU_SOURCE
-#include "internal.h"
+#include "loader.h"
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -24,14 +26,15 @@ int bx_execute(struct bx_process *p) {
         if (bx_schedule(p)) return p->task->status;
         int signal_status = bx_signals(p);
         if (signal_status >= 0) return signal_status;
-        bool sample = profile->samples && profile->used < BX_MAX_SAMPLES &&
+        bool sample = profile->samples && !profile->failed &&
             (profile->shards || !p->gateway || cpu->pc < p->gateway);
         unsigned blocks = sample ? 1 : 128;
         if (p->task->debugger) {
             int code = bx_debug_before(p, &blocks);
             if (code >= 0) return code;
         }
-        if (sample) profile->samples[profile->used++] = cpu->pc;
+        if (sample && (profile->used < BX_MAX_SAMPLES || bx_profile_merge(profile)))
+            profile->samples[profile->used++] = cpu->pc;
         uint64_t start = 0;
         if (p->task->sampler) {
             if (blocks > 32) blocks = 32;
@@ -42,6 +45,7 @@ int bx_execute(struct bx_process *p) {
         if (cpu->exit_reason == BX_HALT) return cpu->x[0] & 255;
         if (cpu->exit_reason == BX_SVC) {
             int code = bx_svc(p);
+            if (code == BX_REPLACE) code = bx_init_group(p, 0);
             if (code == BX_UNWIND && p->callbacks == p->unwind) continue;
             if (code != -1) return code;
             continue;
@@ -53,11 +57,17 @@ int bx_execute(struct bx_process *p) {
             continue;
         }
         if (bx_exception(p)) continue;
+        if (p->origin && bx_env(p->origin->env, "BLOODX86SIM_BACKTRACE")) bx_guest_dump(p);
         if (cpu->exit_reason == BX_FAULT && cpu->exit_imm < p->stack &&
             p->stack - cpu->exit_imm <= BX_DARWIN_PAGE)
             fputs("blood arm64host: guest stack overflow\n", stderr);
         fprintf(stderr, "blood arm64host: pc=0x%" PRIx64 " reason=%" PRIu64
                 " detail=0x%" PRIx64 "\n", cpu->pc, cpu->exit_reason, cpu->exit_imm);
+        // The CLI retains its generic memory-fault status (139), while
+        // waitpid inside the guest sees Darwin's SIGBUS versus SIGSEGV.
+        p->task->fatal_signal = cpu->exit_reason == BX_FAULT ? bx_memory_signal(p, cpu->exit_imm) :
+                                cpu->exit_reason == BX_BRK ? 5 :
+                                cpu->exit_reason == BX_UNIMPL ? 4 : 0;
         if (cpu->exit_reason == BX_FAULT) return 139;
         if (cpu->exit_reason == BX_BRK) return 133;
         if (cpu->exit_reason == BX_UNIMPL) return 132;
@@ -66,7 +76,7 @@ int bx_execute(struct bx_process *p) {
 }
 
 static int run(struct bx_process *p, char **envp, const struct stat *st, const uint8_t *raw,
-               uint64_t text) {
+               uint64_t text, int (*ready)(void *), void *context) {
     p->engine = bloodx86_engine_create(16 << 20, 14, 0);
     if (!p->engine) return 126;
     if (!bx_env(envp, "BLOODX86SIM_NO_FMA") && __builtin_cpu_supports("avx") &&
@@ -103,7 +113,16 @@ static int run(struct bx_process *p, char **envp, const struct stat *st, const u
     int code = 126;
     if (bx_task_begin(p, &prof) == 0) {
         const char *debugger = bx_env(envp, "BLOODX86SIM_GDB");
-        code = (bx_sampler_open(p, envp, raw) || bx_jit_init(p, envp)) ? 126 : bx_init_group(p, 0);
+        if (bx_bundle_begin(p, envp, output) || bx_container_begin(p, envp)) {
+            fputs("blood arm64host: invalid, unsafe or oversized app resources or profile conflict\n", stderr);
+            bx_profile_discard(&prof);
+            return bx_task_end(p, 126);
+        }
+        code = (bx_frame_begin(p, envp) ||
+                bx_sampler_open(p, envp) || bx_jit_init(p, envp) ||
+                bx_family_begin(p, envp))
+               ? 126 : bx_init_group(p, 0);
+        if (code < 0 && ready) code = bx_ready(p, ready, context);
         if (code < 0 && debugger) code = bx_debug(p, debugger);
         if (code < 0) code = bx_execute(p);
         code = bx_finish(p, code);
@@ -112,7 +131,7 @@ static int run(struct bx_process *p, char **envp, const struct stat *st, const u
     if (bx_env(envp, "BLOODX86SIM_STATS")) bx_stats(p);
     // Constructors or the main program may have opened additional images.
     if (bx_image_path_conflict(p, output)) {
-        free(prof.samples);
+        bx_profile_discard(&prof);
         fputs("blood arm64host: profile would overwrite a loaded image\n", stderr);
         return 126;
     }
@@ -146,6 +165,11 @@ static int compat(const char *library, int argc, char **argv, char **envp, char 
 
 int a64_host_main(int argc, char **argv, char **envp, char **apple,
                   const struct bx_darwin_api *api) {
+    return bloodx86_arm64host_run(argc, argv, envp, apple, api, NULL, NULL);
+}
+
+int bloodx86_arm64host_run(int argc, char **argv, char **envp, char **apple,
+                         const struct bx_darwin_api *api, int (*ready)(void *), void *context) {
     if (argc < 1 || !argv || (api && api->version != 1)) return 127;
     const char *path = bx_env(envp, "X86SIM_A64_EXE");
     int first = path ? 0 : 1;
@@ -155,6 +179,19 @@ int a64_host_main(int argc, char **argv, char **envp, char **apple,
     struct bx_process p = {.api = api};
     struct stat st;
     int fd = bx_open_image(&p, path);
+    // In nonroot mode mldr can pass the Linux spelling of an executable
+    // outside the prefix. Resolve it through Darling's SystemRoot mount
+    // only on an actual namespace miss, never for a denied or manual open.
+    char mounted[PATH_MAX];
+    int *darwin_error = fd < 0 && api && !first && api->error ? api->error() : NULL;
+    if (darwin_error && *darwin_error == ENOENT &&
+        path[0] == '/' && strncmp(path, "/Volumes/SystemRoot/", 20)) {
+        int n = snprintf(mounted, sizeof mounted, "/Volumes/SystemRoot%s", path);
+        if (n > 0 && (size_t)n < sizeof mounted) {
+            path = mounted;
+            fd = bx_open_image(&p, path);
+        }
+    }
     uint8_t *raw = bx_read_image(fd, &st);
     if (fd >= 0) close(fd);
     if (!raw) {
@@ -167,17 +204,24 @@ int a64_host_main(int argc, char **argv, char **envp, char **apple,
     if (bloodx86_macho_info(raw, st.st_size, &info) != 1) {
         fputs("blood arm64host: invalid ARM64 executable\n", stderr);
     } else if (info.dependencies && api && bx_env(envp, "BLOODX86SIM_COMPAT_JIT")) {
+        if (ready) {
+            fputs("blood arm64host: host callback requires native execution\n", stderr);
+            blood_thread_leave();
+            goto unmap;
+        }
         blood_thread_leave();
         free(raw);
         return compat(bx_env(envp, "BLOODX86SIM_COMPAT_JIT"), argc, argv, envp, apple, api);
     } else {
+        const struct bx_origin origin = {raw, &st, &info, envp, path};
+        p.origin = &origin;
         int mapped = bx_map_image(&p, raw, &st, &info, path, envp);
         if (mapped == -2) {
             fputs("blood arm64host: image needs dyld and a compatible Simulator Runtime\n", stderr);
-        } else if (mapped || bx_stack(&p, argc - first, argv + first, envp, path)) {
+        } else if (mapped || bx_stack(&p, argc - first, argv + first, envp, path, true)) {
             fputs("blood arm64host: invalid address space or argument vector\n", stderr);
         } else {
-            result = run(&p, envp, &st, raw, info.text);
+            result = run(&p, envp, &st, raw, info.text, ready, context);
         }
     }
     if (p.engine) bloodx86_engine_destroy(p.engine);

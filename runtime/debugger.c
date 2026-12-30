@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "internal.h"
+#include "diagnostics.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <poll.h>
@@ -359,6 +360,49 @@ static bool resume(struct debugger *g, char *q) {
     return true;
 }
 
+// Stream GDB console output in bounded hex packets so the total report
+// need not fit in memory. In ack mode retain each packet until accepted.
+static ssize_t console_write(void *cookie, const char *src, size_t len) {
+    struct debugger *g = cookie;
+    char data[PACKET + 1];
+    data[0] = 'O';
+    for (size_t i = 0; i < len;) {
+        size_t n = len - i;
+        if (n > (PACKET-1)/2) n = (PACKET-1)/2;
+        encode(data+1, src+i, n);
+        int ack;
+        do {
+            if (reply(g, data)) return 0;
+            ack = g->noack ? '+' : byte(g->fd);
+        } while (ack == '-');
+        if (ack != '+') return 0;
+        i += n;
+    }
+    return len;
+}
+
+static int monitor(struct debugger *g, const char *request) {
+    char command[16];
+    size_t n = strlen(request)/2;
+    if (n >= sizeof command || !decode(command, request, n) || memchr(command, 0, n))
+        return reply(g, "E01");
+    command[n] = 0;
+    struct bx_process *p = find(g, g->selected);
+    if (!p) return reply(g, "E01");
+    FILE *f = fopencookie(g, "w", (cookie_io_functions_t){.write = console_write});
+    if (!f) return reply(g, "E01");
+    int unknown = 0;
+    if (!strcmp(command, "gbt")) bx_guest_stacks(p, f);
+    else if (!strcmp(command, "images")) bx_guest_images(p, f);
+    else if (!strcmp(command, "help"))
+        fputs("gbt     Guest registers and stack traces for all live threads\n"
+              "images  Guest Mach-O load addresses and paths\n", f);
+    else unknown = 1;
+    int failed = ferror(f);
+    if (fclose(f) || failed) return -1;
+    return reply(g, unknown ? "E01" : "OK");
+}
+
 enum { RESUMED = -1, DETACHED = -2 };
 #define STARTS(s, str) (!strncmp((s), str, sizeof(str)-1))
 
@@ -374,6 +418,8 @@ static int session(struct debugger *g) {
             g->noack = true;
         } else if (STARTS(q, "qXfer:features:read:target.xml:")) {
             rc = describe(g, q + sizeof("qXfer:features:read:target.xml:")-1);
+        } else if (STARTS(q, "qRcmd,")) {
+            rc = monitor(g, q + sizeof("qRcmd,")-1);
         } else if (!strcmp(q, "qAttached")) rc = reply(g, "1");
         else if (!strcmp(q, "qC")) {
             snprintf(data, sizeof data, "QC%x", tid(g->process));

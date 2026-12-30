@@ -5,7 +5,7 @@ import shutil
 import tempfile
 import unittest
 
-from standalone import HOST, GUEST, link, run
+from standalone import HOST, GUEST, link, run, system_stub
 
 
 @unittest.skipUnless(shutil.which("ld64.lld"), "requires LLVM Darwin linker")
@@ -24,7 +24,7 @@ class MessageSend(unittest.TestCase):
             ret
         """, "-dylib", "-install_name", "@rpath/libobjc.A.dylib", "-fixup_chains")
         image = link(self.tmp, "message", GUEST / "message.c", "-fixup_chains",
-                     "-rpath", "@executable_path", str(library))
+                     "-rpath", "@executable_path", str(library), str(system_stub(self.tmp, ["usleep"])))
         self.assertEqual(run(HOST, image).returncode, 99)
         opts = (HOST, "--objc-cache", "high16", "--stats")
         fast = run(*opts, image)
@@ -34,6 +34,9 @@ class MessageSend(unittest.TestCase):
             full = run(*opts, "--compilers", n, image, "cases")
             self.assertEqual(full.returncode, 0, full.stderr)
             self.assertEqual(json.loads(full.stderr)["parallel_batches"], 0)
+            resumed = run(*opts, "--compilers", n, "--trim-idle-ms", "1", image, "cases", "wait")
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            self.assertEqual(json.loads(resumed.stderr)["idle_trims"], 1)
 
     def test_missing_or_invalid_layout(self):
         image = link(self.tmp, "plain", "mov x0,#0\nret")

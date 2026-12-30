@@ -17,6 +17,14 @@ pub fn export_dylib_info(raw: [u8], mut info: MachOInfo) -> i32 {
     1i32
 }
 
+// On success return the required number of 16-byte records, writing only
+// complete records that fit. Each points at a checked name in raw.
+@export("bloodx86_image_imports")
+pub fn export_image_imports(raw: [u8], mut requests: [u8]) -> i32 {
+    try { a64_core.image_imports(raw, mut requests)?.to_u32().to_i32() }
+    catch { _ => -1i32 }
+}
+
 // The symbol index and all addresses are process-local guest values. On
 // error the caller discards the unpublished window and its page descriptors.
 @export("bloodx86_image_link")

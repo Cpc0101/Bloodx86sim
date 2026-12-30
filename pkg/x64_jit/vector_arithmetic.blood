@@ -5,11 +5,14 @@ fn vector_arithmetic_supported(i: a64_core.DecodedInsn) -> bool {
     if i.op == .NeonShiftImm {
         if op == 28u8 { return i.shift == 32u8 }
         if op == 20u8 { return true }
-        return op <= 10u8 && i.shift >= 16u8
+        return op <= 14u8
     }
-    if i.op == .NeonMath { return op == 18u8 || op == 16u8 }
+    if i.op == .NeonMath {
+        return (op <= 7u8 && op != 3u8) ||
+            (op >= 12u8 && op <= 18u8) || (op >= 20u8 && op <= 23u8)
+    }
     if i.op == .NeonLong {
-        return op <= 3u8 || op == 8u8 || op == 10u8 || op == 12u8
+        return op <= 13u8
     }
     i.op == .NeonMul8H
 }
@@ -69,6 +72,18 @@ fn multiply_lanes(mut a: Asm, size: u8) {
 }
 
 fn emit_neon_math(mut a: Asm, i: a64_core.DecodedInsn) {
+    if i.op == .NeonMath && i.ra == 22u8 {
+        emit_vector_multiply(mut a, i)
+        return
+    }
+    if i.op == .NeonMath && (i.ra == 1u8 || i.ra == 5u8) {
+        emit_saturating_add(mut a, i, false)
+        return
+    }
+    if i.op == .NeonMath && i.ra != 16u8 && i.ra != 18u8 {
+        emit_vector_comparison(mut a, i)
+        return
+    }
     let u = (i.raw & 0x20000000u32) != 0u32
     let q = i.is_64 && (i.raw & 0x10000000u32) == 0u32
     load_vector(mut a, XMM0, i.rn, q)
@@ -82,58 +97,37 @@ fn emit_neon_math(mut a: Asm, i: a64_core.DecodedInsn) {
     store_vector(mut a, XMM0, i.rd, q)
 }
 
-fn signed_products(mut a: Asm, i: a64_core.DecodedInsn) {
-    // PMULDQ requires SSE4.1. Keep both 64-bit products in scratch
-    // registers until all source lanes (possibly aliasing Rd) are read.
-    for part in 0..2u64 {
-        let offset = (if i.is_64 { 8u8 } else { 0u8 }) + part.to_u8() * 4u8
-        a.mov_rm32(RAX, RDI, lane_address(i.rn, offset))
-        a.mov_rm32(RCX, RDI, lane_address(i.rm, offset))
-        emit_extend(mut a, RAX, 6u8)
-        emit_extend(mut a, RCX, 6u8)
-        a.imul_rr(RAX, RCX, true)
-        if i.ra != 12u8 {
-            a.mov_rm64(RCX, RDI, lane_address(i.rd, part.to_u8() * 8u8))
-            if i.ra == 10u8 { a.neg_r(RAX, true) }
-            a.add_rr(RAX, RCX, true)
-        }
-        if part == 0u64 { a.mov_rr64(RDX, RAX) }
-    }
-    a.mov_mr64(RDI, lane_address(i.rd, 0u8), RDX)
-    a.mov_mr64(RDI, lane_address(i.rd, 8u8), RAX)
-}
-
 fn emit_vector_long(mut a: Asm, i: a64_core.DecodedInsn) {
     let signed = (i.raw & 0x20000000u32) == 0u32
     let op = i.ra
     let size = i.shift
-    if op >= 8u8 && size == 2u8 && signed {
-        signed_products(mut a, i)
+    if op == 4u8 || op == 6u8 {
+        emit_high_half(mut a, i)
+        return
+    }
+    if op == 9u8 || op == 11u8 || op == 13u8 {
+        emit_vector_multiply(mut a, i)
         return
     }
     let wide_n = op == 1u8 || op == 3u8
     if wide_n { load_vector(mut a, XMM0, i.rn, true) }
     else { load_part(mut a, XMM0, i.rn, i.is_64) }
     load_part(mut a, XMM1, i.rm, i.is_64)
-    if op <= 3u8 {
+    if op == 5u8 || op == 7u8 {
+        // The signed difference of two extended lanes always fits.
+        widen(mut a, XMM0, size, signed)
+        widen(mut a, XMM1, size, signed)
+        a.simd_rr(0xf9u8 + size, XMM0, XMM1)
+        sign_lanes(mut a, size + 1u8)
+        a.simd_rr(0xefu8, XMM0, XMM2)
+        a.simd_rr(0xf9u8 + size, XMM0, XMM2)
+        if op == 5u8 { accumulate(mut a, i.rd, size + 1u8, false, true) }
+    } else if op <= 3u8 {
         if !wide_n { widen(mut a, XMM0, size, signed) }
         widen(mut a, XMM1, size, signed)
         a.simd_rr(if op < 2u8 { add_lanes(size + 1u8) } else { 0xf9u8 + size }, XMM0, XMM1)
     } else {
-        if size == 0u8 {
-            widen(mut a, XMM0, size, signed)
-            widen(mut a, XMM1, size, signed)
-            a.simd_rr(0xd5u8, XMM0, XMM1)
-        } else if size == 1u8 {
-            a.simd_rr(0x6fu8, XMM2, XMM0)
-            a.simd_rr(0xd5u8, XMM0, XMM1)
-            a.simd_rr(if signed { 0xe5u8 } else { 0xe4u8 }, XMM2, XMM1)
-            a.simd_rr(0x61u8, XMM0, XMM2)
-        } else {
-            shuffle_words(mut a, XMM0, XMM0, 0x50u8)
-            shuffle_words(mut a, XMM1, XMM1, 0x50u8)
-            a.simd_rr(0xf4u8, XMM0, XMM1)
-        }
+        multiply_wide(mut a, size, signed)
         if op != 12u8 { accumulate(mut a, i.rd, size + 1u8, op == 10u8, true) }
     }
     store_vector(mut a, XMM0, i.rd, true)
@@ -182,25 +176,12 @@ fn emit_vector_shift(mut a: Asm, i: a64_core.DecodedInsn) {
     let q = i.is_64 && (i.raw & 0x10000000u32) == 0u32
     let opcode = 0x70u8 + size
     load_vector(mut a, XMM0, i.rn, q)
-    if op <= 6u8 {
-        if (op & 4u8) != 0u8 {
-            // Round by adding the highest discarded bit after shifting.
-            a.simd_rr(0x6fu8, XMM1, XMM0)
-            shift_vector(mut a, XMM1, opcode, 6u8, i.shift - amount)
-            shift_vector(mut a, XMM1, opcode, 2u8, i.shift - 1u8)
-        }
-        if !u && size == 3u8 {
-            // SSE2 lacks PSRAQ. Replicate each signed top dword into
-            // its pair to make a sign mask for the vacated bits.
-            shuffle_words(mut a, XMM2, XMM0, 0xf5u8)
-            shift_vector(mut a, XMM2, 0x72u8, 4u8, 31u8)
-            shift_vector(mut a, XMM2, opcode, 6u8, 64u8 - amount)
-            shift_vector(mut a, XMM0, opcode, 2u8, amount)
-            a.simd_rr(0xebu8, XMM0, XMM2)
-        } else {
-            shift_vector(mut a, XMM0, opcode, if u { 2u8 } else { 4u8 }, amount)
-        }
-        if (op & 4u8) != 0u8 { a.simd_rr(add_lanes(size), XMM0, XMM1) }
+    if op == 12u8 || op == 14u8 {
+        emit_saturating_left(mut a, i, size, u, q)
+    } else if size == 0u8 {
+        emit_byte_shift(mut a, i, u, q)
+    } else if op <= 6u8 {
+        shift_right_wide(mut a, size, amount, u, (op & 4u8) != 0u8)
         if (op & 2u8) != 0u8 { accumulate(mut a, i.rd, size, false, q) }
     } else {
         let left = op == 10u8

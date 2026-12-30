@@ -86,14 +86,25 @@ static int objc_cache(struct bx_process *p, const char *layout) {
         leaf = leaf ? leaf+1 : path;
         if (strcmp(leaf, "libobjc.A.dylib") && strcmp(leaf, "libobjcMsgSend.dylib")) continue;
         uint64_t pc = bx_lookup(p->loader, im, "_objc_msgSend", false);
-        if (pc && bx_access(p, pc, 4, BX_X) && bloodx86_engine_install_objc(p->engine, pc) == 1)
+        if (pc && bx_access(p, pc, 4, BX_X) && bloodx86_engine_install_objc(p->engine, pc) == 1) {
+            p->task->idle.objc_pc = pc;
             return 0;
+        }
     }
     fputs("blood arm64host: executable libobjc _objc_msgSend export not found\n", stderr);
     return -1;
 }
 
 int bx_jit_init(struct bx_process *p, char **envp) {
+    const char *idle = bx_env(envp, "BLOODX86SIM_TRIM_IDLE_MS");
+    if (idle) {
+        unsigned long ms = strtoul(idle, NULL, 10);
+        if (!ms || ms > 86400000 || idle[strspn(idle, "0123456789")]) {
+            fputs("blood arm64host: expected --trim-idle-ms in 1..86400000\n", stderr);
+            return -1;
+        }
+        p->task->idle.interval = ms * 1000000;
+    }
     const char *objc = bx_env(envp, "BLOODX86SIM_OBJC_CACHE");
     if (objc && objc_cache(p, objc)) return -1;
     const char *n = bx_env(envp, "BLOODX86SIM_COMPILERS");
@@ -133,7 +144,27 @@ fail:
     return -1;
 }
 
+// Called under the task gate, never while a parallel native batch holds a
+// borrowed code pointer. A compiler worker may still own a private ticket;
+// the engine advances its generation before dropping the code pages.
+void bx_jit_trim(struct bx_process *p) {
+    struct bx_idle *idle = &p->task->idle;
+    idle->deadline = UINT64_MAX; // re-arm only after actual guest execution
+    x64_jit_EngineMemory before, after;
+    int measured = bloodx86_engine_memory(p->engine, &before);
+    if (!bloodx86_engine_trim_idle(p->engine)) return;
+    ++idle->trims;
+    idle->restore_objc = idle->objc_pc != 0;
+    if (measured == 1 && bloodx86_engine_memory(p->engine, &after) == 1) {
+        ++idle->measured;
+        uint64_t warm = before.slab_resident + before.dispatch_resident;
+        uint64_t cold = after.slab_resident + after.dispatch_resident;
+        if (warm > cold) idle->reclaimed += warm - cold;
+    }
+}
+
 void bx_jit_close(struct bx_process *p) {
+    p->idle = p->task->idle;
     struct bx_jit *j = p->task->jit;
     if (!j) return;
     pthread_mutex_lock(&j->lock);
@@ -205,6 +236,15 @@ static uint64_t batch(struct bx_process *p, struct bx_jit *j, unsigned blocks) {
 }
 
 uint64_t bx_jit_dispatch(struct bx_process *p, unsigned blocks) {
+    struct bx_idle *idle = &p->task->idle;
+    if (idle->interval) {
+        idle->deadline = 0;
+        if (idle->restore_objc) {
+            if (!bx_access(p, idle->objc_pc, 4, BX_X) ||
+                bloodx86_engine_install_objc(p->engine, idle->objc_pc) != 1) return 0;
+            idle->restore_objc = false;
+        }
+    }
     struct bx_jit *j = p->task->jit;
     if (!j || !blocks)
         return bloodx86_engine_run_vcpu(p->engine, &p->cpu, &p->local, p->ram, p->size,

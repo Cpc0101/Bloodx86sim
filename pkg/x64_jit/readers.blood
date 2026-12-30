@@ -31,7 +31,7 @@ fn JitEngine.view(e: JitEngine) -> NativeView {
     }
 }
 
-fn NativeView.chain(v: NativeView, entry: u64, budget: u64, page_table: u64, fpcr: u32) -> ChainContext {
+fn NativeView.chain(v: NativeView, entry: u64, budget: u64, page_table: u64, local: a64_core.CpuLocal, serial: u64) -> ChainContext {
     let first = if entry < v.jit_begin || entry >= v.jit_end { 1u64 } else { 0u64 }
     ChainContext {
         dispatch: v.dispatch
@@ -42,12 +42,31 @@ fn NativeView.chain(v: NativeView, entry: u64, budget: u64, page_table: u64, fpc
         aot_hits: first
         last_aot: first
         page_table
-        fp_capabilities: if fpcr == 0u32 { v.fp } else { 0u64 }
+        fp_capabilities: if (local.fpcr & 0x01000000u32) == 0u32 { v.fp } else { 0u64 }
         saved_mxcsr: 0u32
-        guest_mxcsr: 0x1f80u32
+        // ARM encodes round-up then round-down, the reverse of SSE.
+        guest_mxcsr: 0x1f80u32 | ((local.fpcr >> 8u32) & 0x4000u32) | ((local.fpcr >> 10u32) & 0x2000u32)
         exceptions: 0u32
         scratch: 0u32
+        address: local.address
+        width: local.width
+        expected: local.expected
+        expected_hi: local.expected_hi
+        serial
+        cx16: 0u64
+        fpcr: local.fpcr.to_u64()
+        fpsr: local.fpsr.to_u64()
+        host_fp: v.fp
     }
+}
+
+fn ChainContext.resume(c: ChainContext, mut local: a64_core.CpuLocal) {
+    local.fpcr = c.fpcr.to_u32()
+    local.fpsr = c.fpsr.to_u32() | mxcsr_flags(c.exceptions)
+    local.address = c.address
+    local.width = c.width
+    local.expected = c.expected
+    local.expected_hi = c.expected_hi
 }
 
 @export("bloodx86_engine_snapshot")
@@ -84,9 +103,9 @@ pub fn export_run_snapshot(view: NativeView, mut st: a64_core.GuestState, mut lo
                 let entry = view.lookup(st.pc)
                 if entry == 0u64 { break }
                 let budget = blocks - result.blocks
-                let chain = view.chain(entry, budget, page_table, local.fpcr)
+                let chain = view.chain(entry, budget, page_table, local, 0u64)
                 let _ = JitExec.enter(entry, mut st, mut chain)
-                local.fpsr = local.fpsr | mxcsr_flags(chain.exceptions)
+                chain.resume(mut local)
                 let count = budget - chain.remaining
                 result.blocks = result.blocks + count
                 result.aot = result.aot + chain.aot_hits

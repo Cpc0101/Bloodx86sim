@@ -175,7 +175,11 @@ fn simctl_list(args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.Std
         if kind != "devices" {
             let entries = Vec.new<std.json.Value>()
             if !as_json { write_line("== Runtimes ==") }
-            for row in move catalog_rows(catalog, "runtimes") {
+            let cmd = backend_command()
+            cmd.args.push("device")
+            cmd.args.push("runtimes")
+            let installed = capture_query(move cmd)
+            for row in move sim_ctl.merge_runtimes(catalog_rows(catalog, "runtimes"), installed) {
                 let id = sim_ctl.json_string(row, "identifier")
                 if !sim_ctl.matches_filter(row, id, filters) { continue }
                 if !as_json {

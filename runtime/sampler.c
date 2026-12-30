@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "loader.h"
+#include "diagnostics.h"
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -26,7 +27,6 @@ struct stream {
 
 struct bx_sampler {
     FILE *file;
-    const uint8_t *main_image;
     uint64_t interval, frame[FRAMES];
     unsigned hash[TABLE], nframes;
     unsigned active[BX_THREADS], nstreams, used;
@@ -35,7 +35,7 @@ struct bx_sampler {
     bool truncated;
 };
 
-int bx_sampler_open(struct bx_process *p, char **env, const uint8_t *main_image) {
+int bx_sampler_open(struct bx_process *p, char **env) {
     const char *path = bx_env(env, "BLOODX86SIM_PROFILER");
     if (!path) return 0;
     unsigned us = 1000;
@@ -75,7 +75,6 @@ int bx_sampler_open(struct bx_process *p, char **env, const uint8_t *main_image)
         return -1;
     }
     s->interval = (uint64_t)us * 1000;
-    s->main_image = main_image;
     p->task->sampler = s;
     return 0;
 }
@@ -95,21 +94,28 @@ static unsigned frame(struct bx_sampler *s, uint64_t pc) {
     return s->hash[i] = index;
 }
 
-static void unwind(struct bx_process *p, struct sample *entry) {
-    struct bx_sampler *s = p->task->sampler;
-    entry->stack[entry->depth++] = frame(s, p->cpu.pc);
+static unsigned stack_pcs(struct bx_process *p, uint64_t *pcs) {
+    unsigned n = 0;
+    pcs[n++] = p->cpu.pc;
     uint64_t fp = bx_strip(p->cpu.x[29]);
-    while (entry->depth < DEPTH && !(fp & 15) && fp >= p->stack &&
+    while (n < DEPTH && !(fp & 15) && fp >= p->stack && p->stack_size >= 16 &&
            fp-p->stack <= p->stack_size-16 && bx_access(p, fp, 16, BX_R)) {
         uint64_t record[2];
         memcpy(record, p->ram + fp, sizeof record);
         uint64_t lr = bx_strip(record[1]);
         if ((lr & 3) || lr < 4 || !bx_access(p, lr-4, 4, BX_X)) break;
-        entry->stack[entry->depth++] = frame(s, lr-4);
+        pcs[n++] = lr-4;
         uint64_t next = bx_strip(record[0]);
         if (next <= fp) break;
         fp = next;
     }
+    return n;
+}
+
+static void unwind(struct bx_process *p, struct sample *entry) {
+    uint64_t pcs[DEPTH];
+    entry->depth = stack_pcs(p, pcs);
+    for (unsigned i = 0; i < entry->depth; ++i) entry->stack[i] = frame(p->task->sampler, pcs[i]);
 }
 
 static uint64_t clock_ns(clockid_t id) {
@@ -197,7 +203,8 @@ static uint32_t read32(const uint8_t *p) {
 // slice still owned by a64_host_main. Do not add them to dyld exports.
 // Malformed or stripped symbol data simply leaves the public names.
 static void local_symbols(struct bx_process *p, struct index *index, const struct bx_image *im) {
-    const uint8_t *data = p->task->sampler->main_image + im->info.slice_start;
+    if (!p->origin) return;
+    const uint8_t *data = p->origin->raw + im->info.slice_start;
     size_t limit = im->info.slice_size;
     if (limit < 32) return;
     uint32_t ncmds = read32(data+16);
@@ -256,12 +263,12 @@ static const struct symbol *lookup(struct bx_process *p, struct index *index,
 
 static void names(struct bx_process *p, struct bx_sampler *s) {
     FILE *f = s->file;
-    struct index indexes[BX_IMAGES+2] = {0};
+    struct index indexes[BX_IMAGE_SLOTS] = {0};
     fputs("{\"name\":\"[frame limit]\"}", f);
     for (unsigned i = 1; i <= s->nframes; ++i) {
         uint64_t pc = s->frame[i];
         struct bx_image *im = bx_image_for_pc(p->loader, pc);
-        const struct symbol *symbol = im && im->index < BX_IMAGES+2
+        const struct symbol *symbol = im && im->index < BX_IMAGE_SLOTS
             ? lookup(p, &indexes[im->index], im, pc) : NULL;
         const char *path = im ? im->path : NULL;
         const char *base = path ? strrchr(path, '/') : NULL;
@@ -274,7 +281,7 @@ static void names(struct bx_process *p, struct bx_sampler *s) {
         if (path) { fputs(",\"file\":", f); quoted(f, path); }
         fputc('}', f);
     }
-    for (unsigned i = 0; i < BX_IMAGES+2; ++i) free(indexes[i].items);
+    for (unsigned i = 0; i < BX_IMAGE_SLOTS; ++i) free(indexes[i].items);
 }
 
 int bx_sampler_close(struct bx_process *p) {
@@ -310,4 +317,60 @@ int bx_sampler_close(struct bx_process *p) {
     free(s);
     p->task->sampler = NULL;
     return failed ? -1 : 0;
+}
+
+// Called with the task gate held on an ordinary host stack. This does
+// not install a signal handler or attempt to inspect native memory.
+void bx_guest_images(struct bx_process *p, FILE *f) {
+    const struct bx_loader *l = p->loader;
+    fputs("=== guest images\n", f);
+    for (unsigned i = 0; i < l->count && !ferror(f); ++i) {
+        const struct bx_image *im = &l->images[i];
+        fprintf(f, "  [%u] %#" PRIx64 " %s ", i, im->base,
+                im->cached ? "cache" : i ? "image" : "main");
+        quoted(f, im->path ? im->path : "?");
+        fputc('\n', f);
+    }
+}
+
+void bx_guest_stacks(struct bx_process *p, FILE *f) {
+    struct index indexes[BX_IMAGE_SLOTS] = {0};
+    fputs("=== gbt guest threads\n", f);
+    for (unsigned i = 0; i < BX_THREADS && !ferror(f); ++i) {
+        struct bx_process *thread = p->task->thread[i];
+        if (!thread || thread->finished) continue;
+        fprintf(f, "%c thread %u port %u pthread %#" PRIx64 " ", thread == p ? '*' : ' ',
+                i, thread->port, thread->tls);
+        quoted(f, thread->name);
+        fprintf(f, "\n  pc %#" PRIx64 " lr %#" PRIx64 " sp %#" PRIx64 " fp %#" PRIx64 "\n",
+                thread->cpu.pc, thread->cpu.x[30], thread->cpu.sp, thread->cpu.x[29]);
+        uint64_t pcs[DEPTH];
+        unsigned depth = stack_pcs(thread, pcs);
+        for (unsigned j = 0; j < depth; ++j) {
+            uint64_t pc = pcs[j];
+            fprintf(f, "  #%u %#" PRIx64, j, pc);
+            struct bx_image *im = bx_image_for_pc(thread->loader, pc);
+            if (im && im->index < BX_IMAGE_SLOTS) {
+                const struct symbol *symbol = lookup(thread, &indexes[im->index], im, pc);
+                fputc(' ', f);
+                quoted(f, im->path ? im->path : "?");
+                if (symbol) {
+                    fputc(' ', f);
+                    quoted(f, symbol->name);
+                }
+                fprintf(f, " + %#" PRIx64, pc - (symbol ? symbol->address : im->base));
+            }
+            fputc('\n', f);
+        }
+    }
+    for (unsigned i = 0; i < BX_IMAGE_SLOTS; ++i) free(indexes[i].items);
+}
+
+int bx_guest_dump(struct bx_process *p) {
+    FILE *f = stderr;
+    flockfile(f);
+    bx_guest_stacks(p, f);
+    int status = ferror(f) ? -1 : 0;
+    funlockfile(f);
+    return status;
 }

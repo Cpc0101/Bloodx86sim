@@ -27,7 +27,21 @@ static const char *message(unsigned err) {
     case 32: return "Broken pipe";
     case 34: return "Result too large";
     case 35: return "Resource temporarily unavailable";
+    case 38: return "Socket operation on non-socket";
+    case 39: return "Destination address required";
+    case 40: return "Message too long";
+    case 42: return "Protocol not available";
+    case 43: return "Protocol not supported";
+    case 44: return "Socket type not supported";
     case 45: return "Operation not supported";
+    case 47: return "Address family not supported by protocol family";
+    case 48: return "Address already in use";
+    case 49: return "Can't assign requested address";
+    case 51: return "Network is unreachable";
+    case 55: return "No buffer space available";
+    case 56: return "Socket is already connected";
+    case 57: return "Socket is not connected";
+    case 61: return "Connection refused";
     case 60: return "Operation timed out";
     case 78: return "Function not implemented";
     default: return "Unknown error";
@@ -139,7 +153,9 @@ static int format(struct bx_process *p, enum call nr, uint64_t *out) {
     case BX___sprintf_chk: cap = x[2]; fmt = x[3]; break;
     default: break;
     }
+    if (nr == BX_vfprintf && stream < 0) return bx_errno(p, out, 9);
     int n = bx_format_args(p, stream, fmt, dst, cap, bx_strip(args));
+    if (n == -2) { *out = UINT64_MAX; return -1; }
     if (n < 0) return 139;
     if (nr == BX___sprintf_chk && (uint64_t)n >= cap) return 134;
     *out = n;
@@ -208,33 +224,17 @@ int bx_posix_call(struct bx_process *p, enum call nr, uint64_t *out) {
         break;
     case BX_memset_pattern4: case BX_memset_pattern8: case BX_memset_pattern16: {
         size_t width = nr == BX_memset_pattern4 ? 4 : nr == BX_memset_pattern8 ? 8 : 16;
-        uint8_t bytes[16];
+        if (!n) break;
         if (!bx_access(p, b, width, BX_R) || !bx_access(p, a, n, BX_W)) return 139;
-        memcpy(bytes, p->ram + b, width);
-        for (uint64_t i = 0; i < n; ++i) p->ram[a + i] = bytes[i % width];
-        break;
-    }
-    case BX_setbuf: case BX_setvbuf: case BX_fileno: {
-        int stream = bx_stream(p, a);
-        if (!stream && a != p->gateway + BX_DARWIN_PAGE + 32) return bx_errno(p, out, 9);
-        if (nr == BX_fileno) { *out = stream; break; }
-        int mode = nr == BX_setbuf ? (b ? 0 : 2) : (int)n;
-        if (mode < 0 || mode > 2) return bx_errno(p, out, 22);
-        if (mode) p->task->flush_stdio |= 1u << stream;
-        else p->task->flush_stdio &= ~(1u << stream);
-        break;
-    }
-    case BX_fputs: case BX_fputc: {
-        int stream = bx_stream(p, b);
-        if (!stream || (p->task->closed_stdio & (1u << stream))) return bx_errno(p, out, 9);
-        FILE *file = stream == 1 ? stdout : stderr;
-        if (nr == BX_fputc) *out = (uint32_t)fputc((int)x[0], file);
-        else {
-            s = bx_string(p, a, SIZE_MAX);
-            if (!s) return 139;
-            *out = (uint32_t)fputs(s, file);
+        // The input can be inside the output. Seed a complete pattern
+        // before doubling, leaving only the final copy potentially short.
+        size_t filled = n < width ? n : width;
+        memmove(p->ram + a, p->ram + b, filled);
+        while (filled < n) {
+            size_t take = n - filled < filled ? n - filled : filled;
+            memcpy(p->ram + a + filled, p->ram + a, take);
+            filled += take;
         }
-        if (p->task->flush_stdio & (1u << stream)) fflush(file);
         break;
     }
     case BX_perror: {
@@ -242,7 +242,14 @@ int bx_posix_call(struct bx_process *p, enum call nr, uint64_t *out) {
         memcpy(&err, p->ram + p->tls + 128, 4);
         s = a ? bx_string(p, a, SIZE_MAX) : "";
         if (!s) return 139;
-        if (!(p->task->closed_stdio & 4)) fprintf(stderr, "%s%s%s\n", s, *s ? ": " : "", message(err));
+        uint64_t sent;
+        if (*s) {
+            bx_stream_write(p, 2, s, strlen(s), &sent);
+            bx_stream_write(p, 2, ": ", 2, &sent);
+        }
+        const char *what = message(err);
+        bx_stream_write(p, 2, what, strlen(what), &sent);
+        bx_stream_write(p, 2, "\n", 1, &sent);
         break;
     }
     case BX_strerror: case BX_strerror_r:
@@ -292,7 +299,7 @@ int bx_posix_call(struct bx_process *p, enum call nr, uint64_t *out) {
         return bx_libc_call(p, nr == BX_malloc_zone_malloc ? BX_malloc :
                             nr == BX_malloc_zone_calloc ? BX_calloc :
                             nr == BX_malloc_zone_free ? BX_free : BX_malloc_size, out);
-    case BX_abort: return 134;
+    case BX_abort: return bx_abort_signal(p, out);
     default: return 132;
     }
     return -1;

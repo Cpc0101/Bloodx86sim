@@ -127,6 +127,10 @@ fn control_subcommand(sub: str) -> bool {
 
 fn backend(sub: str) needs { std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
     let action = std.sys.Env.arg(1u64) ?? ""
+    if sub == "runtime" && (action == "import" || action == "inspect" || action == "add") {
+        simctl(cli_args(0u64))
+        return
+    }
     if sub == "simctl" || (sub == "xcrun" && action == "simctl") {
         simctl(cli_args(if sub == "simctl" { 1u64 } else { 2u64 }))
         return

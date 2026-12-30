@@ -98,7 +98,7 @@ static int catalog(struct bx_cache *c, const uint8_t *raw, size_t size,
 }
 
 static int open_part(struct bx_process *p, const char *path, const uint8_t *uuid, uint64_t delta) {
-    int fd = bx_open_image(p, path);
+    int fd = bx_open_cache_file(p, path);
     struct stat st;
     int result = -1;
     if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||

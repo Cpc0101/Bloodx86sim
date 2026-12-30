@@ -1,0 +1,162 @@
+namespace x64_jit
+
+// All helpers use SSE2. Inputs in XMM0 and XMM1 remain intact while
+// computing a comparison mask in XMM2. XMM3..5 and RAX are scratch.
+fn splat_dword(mut a: Asm, dst: u8, value: u64) {
+    a.mov_ri64(RAX, value)
+    a.simd_rr(0x6eu8, dst, RAX)
+    shuffle_words(mut a, dst, dst, 0u8)
+}
+
+fn invert_lanes(mut a: Asm, x: u8) {
+    a.simd_rr(0x76u8, XMM5, XMM5)
+    a.simd_rr(0xefu8, x, XMM5)
+}
+
+fn equal_lanes(mut a: Asm, size: u8) {
+    a.simd_rr(0x6fu8, XMM2, XMM0)
+    if size == 3u8 {
+        a.simd_rr(0x76u8, XMM2, XMM1)
+        shuffle_words(mut a, XMM3, XMM2, 0xb1u8)
+        a.simd_rr(0xdbu8, XMM2, XMM3)
+    } else {
+        a.simd_rr(0x74u8 + size, XMM2, XMM1)
+    }
+}
+
+fn greater_lanes(mut a: Asm, x: u8, y: u8, size: u8, unsigned: bool) {
+    a.simd_rr(0x6fu8, XMM2, x)
+    let right = y
+    if unsigned || size == 3u8 {
+        // Bias unsigned fields by toggling each sign bit. For a signed
+        // 64-bit comparison only the low dword is unsigned.
+        let sign = if size == 0u8 { 0x80808080u64 } else if size == 1u8 { 0x80008000u64 }
+            else { 0x80000000u64 }
+        splat_dword(mut a, XMM5, sign)
+        if !unsigned { shift_vector(mut a, XMM5, 0x73u8, 2u8, 32u8) }
+        a.simd_rr(0x6fu8, XMM3, y)
+        a.simd_rr(0xefu8, XMM2, XMM5)
+        a.simd_rr(0xefu8, XMM3, XMM5)
+        right = XMM3
+    }
+    if size == 3u8 {
+        // (high > high') || (high == high' && low > low')
+        a.simd_rr(0x6fu8, XMM4, XMM2)
+        a.simd_rr(0x76u8, XMM4, right)
+        a.simd_rr(0x66u8, XMM2, right)
+        shuffle_words(mut a, XMM4, XMM4, 0xf5u8)
+        shuffle_words(mut a, XMM3, XMM2, 0xa0u8)
+        shuffle_words(mut a, XMM2, XMM2, 0xf5u8)
+        a.simd_rr(0xdbu8, XMM3, XMM4)
+        a.simd_rr(0xebu8, XMM2, XMM3)
+    } else {
+        a.simd_rr(0x64u8 + size, XMM2, right)
+    }
+}
+
+fn vector_extreme(mut a: Asm, size: u8, unsigned: bool, maximum: bool) {
+    if unsigned && size == 0u8 {
+        a.simd_rr(if maximum { 0xdeu8 } else { 0xdau8 }, XMM0, XMM1)
+    } else if !unsigned && size == 1u8 {
+        a.simd_rr(if maximum { 0xeeu8 } else { 0xeau8 }, XMM0, XMM1)
+    } else {
+        if maximum { greater_lanes(mut a, XMM0, XMM1, size, unsigned) }
+        else { greater_lanes(mut a, XMM1, XMM0, size, unsigned) }
+        a.simd_rr(0xefu8, XMM0, XMM1)
+        a.simd_rr(0xdbu8, XMM0, XMM2)
+        a.simd_rr(0xefu8, XMM0, XMM1)
+    }
+}
+
+fn pair_inputs(mut a: Asm, size: u8, full: bool) {
+    a.simd_rr(0x6fu8, XMM3, XMM0)
+    a.simd_rr(0x6fu8, XMM4, XMM1)
+    unzip(mut a, size, false)
+    a.simd_rr(0x6fu8, XMM5, XMM0)
+    a.simd_rr(0x6fu8, XMM0, XMM3)
+    a.simd_rr(0x6fu8, XMM1, XMM4)
+    unzip(mut a, size, true)
+    if full {
+        a.simd_rr(0x6fu8, XMM1, XMM0)
+        a.simd_rr(0x6fu8, XMM0, XMM5)
+    } else {
+        shuffle_words(mut a, XMM1, XMM0, 0x88u8)
+        shuffle_words(mut a, XMM0, XMM5, 0x88u8)
+    }
+}
+
+fn half_lanes(mut a: Asm, size: u8, unsigned: bool, op: u8) {
+    if unsigned && op == 2u8 && size < 2u8 {
+        a.simd_rr(if size == 0u8 { 0xe0u8 } else { 0xe3u8 }, XMM0, XMM1)
+        return
+    }
+    // Shifting operands first avoids overflow. Correct the low bit for
+    // carry (A & B), rounded carry (A | B), or borrow (~A & B).
+    let sub = op == 4u8
+    let code = if sub { 0xf8u8 + size } else { add_lanes(size) }
+    a.simd_rr(0x6fu8, XMM2, XMM0)
+    a.simd_rr(if sub { 0xdfu8 } else if op == 2u8 { 0xebu8 } else { 0xdbu8 }, XMM2, XMM1)
+    let one = if size == 0u8 { 0x01010101u64 } else if size == 1u8 { 0x00010001u64 } else { 1u64 }
+    splat_dword(mut a, XMM3, one)
+    a.simd_rr(0xdbu8, XMM2, XMM3)
+    if size == 0u8 { splat_dword(mut a, XMM3, 0x7f7f7f7fu64) }
+    for j in 0..2u64 {
+        let x = j.to_u8()
+        if size != 0u8 {
+            shift_vector(mut a, x, 0x70u8 + size, if unsigned { 2u8 } else { 4u8 }, 1u8)
+        } else {
+            if !unsigned {
+                a.simd_rr(0x6fu8, XMM4, XMM3)
+                a.simd_rr(0xdfu8, XMM4, x)
+            }
+            shift_vector(mut a, x, 0x71u8, 2u8, 1u8)
+            a.simd_rr(0xdbu8, x, XMM3)
+            if !unsigned { a.simd_rr(0xebu8, x, XMM4) }
+        }
+    }
+    a.simd_rr(code, XMM0, XMM1)
+    a.simd_rr(code, XMM0, XMM2)
+}
+
+fn emit_vector_comparison(mut a: Asm, i: a64_core.DecodedInsn) {
+    let unsigned = (i.raw & 0x20000000u32) != 0u32
+    let q = i.is_64 && (i.raw & 0x10000000u32) == 0u32
+    let op = if i.op == .NeonCmeq { 17u8 } else if i.op == .NeonCmgt { 6u8 } else { i.ra }
+    let size = i.shift
+    load_vector(mut a, XMM0, i.rn, q)
+    load_vector(mut a, XMM1, i.rm, q)
+    if op >= 20u8 { pair_inputs(mut a, size, q) }
+    if op <= 4u8 {
+        half_lanes(mut a, size, unsigned, op)
+    } else if op == 17u8 {
+        if !unsigned {
+            a.simd_rr(0xdbu8, XMM0, XMM1)
+            a.simd_rr(0xefu8, XMM1, XMM1)
+        }
+        equal_lanes(mut a, size)
+        if !unsigned { invert_lanes(mut a, XMM2) }
+        store_vector(mut a, XMM2, i.rd, q)
+        return
+    } else if op == 6u8 || op == 7u8 {
+        if op == 6u8 { greater_lanes(mut a, XMM0, XMM1, size, unsigned) }
+        else {
+            greater_lanes(mut a, XMM1, XMM0, size, unsigned)
+            invert_lanes(mut a, XMM2)
+        }
+        store_vector(mut a, XMM2, i.rd, q)
+        return
+    } else if op == 14u8 || op == 15u8 {
+        // Absolute difference uses the original comparison, even when
+        // the mathematical difference overflows a signed lane.
+        greater_lanes(mut a, XMM1, XMM0, size, unsigned)
+        a.simd_rr(0xf8u8 + size, XMM0, XMM1)
+        a.simd_rr(0xefu8, XMM0, XMM2)
+        a.simd_rr(0xf8u8 + size, XMM0, XMM2)
+        if op == 15u8 { accumulate(mut a, i.rd, size, false, q) }
+    } else if op == 23u8 {
+        a.simd_rr(add_lanes(size), XMM0, XMM1)
+    } else {
+        vector_extreme(mut a, size, unsigned, (op & 1u8) == 0u8)
+    }
+    store_vector(mut a, XMM0, i.rd, q)
+}

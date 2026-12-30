@@ -106,7 +106,7 @@ fn cmd_shard() needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio }
 
 // Keep the Python orchestration next to the installed binary. The worker
 // locates this same CLI and delegates each bounded translation to Blood.
-fn cmd_catalog_worker() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn cmd_catalog_worker() needs { std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let script = try {
         std.path.join(std.path.parent(std.sys.Fs.read_link("/proc/self/exe")?)?, "dyld_aot.py")
     } catch {
@@ -118,5 +118,6 @@ fn cmd_catalog_worker() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sy
     }
     let cmd = std.sys.command("python3")
     cmd.args.push(script)
-    run_command(move cmd, 2u64)
+    append_args(mut cmd, cli_args(2u64), 0u64)
+    dispatch(cmd)
 }

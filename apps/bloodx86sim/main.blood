@@ -56,7 +56,7 @@ fn write_line(s: str) needs { std.sys.Stdio } {
 
 fn cmd_info() needs { std.sys.Stdio } {
     write_line("Bloodx86sim v0.1.0 -- Ultra-Fast, Low-Memory ARM64 Apple Simulator Engine in Blood")
-    write_line("  Codegen version : 0x00010006 (100% PIC x86-64, zero absolute host pointers)")
+    write_line("  Codegen version : ${x64_jit.CODEGEN_VERSION} (PIC x86-64)")
     write_line("  GuestState size : 896 bytes (128-byte aligned, C ABI compatible)")
     write_line("  Execution tiers : Tier-2 Shared .baot AOT -> Tier-0 Cold Interp -> Tier-1 x86-64 JIT")
     write_line("  Memory defenses : MAP_NORESERVE slab, 256 KiB trimmable FastDispatch, MADV_DONTNEED, KSM, Jetsam")
@@ -81,10 +81,13 @@ fn cmd_pool(ram_gb: u64) needs { std.sys.Stdio } {
     write_line("  Max concurrent iPhones          : ${cap}")
 }
 
-fn cmd_check() needs { std.sys.Stdio, std.sys.Fs } {
+fn cmd_check() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     write_line("Bloodx86sim Host Readiness Check:")
+    let app = std.sys.Env.var("BX_APP") ?? ""
     let has_darling = (std.sys.Fs.exists("/usr/local/bin/darling") ?? false) || (std.sys.Fs.exists("/usr/bin/darling") ?? false)
-    let has_mtlvk = std.sys.Fs.exists("/usr/local/bin/mtlvk") ?? false
+        || (app != "" && (std.sys.Fs.exists("${app}/darling/bin/darling") ?? false))
+    let has_mtlvk = (std.sys.Fs.exists("/usr/local/bin/mtlvk") ?? false)
+        || (app != "" && (std.sys.Fs.exists("${app}/linux/mtlvk/target/release/mtlvk") ?? false))
     let has_ksm = std.sys.Fs.exists("/sys/kernel/mm/ksm/run") ?? false
     let has_vulkan = std.sys.Fs.exists("/usr/share/vulkan/icd.d") ?? false
     write_line("  [ok]   Bloodx86sim native x86-64 JIT & AOT engine")
@@ -175,9 +178,16 @@ fn cmd_bench() needs { std.sys.Stdio, std.sys.Fs, x64_jit.LinuxVm, x64_jit.JitEx
     write_line("   Code emitted : ${eng.stats.code_bytes_used} bytes (committed slab: ${eng.stats.slab_committed_bytes} bytes)")
 
     // 3. Memory trim benchmark
-    let freed = eng.trim_idle()
-    write_line("3) Idle Memory Trim (MADV_DONTNEED on FastDispatch + unused slab tail):")
-    write_line("   Reclaimed VA : ${freed / 1024u64} KiB returned to Linux kernel")
+    let before = eng.memory()
+    let advised = eng.trim_idle()
+    write_line("3) Idle Memory Trim (MADV_DONTNEED on FastDispatch + private code):")
+    write_line("   Advised      : ${advised / 1024u64} KiB")
+    if before is .Some(warm) {
+        if eng.memory() is .Some(idle) {
+            write_line("   Dispatch RSS : ${warm.dispatch_resident / 1024u64} -> ${idle.dispatch_resident / 1024u64} KiB (mincore)")
+            write_line("   Code RSS     : ${warm.slab_resident / 1024u64} -> ${idle.slab_resident / 1024u64} KiB (mincore)")
+        }
+    }
     print_proc_memory("post-JIT")
     eng.destroy()
 
@@ -323,7 +333,7 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
     let sub = std.sys.Env.arg(0u64) ?? "info"
     if control_subcommand(sub) {
         provide { std.sys.ProcSys } { backend(sub) }
-    } else if sub == "exec" {
+    } else if sub == "exec" || (sub == "check" && (std.sys.Env.arg(1u64) ?? "") == "--darling") {
         let host = try {
             std.path.join(std.path.parent(std.sys.Fs.read_link("/proc/self/exe")?)?, "arm64host")
         } catch {
@@ -333,7 +343,24 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
                 return
             }
         }
-        run_command(std.sys.command(host), 1u64)
+        let cmd = std.sys.command(host)
+        if sub == "check" { cmd.args.push("--check-darling") }
+        append_args(mut cmd, cli_args(if sub == "check" { 2u64 } else { 1u64 }), 0u64)
+        provide { std.sys.ProcSys } { dispatch(cmd) }
+    } else if sub == "app" {
+        let helper = try {
+            std.path.join(std.path.parent(std.sys.Fs.read_link("/proc/self/exe")?)?, "app_control.py")
+        } catch {
+            _ => {
+                write_line("cannot locate app_control.py alongside bloodx86sim")
+                std.sys.Process.exit(127u8)
+                return
+            }
+        }
+        let cmd = std.sys.command("python3")
+        cmd.args.push(helper)
+        append_args(mut cmd, cli_args(1u64), 0u64)
+        provide { std.sys.ProcSys } { dispatch(cmd) }
     } else if sub == "coverage" {
         cmd_coverage()
     } else if sub == "frame" {
@@ -389,7 +416,7 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
             return
         }
         if act == "cache" || act == "catalog" {
-            cmd_catalog_worker()
+            provide { std.sys.ProcSys } { cmd_catalog_worker() }
             return
         }
         if act == "shard" {
@@ -418,8 +445,12 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         }
     } else {
         write_line("bloodx86sim COMMAND [ARGS...]")
-        write_line("  info | check [--json] | bench | plan [DEVICE] [--json] | boot [--exec] DEVICE")
-        write_line("  exec FILE [ARGS...] | run-macho [--demo|FILE] [--profile FILE.live | --aot FILE.baot]")
+        write_line("  info | check [--darling] [--json] | bench | plan [DEVICE] [--json] | boot [--exec] DEVICE")
+        write_line("  exec [--darling PREFIX] [--runtime-root DIR] [--load-dylib LIB] [--app] FILE [ARGS...]")
+        write_line("  app build -o BUNDLE.app|TESTS.xctest SOURCE... [--resources DIR]")
+        write_line("  app capture|tree|serve|mcp BUNDLE.app [ARGS...] | app test TESTS.xctest [--host BUNDLE.app]")
+        write_line("  run-macho [--demo|FILE] [--profile FILE.live | --aot FILE.baot]")
+        write_line("  runtime inspect PATH | runtime import PATH [--data X86SIM_DATA] [--no-build-cache]")
         write_line("  aot build|inspect|images|maintain|cache|catalog|version [ARGS...]")
         write_line("  simctl help | xcrun simctl ... | device | runtime | firmware | limits | pool [RAM_GB|ACTION]")
         write_line("  dev | xcodebuild | xctest | xcresulttool | coverage | ax | inspect | net | flow | walk")

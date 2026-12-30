@@ -1,5 +1,171 @@
 namespace x64_jit
 
+const CHAIN_ADDRESS: i32 = 88i32
+const CHAIN_WIDTH: i32 = 96i32
+const CHAIN_EXPECTED: i32 = 104i32
+const CHAIN_HIGH: i32 = 112i32
+const CHAIN_SERIAL: i32 = 120i32
+const CHAIN_CX16: i32 = 128i32
+
+fn clear_reservation(mut a: Asm) {
+    a.mov_rm64(RCX, RSP, 0i32)
+    a.mov_mi64(RCX, CHAIN_WIDTH, 0i32)
+}
+
+// A shared AOT mapping may be opened on an older CPU. Probe CPUID.1:ECX
+// once per native chain that actually uses CMPXCHG16B. It also requires
+// 16-byte *host* alignment in addition to the guest alignment checks.
+fn guard_cx16(mut a: Asm, pc: u64) {
+    a.mov_rm64(RAX, RSI, CHAIN_CX16)
+    a.test_rr(RAX, RAX, true)
+    let cached = a.jcc_rel32(CC_NE, 0i32)
+    a.mov_rm64(RAX, RDI, a64_core.OFF_MEM_BASE)
+    a.and_ri(RAX, 15i32, false)
+    let misaligned = a.jcc_rel32(CC_NE, 0i32)
+    a.push(RBX)
+    a.mov_ri64(RAX, 1u64)
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0xa2u8) // cpuid
+    a.pop(RBX)
+    a.and_ri(RCX, 8192i32, false)
+    let present = a.jcc_rel32(CC_NE, 0i32)
+    a.patch_rel32(misaligned, a.pos())
+    emit_exit_const(mut a, pc, NEEDS_GUEST_MEMORY, 0u64)
+    a.patch_rel32(present, a.pos())
+    a.mov_mi64(RSI, CHAIN_CX16, 1i32)
+    a.patch_rel32(cached, a.pos())
+}
+
+// CMPXCHG8B/16B uses EDX:EAX or RDX:RAX as the expected value and
+// ECX:EBX or RCX:RBX as its replacement. The address is [rbp + 0].
+fn locked_pair(mut a: Asm, wide: bool) {
+    a.buf.push_byte(0xf0u8)
+    if wide { a.buf.push_byte(0x48u8) }
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0xc7u8)
+    a.buf.push_byte(0x4du8)
+    a.buf.push_byte(0u8)
+}
+
+fn pair_address(mut a: Asm, addr: u8) {
+    a.push(RBX)
+    a.push(RBP)
+    a.mov_rr64(RBP, RSI)
+    a.add_rr(RBP, addr, true)
+}
+
+fn emit_pair_update(mut a: Asm, i: a64_core.DecodedInsn, pc: u64, completed: u64) {
+    emit_load_x(mut a, RAX, i.rn, true)
+    checked_address(mut a, pc, 2i32 << i.shift.to_i32(), completed, i.data_prot(), true)
+    pair_address(mut a, RAX)
+    if i.op == .Casp {
+        emit_load_x(mut a, RAX, i.rm, false)
+        emit_load_x(mut a, RDX, i.rm + 1u8, false)
+        emit_load_x(mut a, RBX, i.rd, false)
+        emit_load_x(mut a, RCX, i.rd + 1u8, false)
+        locked_pair(mut a, i.is_64)
+        emit_store_x(mut a, i.rm, RAX, false, i.is_64)
+        emit_store_x(mut a, i.rm + 1u8, RDX, false, i.is_64)
+    } else {
+        // A speculative pair of loads is only a guess. CMPXCHG16B
+        // validates both halves and supplies an atomic value on retry.
+        a.mov_rm64(RAX, RBP, 0i32)
+        a.mov_rm64(RDX, RBP, 8i32)
+        let retry = a.pos()
+        emit_load_x(mut a, RBX, i.rd, false)
+        emit_load_x(mut a, RCX, i.rm, false)
+        if i.ra == 1u8 {
+            a.not_r(RBX, true)
+            a.not_r(RCX, true)
+            a.and_rr(RBX, RAX, true)
+            a.and_rr(RCX, RDX, true)
+        } else if i.ra == 3u8 {
+            a.or_rr(RBX, RAX, true)
+            a.or_rr(RCX, RDX, true)
+        }
+        locked_pair(mut a, true)
+        let again = a.jcc_rel32(CC_NE, 0i32)
+        a.patch_rel32(again, retry)
+        emit_store_x(mut a, i.rd, RAX, false, true)
+        emit_store_x(mut a, i.rm, RDX, false, true)
+    }
+    a.pop(RBP)
+    a.pop(RBX)
+    clear_reservation(mut a)
+}
+
+fn emit_exclusive(mut a: Asm, i: a64_core.DecodedInsn, pc: u64, completed: u64) {
+    let pair = i.mem_pair()
+    let width = (if pair { 2i32 } else { 1i32 }) << i.shift.to_i32()
+    emit_load_x(mut a, RAX, i.rn, true)
+    checked_address(mut a, pc, width, completed, i.data_prot(), true)
+    a.mov_rm64(RCX, RSP, 0i32)
+    if i.op == .Ldxr || i.op == .Ldxp {
+        a.mov_mr64(RCX, CHAIN_ADDRESS, RAX)
+        a.mov_mi64(RCX, CHAIN_WIDTH, width)
+        a.load_sib(RDX, RSI, RAX, 0i32, if pair { 3u8 } else { i.shift })
+        if pair && !i.is_64 {
+            a.mov_rr32(RAX, RDX)
+            a.shift_ri(5u8, RDX, 32u8, true)
+            a.mov_mr64(RCX, CHAIN_EXPECTED, RAX)
+            a.mov_mr64(RCX, CHAIN_HIGH, RDX)
+            emit_store_x(mut a, i.rd, RAX, false, false)
+            emit_store_x(mut a, i.ra, RDX, false, false)
+        } else {
+            a.mov_mr64(RCX, CHAIN_EXPECTED, RDX)
+            emit_store_x(mut a, i.rd, RDX, false, i.is_64)
+            if pair {
+                a.load_sib(RDX, RSI, RAX, 8i32, 3u8)
+                a.mov_mr64(RCX, CHAIN_HIGH, RDX)
+                emit_store_x(mut a, i.ra, RDX, false, true)
+            } else { a.mov_mi64(RCX, CHAIN_HIGH, 0i32) }
+        }
+        if (i.raw & 0x8000u32) != 0u32 { a.mfence() }
+        return
+    }
+
+    // Every non-faulting STXR consumes the reservation, including a
+    // mismatched address or width. CMPXCHG also checks for a host write
+    // between two exclusive dispatches. LOCK supplies release ordering.
+    a.mov_rr64(RDX, RAX)
+    a.mov_rm64(RAX, RCX, CHAIN_WIDTH)
+    a.mov_mi64(RCX, CHAIN_WIDTH, 0i32)
+    a.cmp_ri(RAX, width, true)
+    let wrong_size = a.jcc_rel32(CC_NE, 0i32)
+    a.mov_rm64(RAX, RCX, CHAIN_ADDRESS)
+    a.cmp_rr(RAX, RDX, true)
+    let wrong_address = a.jcc_rel32(CC_NE, 0i32)
+    let wrong_high = 0u64
+    if pair {
+        pair_address(mut a, RDX)
+        a.mov_rm64(RAX, RCX, CHAIN_EXPECTED)
+        a.mov_rm64(RDX, RCX, CHAIN_HIGH)
+        emit_load_x(mut a, RBX, i.rd, false)
+        emit_load_x(mut a, RCX, i.ra, false)
+        locked_pair(mut a, i.is_64)
+        a.pop(RBP)
+        a.pop(RBX)
+    } else {
+        if width == 8i32 {
+            a.mov_rm64(RAX, RCX, CHAIN_HIGH)
+            a.test_rr(RAX, RAX, true)
+            wrong_high = a.jcc_rel32(CC_NE, 0i32)
+        }
+        a.mov_rm64(RAX, RCX, CHAIN_EXPECTED)
+        emit_load_x(mut a, RCX, i.rd, false)
+        locked_op(mut a, i.shift, 0xb0u8)
+    }
+    a.setcc(CC_NE, RAX)
+    a.and_ri(RAX, 1i32, false)
+    let done = a.jmp_rel32(0i32)
+    a.patch_rel32(wrong_size, a.pos())
+    a.patch_rel32(wrong_address, a.pos())
+    if wrong_high != 0u64 { a.patch_rel32(wrong_high, a.pos()) }
+    a.mov_ri64(RAX, 1u64)
+    a.patch_rel32(done, a.pos())
+    emit_store_x(mut a, i.rm, RAX, false, false)
+}
+
 // All memory forms here address [rsi+rdx] and use RCX as the register
 // operand. Prefix order is LOCK, operand-size, REX.W, opcode, ModRM, SIB.
 fn locked_op(mut a: Asm, size: u8, opcode: u8) {

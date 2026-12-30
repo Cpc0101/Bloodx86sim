@@ -211,7 +211,23 @@ else:
         for args in [("simctl", "runtime", "list", "-j"), ("runtime", "installed", "--json")]:
             result = self.invoke(*args, check=True)
             self.assertEqual(json.loads(result.stdout), {"runtimes": self.catalog["runtimes"]})
-        self.assertEqual(self.invoke("simctl", "runtime", "add", "a.dmg").returncode, 2)
+        self.assertEqual(self.invoke("simctl", "runtime", "add").returncode, 2)
+        self.assertEqual(self.invoke("simctl", "runtime", "add", "a.dmg", "--data", self.root).returncode, 1)
+
+    def test_darling_kernel_check(self):
+        result = self.invoke("check", "--darling", "--json")
+        status = json.loads(result.stdout)
+        errors = [status["process_vm_readv_errno"], status["process_vm_writev_errno"]]
+        self.assertTrue(all(isinstance(n, int) and n >= 0 for n in errors))
+        self.assertEqual(status["supported"], not any(errors))
+        self.assertEqual(result.returncode, int(any(errors)))
+        self.assertEqual(self.invoke("check", "--darling", "--bad").returncode, 2)
+        self.assertFalse(self.calls())
+
+    def test_unverified_delete_rejected(self):
+        result = self.invoke("simctl", "delete", UDID)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.calls(), [["device", "path", UDID]])
 
     def test_tools(self):
         for args, expected in [

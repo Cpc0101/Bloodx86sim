@@ -1,0 +1,93 @@
+namespace x64_jit
+
+// The three trailing fields follow the monitor and CX16 state. Read the
+// chain through the saved pointer, since RSI may be the memory base or the
+// remaining iteration count of a fused loop.
+const CHAIN_FPCR: i32 = 136i32
+const CHAIN_FPSR: i32 = 144i32
+const CHAIN_HOST_FP: i32 = 152i32
+
+// Snapshot or reset the active block's MXCSR at the instruction boundary.
+// A chain can contain several native blocks without returning to Blood.
+fn active_exceptions(mut a: Asm, read: bool) {
+    if !a.floating { return }
+    a.buf.push_byte(0x0fu8)
+    a.buf.push_byte(0xaeu8)
+    if read {
+        emit_mem_disp(mut a, 3u8, RCX, 84i32) // STMXCSR
+        a.mov_rm32(RDX, RCX, 84i32)
+        a.or_rr(RAX, RDX, false)
+    } else {
+        emit_mem_disp(mut a, 2u8, RCX, 76i32) // LDMXCSR
+    }
+}
+
+@overflow(wrap)
+fn emit_system_register(mut a: Asm, i: a64_core.DecodedInsn) {
+    let sys = i.raw & 0xffdfffe0u32
+    if (i.raw & 0x00200000u32) != 0u32 {
+        match sys {
+            0xd51b0020u32 => { a.mov_ri64(RAX, 0x8444c004u64) }
+            0xd51b00e0u32 => { a.mov_ri64(RAX, 4u64) }
+            0xd51be000u32 => { a.mov_ri64(RAX, 1000000000u64) }
+            0xd51b4400u32 => {
+                a.mov_rm64(RCX, RSP, 0i32)
+                a.mov_rm32(RAX, RCX, CHAIN_FPCR)
+            }
+            0xd51b4420u32 => {
+                // Mirror mxcsr_flags, including the saturation bit from
+                // integer NEON and previously stored guest status bits.
+                a.mov_rm64(RCX, RSP, 0i32)
+                a.mov_rm32(RAX, RCX, 80i32)
+                active_exceptions(mut a, true)
+                a.mov_rr32(RDX, RAX)
+                a.shift_ri(5u8, RDX, 1u8, false)
+                a.and_ri(RDX, 30i32, false)
+                a.and_ri(RAX, 0x08000001i32, false)
+                a.or_rr(RAX, RDX, false)
+                a.mov_rm32(RDX, RCX, CHAIN_FPSR)
+                a.or_rr(RAX, RDX, false)
+            }
+            _ => { a.mov_rm32(RAX, RDI, a64_core.OFF_NZCV) }
+        }
+        emit_store_x(mut a, i.rd, RAX, false, true)
+    } else {
+        emit_load_x(mut a, RAX, i.rd, false)
+        match sys {
+            0xd51b4400u32 => {
+                a.mov_rm64(RCX, RSP, 0i32)
+                a.and_ri(RAX, 0x07c80000i32, false)
+                a.mov_mr64(RCX, CHAIN_FPCR, RAX)
+                a.mov_rr32(RDX, RAX)
+                a.shift_ri(5u8, RDX, 8u8, false)
+                a.and_ri(RDX, 0x4000i32, false)
+                a.shift_ri(5u8, RAX, 10u8, false)
+                a.and_ri(RAX, 0x2000i32, false)
+                a.or_rr(RAX, RDX, false)
+                a.or_ri(RAX, 0x1f80i32, false)
+                a.buf.push_byte(0x89u8) // update only guest_mxcsr, not exceptions
+                emit_mem_disp(mut a, RAX, RCX, 76i32)
+                // Flush-to-zero for 32/64-bit operations needs ARM IDC
+                // handling. Keep that mode on the precise path.
+                a.mov_rm32(RAX, RCX, CHAIN_FPCR)
+                a.mov_rm64(RDX, RCX, CHAIN_HOST_FP)
+                a.and_ri(RAX, 0x01000000i32, false)
+                let enabled = a.jcc_rel32(CC_E, 0i32)
+                a.mov_ri64(RDX, 0u64)
+                a.patch_rel32(enabled, a.pos())
+                a.mov_mr64(RCX, 64i32, RDX)
+            }
+            0xd51b4420u32 => {
+                a.mov_rm64(RCX, RSP, 0i32)
+                a.and_ri(RAX, 0xf800009fu32.to_i32(), false)
+                a.mov_mr64(RCX, CHAIN_FPSR, RAX)
+                a.mov_mi64(RCX, 80i32, 0i32) // exceptions and scratch
+                active_exceptions(mut a, false)
+            }
+            _ => {
+                a.and_ri(RAX, 0xf0000000u32.to_i32(), false)
+                a.mov_mr64(RDI, a64_core.OFF_NZCV, RAX)
+            }
+        }
+    }
+}

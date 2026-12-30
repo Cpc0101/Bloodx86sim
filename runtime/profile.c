@@ -20,11 +20,13 @@ void bx_stats(struct bx_process *p) {
         ",\"chained\":%" PRIu64 ",\"code_bytes\":%" PRIu64
         ",\"shards\":%" PRIu64 ",\"shards_rejected\":%" PRIu64 ",\"shard_bytes\":%" PRIu64
         ",\"submitted\":%" PRIu64 ",\"published\":%" PRIu64
-        ",\"parallel_batches\":%" PRIu64 ",\"parallel_blocks\":%" PRIu64 "}\n",
+        ",\"parallel_batches\":%" PRIu64 ",\"parallel_blocks\":%" PRIu64
+        ",\"idle_trims\":%" PRIu64 ",\"measured_trims\":%" PRIu64 ",\"reclaimed_bytes\":%" PRIu64 "}\n",
         p->cpu.insn_count, stats.jit_compiles, stats.aot_hits, stats.jit_hits,
         stats.interp_blocks, stats.chained_blocks, stats.code_bytes_used,
         catalog.mapped, catalog.rejected, catalog.bytes,
-        p->metrics.submitted, p->metrics.published, p->metrics.batches, p->metrics.parallel);
+        p->metrics.submitted, p->metrics.published, p->metrics.batches, p->metrics.parallel,
+        p->idle.trims, p->idle.measured, p->idle.reclaimed);
 }
 
 static int replace_profile(const struct bx_profile *prof) {
@@ -66,10 +68,36 @@ int bx_profile_open(struct bx_profile *prof, const char *path, uint64_t key,
     return 0;
 }
 
-int bx_profile_close(struct bx_profile *prof) {
-    int rc = 0;
-    if (prof->used > 1) rc = replace_profile(prof);
+bool bx_profile_merge(struct bx_profile *prof) {
+    uint64_t counts = bloodx86_profile_merge(prof->counts, (uint8_t *)(prof->samples + 1),
+                                            (prof->used - 1) * sizeof(uint64_t));
+    if (!counts) {
+        prof->failed = true;
+        return false;
+    }
+    prof->counts = counts;
+    prof->used = 1; // Keep the original key.
+    return true;
+}
+
+void bx_profile_discard(struct bx_profile *prof) {
+    if (prof->counts)
+        bloodx86_profile_finish(prof->counts, (uint8_t *)prof->samples, 0);
     free(prof->samples);
+}
+
+int bx_profile_close(struct bx_profile *prof) {
+    if (!prof->failed && prof->counts && bx_profile_merge(prof)) {
+        size_t bytes = bloodx86_profile_finish(prof->counts, (uint8_t *)(prof->samples + 1),
+                                              (BX_MAX_SAMPLES - 1) * sizeof(uint64_t));
+        prof->counts = 0;
+        prof->used = 1 + bytes / sizeof(uint64_t);
+        if (!bytes) prof->failed = true;
+    }
+    int rc = 0;
+    if (prof->failed) { errno = EIO; rc = -1; }
+    else if (prof->used > 1) rc = replace_profile(prof);
+    bx_profile_discard(prof);
     return rc;
 }
 

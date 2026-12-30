@@ -8,7 +8,7 @@ pub fn macho_key(raw: [u8]) -> u64 {
 // .live is a little-endian cache key followed by the observed u64 PCs.
 // Reuse matching compiled blocks, dropping PCs absent from this profile.
 pub fn maintain_macho(raw: [u8], trace: [u8], old: [u8]) -> (std.bytes.Bytes, u64) fails { a64_core.MachOError, x64_jit.AotError } {
-    if trace.len < 16u64 || trace.len > 1048576u64 || trace.len % 8u64 != 0u64 {
+    if trace.len < 16u64 || trace.len > x64_jit.LIVE_LIMIT || trace.len % 8u64 != 0u64 {
         fail x64_jit.AotError.KeyMismatch
     }
     let img = a64_core.parse_macho64(raw)?

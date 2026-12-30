@@ -5,6 +5,7 @@ installation. No upstream runtime, CPU backend, or Apple SDK is loaded.
 """
 import os
 import re
+import struct
 import sys
 from pathlib import Path
 import subprocess
@@ -28,6 +29,12 @@ class Upstream(unittest.TestCase):
         self.assertEqual(result.returncode, code, (result.stdout[-1024:], result.stderr[-1024:]))
         return result.stdout
 
+    def test_decmpfs(self):
+        output = self.guest("decmpfs", "/tmp")
+        self.assertEqual(output.count(b", ok\n"), 8)
+        self.assertIn(b"decmpfs: 0 failed", output)
+        self.assertIn(b"flag kept no", output)
+
     def test_hello(self):
         out = self.guest("hello", "one", "two", code=7)
         self.assertIn(b"hello from arm64: x86sim 42 -1234567890123 3.250 argc=3", out)
@@ -39,7 +46,7 @@ class Upstream(unittest.TestCase):
         self.assertEqual(self.guest("fused").count(b" fused\n"), 6)
 
     def test_bit_exact(self):
-        for name in ("fp16x", "qrshl"):
+        for name in ("fp16x", "qrshl", "dualbind"):
             with self.subTest(name=name):
                 self.assertEqual(self.guest(name), (GUEST / (name + ".expected")).read_bytes())
 
@@ -60,6 +67,28 @@ class Upstream(unittest.TestCase):
         self.assertNotIn(b"FAIL", jump)
         self.assertIn(b"20000 times\nsigjmp ok", jump)
 
+    def test_child_processes(self):
+        settings = {"BLOODX86SIM_CHILDREN": "1"}
+        result = self.guest("sigpause", "20", settings=settings)
+        self.assertIn(b"20 rounds, 0 hung, 0 with another status", result)
+        signals = self.guest("usr1dfl", settings=settings)
+        self.assertEqual(signals.count(b"ok  "), 4)
+        self.assertIn(b"status 0x1e", signals)
+        self.assertIn(b"status 0x700", signals)
+        memory = self.guest("oolfree", settings=settings)
+        self.assertNotIn(b"BAD", memory)
+        self.assertEqual(memory.count(b"0 of 32 neighbours lost"), 2)
+        self.assertIn(b"0 of 6 processes died or hung", memory)
+        stress = self.guest("forkstress", "12", "4", settings=settings)
+        self.assertEqual(stress.strip(), b"forkstress: 12 forks, 0 hung")
+
+    def test_interrupted_calls(self):
+        result = self.guest("sigblock", "2", settings={"BLOODX86SIM_CHILDREN": "2"}, timeout=90)
+        self.assertEqual(result.count(b"without the handler"), 19)
+        self.assertIn(b"19200 of 19200", result)
+        self.assertNotIn(b"BAD", result)
+        self.assertIn(b"sigblock: 0 calls differ", result)
+
     def test_thread_lifetime(self):
         self.assertIn(b"PASS", self.guest("smallstack"))
         self.assertNotIn(b"SURVIVED", self.guest("stackovf", code=139))
@@ -69,6 +98,11 @@ class Upstream(unittest.TestCase):
             with self.subTest(platform=platform):
                 self.assertIn(b"hits 48000 (want 48000) iallus 240",
                               self.guest("icstress-" + platform))
+
+    def test_kernel_parity(self):
+        out = self.guest("kparity", settings={"BLOODX86SIM_CHILDREN": "2"})
+        self.assertNotIn(b"BAD", out)
+        self.assertEqual(out.count(b"ok  "), 16)
 
     def test_mach_suspension(self):
         self.assertIn(b"0 stalls, 0 errors", self.guest("suspstress", "0.5", "3", "3000", "3"))
@@ -95,6 +129,11 @@ class Upstream(unittest.TestCase):
         self.assertIn(b"0 wrong results: ok", self.guest("codefill", "1024"))
         self.assertIn(b"memshare: ok", self.guest("memshare"))
         self.assertIn(b"ringshare: ok", self.guest("ringshare"))
+        # The upstream second phase expects stale address-only translations
+        # at startup. Blood keys AOT by image and never persists anonymous
+        # code, so the new function must return 11 immediately.
+        self.assertIn(b"icreach: seeded, 10", self.guest("icreach", "seed"))
+        self.assertIn(b"icreach: before 11:", self.guest("icreach", code=2))
 
     def test_ipc(self):
         self.assertIn(b"oolprobe: 0 failed", self.guest("oolprobe"))
@@ -111,11 +150,37 @@ class Upstream(unittest.TestCase):
         self.assertEqual(timers.count(b"(want 0.300)"), 10)
 
     def test_message_ownership(self):
+        late = self.guest("machlate")
+        self.assertRegex(late, rb"machlate: ok \(50 late events checked\)")
         for mode in ("knote", "own"):
             with self.subTest(mode=mode):
                 messages = self.guest("machdup", "1", "4", mode, "64")
                 self.assertIn(b"machdup: ok", messages)
                 self.assertIn(b"0 twice, 0 lost, 0 sends refused", messages)
+
+    def test_filesystem(self):
+        for name, count in (("rootvol", 15), ("setattrprobe", 4)):
+            with self.subTest(name=name):
+                output = self.guest(name)
+                self.assertNotIn(b"BAD", output)
+                self.assertEqual(output.count(b"ok  "), count)
+
+    def test_cache_path(self):
+        from guest.cache import cache_fixture
+        # This probe checks image headers and never calls Objective-C.
+        with tempfile.TemporaryDirectory() as directory:
+            cache, _ = cache_fixture(directory)
+            name = "/usr/lib/libobjc.A.dylib"
+            raw = bytearray(cache.read_bytes())
+            struct.pack_into("<I", raw, 640 + 24, 850)
+            struct.pack_into("32s", raw, 850, name.encode())
+            cache.write_bytes(raw)
+            out = self.guest("cachepath", settings={"BLOODX86SIM_DYLD_CACHE": str(cache),
+                                                     "BLOODX86SIM_LOAD_DYLIB": name})
+        self.assertIn(b"path " + os.fsencode(cache), out)
+        self.assertIn(b"uuid 01010101-0101-0101-0101-010101010101", out)
+        self.assertIn(b"range 0x180000000 + 0x18000", out)
+        self.assertTrue(out.endswith(b"cachepath: ok\n"))
 
     def test_raw_svc(self):
         from guest.cache import cache_fixture

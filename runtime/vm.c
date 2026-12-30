@@ -28,7 +28,9 @@ int bx_map_image(struct bx_process *p, const uint8_t *raw, const struct stat *st
         info->span > (UINT64_C(1) << 30) || (info->text & (BX_PAGE - 1)))
         return -1;
     p->gateway = round_page(info->text + info->span) + BX_DARWIN_PAGE;
-    p->heap = bx_env(env, "BLOODX86SIM_DYLD_CACHE") ? BX_CACHE_TOP : bx_library_end(p);
+    // Reserve the same sparse window with or without a dyld cache. An
+    // explicit guest address is always an offset here, never a Linux VA.
+    p->heap = BX_CACHE_TOP;
     p->heap_end = p->heap + BX_HEAP;
     // An unmapped guard separates each lazy guest TLS and stack region.
     p->stack = p->heap_end + (uint64_t)BX_THREADS * BX_THREAD_STRIDE + BX_DARWIN_PAGE;
@@ -55,8 +57,9 @@ void bx_unmap(struct bx_process *p) {
     p->ram = p->pages = NULL;
 }
 
-// Anonymous memory lives entirely inside the reserved heap. File mappings
-// and Mach entries use the same heap with separately tracked page references.
+// First-fit allocations and aliases belong to the heap. Fixed anonymous
+// allocations can also occupy free space above the dynamic loader. Keep
+// them out of every cache mapping, hole, stack and pending dylib slot.
 int bx_vm_trap(struct bx_process *p, uint64_t nr, const uint64_t *args, uint64_t *ret) {
     uint64_t addr = bx_strip(args[0]);
     if (args[1] == 0 || args[1] > BX_HEAP) return 22;
@@ -84,15 +87,24 @@ int bx_vm_trap(struct bx_process *p, uint64_t nr, const uint64_t *args, uint64_t
             if (free_len < size) return 12;
         }
     }
-    if (addr < p->heap || addr >= p->heap_end || size > p->heap_end - addr ||
-        (addr & (BX_DARWIN_PAGE - 1))) return 22;
+    if ((addr & (BX_DARWIN_PAGE - 1)) || addr >= p->heap_end || size > p->heap_end - addr)
+        return 22;
+    bool fixed = addr < p->heap;
+    if (fixed) {
+        const struct bx_cache *cache = &p->loader->cache;
+        if (addr < bx_library_end(p) || size > p->heap - addr ||
+            (addr < cache->end && addr + size > cache->start)) return 22;
+    }
+    uint64_t replaced = 0;
     bool executable = false, alias = false;
     for (uint64_t i = addr / BX_PAGE; i < (addr + size) / BX_PAGE; ++i) {
         if (p->pages[i] & BX_MANAGED) return 13;
+        if (fixed && p->pages[i]) replaced += BX_PAGE;
         if (p->pages[i] & BX_X) executable = true;
         if (p->pages[i] & BX_ALIAS) alias = true;
         if (nr == 74 && (p->pages[i] & BX_NOWRITE) && (prot & BX_W)) return 13;
     }
+    if (fixed && nr == 197 && size - replaced > BX_HEAP - p->task->fixed_bytes) return 12;
     // Invalidate translated code before any previously executable location
     // can be modified, discarded, or reused at the same guest address.
     if (nr == 75) {
@@ -113,6 +125,7 @@ int bx_vm_trap(struct bx_process *p, uint64_t nr, const uint64_t *args, uint64_t
         if (alias ? bx_share_reset(p, addr, size) : madvise(p->ram + addr, size, MADV_DONTNEED))
             return 12;
         map_pages(p, addr, size, nr == 73 ? 0 : (BX_PRESENT | prot));
+        if (fixed) p->task->fixed_bytes = p->task->fixed_bytes - replaced + (nr == 73 ? 0 : size);
     }
     *ret = nr == 197 ? addr : 0;
     return 0;
@@ -149,7 +162,7 @@ static int push_string(struct bx_process *p, const char *s, uint64_t *slot) {
     return 0;
 }
 
-int bx_stack(struct bx_process *p, int argc, char **argv, char **env, const char *path) {
+int bx_stack(struct bx_process *p, int argc, char **argv, char **env, const char *path, bool host_env) {
     size_t envc = 0;
     for (char **e = env; e && *e; ++e) {
         if (envc == 65536) return -1;
@@ -167,7 +180,7 @@ int bx_stack(struct bx_process *p, int argc, char **argv, char **env, const char
     *table++ = 0;
     p->cpu.x[2] = (uint8_t *)table - p->ram;
     for (char **e = env; e && *e; ++e) {
-        const char *s = guest_env(env, *e);
+        const char *s = host_env ? guest_env(env, *e) : *e;
         if (s && push_string(p, s, table++)) return -1;
     }
     *table++ = 0;

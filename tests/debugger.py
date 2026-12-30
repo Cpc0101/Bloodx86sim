@@ -47,6 +47,16 @@ class Client:
     def word(self, index):
         return int.from_bytes(bytes.fromhex(self(f"p{index:x}")), "little")
 
+    def monitor(self, command):
+        self.send("qRcmd," + command.encode().hex())
+        data = bytearray()
+        while (packet := self.recv()) != "OK":
+            assert packet.startswith("O"), packet
+            data.extend(bytes.fromhex(packet[1:]))
+            if not self.noack:
+                self.sock.sendall(b"+")
+        return data.decode()
+
 
 @unittest.skipUnless(shutil.which("ld64.lld"), "requires the LLVM Mach-O linker")
 class Debugger(unittest.TestCase):
@@ -88,6 +98,10 @@ class Debugger(unittest.TestCase):
         image = link(self.tmp, "regs", "mov x0, #1\nadd x0, x0, #9\nret")
         with self.debug(image, 27) as rsp:
             self.assertEqual(rsp("qC"), "QC1")
+            self.assertIn("Guest registers", rsp.monitor("help"))
+            self.assertIn("regs", rsp.monitor("images"))
+            for invalid in ("1", "gg", b"gbt\0extra".hex(), b"other".hex(), "2a"*20):
+                self.assertEqual(rsp("qRcmd," + invalid), "E01")
             self.assertEqual(rsp("qfThreadInfo"), "m1")
             self.assertEqual(rsp("Hg123"), "E01")
             self.assertEqual(rsp("T1"), "OK")
@@ -151,9 +165,14 @@ class Debugger(unittest.TestCase):
             self.assertEqual(rsp("qC"), "QC2")
             self.assertEqual(rsp("T2"), "OK")
             self.assertEqual(rsp("Hg2"), "OK")
+            trace = rsp.monitor("gbt")
+            self.assertIn("  thread 0 port", trace)
+            self.assertIn("* thread 1 port", trace)
+            self.assertIn("worker", trace)
             self.assertEqual(rsp.word(0), 71)
             self.assertEqual(rsp("P0=" + u64(42)), "OK")
             self.assertEqual(rsp("Hg1"), "OK")
+            self.assertIn("* thread 0 port", rsp.monitor("gbt"))
             self.assertNotEqual(rsp.word(0), 42)
             self.assertEqual(rsp("qThreadExtraInfo,2"), b"worker".hex())
             self.assertEqual(rsp("vCont;s:2;c"), "T05thread:2;")
@@ -170,6 +189,22 @@ class Debugger(unittest.TestCase):
             rsp.sock.sendall(b"\x03")
             self.assertEqual(rsp.recv(), "T02thread:1;")
             self.assertEqual(rsp("k"), "OK")
+
+    def test_monitor_retransmit(self):
+        image = link(self.tmp, "ack", "mov x0, #0\nret")
+        with self.host(image) as proc, socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(6)
+            sock.connect(str(self.path))
+            rsp = Client(sock)
+            rsp.send("qRcmd," + b"images".hex())
+            first = rsp.recv()
+            self.assertIn(b"ack", bytes.fromhex(first[1:]))
+            sock.sendall(b"-")
+            self.assertEqual(rsp.recv(), first)
+            sock.sendall(b"+")
+            self.assertEqual(rsp.recv(), "OK")
+            self.assertEqual(rsp("D"), "OK")
+            self.assertEqual(proc.wait(timeout=5), 0)
 
     def test_fault_recovery(self):
         image = link(self.tmp, "fault", "ldr x0, [x10]\nmov x0,#0\nret")
@@ -188,9 +223,12 @@ class Debugger(unittest.TestCase):
             result = run(gdb, "--data-directory=" + str(gdb.parent.parent / "share/gdb"),
                          "-nx", "-q", "-batch", "-ex", "set debuginfod enabled off",
                          "-ex", "target remote " + str(self.path), "-ex", "stepi",
+                         "-ex", "monitor images", "-ex", "monitor gbt",
                          "-ex", "p/x $v0.u64[1]", "-ex", "set $x0 = 40",
                          "-ex", "stepi", "-ex", "p/x $x0", "-ex", "continue")
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"=== guest images", result.stdout + result.stderr)
+            self.assertIn(b'"_main"', result.stdout + result.stderr)
             self.assertIn(b"0x5a5a5a5a5a5a5a5a", result.stdout, result.stderr)
             self.assertIn(b"0x29", result.stdout)
             self.assertEqual(proc.wait(timeout=4), 41)

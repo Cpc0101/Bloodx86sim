@@ -1,17 +1,22 @@
 """Link actual ARM64 Simulator executables using LLVM. No Apple SDK required."""
+from collections import Counter
 import json
 import os
+import plistlib
 from pathlib import Path
 import select
 import shutil
 import struct
 import subprocess
 import tempfile
+import time
+import uuid
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-HOST = ROOT / "target/arm64host"
-CLI = ROOT / "target/bloodx86sim"
+TOOLS = Path(os.environ.get("BX_TEST_TOOLS", ROOT / "target"))
+HOST = TOOLS / "arm64host"
+CLI = TOOLS / "bloodx86sim"
 GUEST = ROOT / "tests/guest"
 
 
@@ -64,6 +69,137 @@ class Standalone(unittest.TestCase):
         # mldr supplies an executable separately from the guest's argv[0].
         env = dict(os.environ, X86SIM_A64_EXE=str(image))
         self.assertEqual(run(HOST, *args, env=env, check=True).stdout, expected)
+
+    def test_app_bundle(self):
+        app = self.tmp / "Demo App.app"
+        app.mkdir()
+        info = app / "Info.plist"
+        image = link(app, "Demo App", GUEST / "arguments.c")
+        cfg = dict(CFBundleExecutable=image.name, CFBundlePackageType="APPL",
+                   CFBundleIdentifier="org.example.Demo", CFBundleSupportedPlatforms=["iPhoneSimulator"])
+        for fmt in (plistlib.FMT_BINARY, plistlib.FMT_XML):
+            info.write_bytes(plistlib.dumps(cfg, fmt=fmt))
+            a = run(CLI, "exec", "--stats", "--app", app, "--app", "", check=True)
+            self.assertEqual(a.stdout, b"--appexecutable_path=" + bytes(image))
+            self.assertTrue(json.loads(a.stderr)["instructions"])
+        frameworks = app / "Frameworks/Math.framework"
+        frameworks.mkdir(parents=True)
+        lib = link(frameworks, "Math", ".globl _calculate\n_calculate:\nmov w0,#42\nret",
+                   "-dylib", "-install_name", "@rpath/Math.framework/Math")
+        link(app, image.name, "b _calculate", "-rpath", "@executable_path/Frameworks",
+             "-fixup_chains", str(lib))
+        a = run(CLI, "exec", "--dyld-trace", "--app", app)
+        self.assertEqual(a.returncode, 42, a.stderr)
+        self.assertIn(bytes(lib), a.stderr)
+
+    def test_invalid_app_bundle(self):
+        app = self.tmp / "Demo.app"
+        app.mkdir()
+        info = app / "Info.plist"
+        image = link(self.tmp, "Demo", GUEST / "arguments.c")
+        (app / "jump").symlink_to(image)
+        (app / "Demo").write_bytes(image.read_bytes())
+        cmd = (CLI, "exec", "--app", app, "one", "two")
+        for cfg in ([], {}, dict(CFBundleExecutable="jump"), dict(CFBundleExecutable="../Demo"),
+                    dict(CFBundleExecutable=str(image)), dict(CFBundleExecutable="Demo", CFBundlePackageType="FMWK"),
+                    dict(CFBundleExecutable="Demo", CFBundleSupportedPlatforms=["iPhoneOS"])):
+            info.write_bytes(plistlib.dumps(cfg))
+            self.assertEqual(run(*cmd).returncode, 1)
+        info.write_bytes(plistlib.dumps(dict(CFBundleExecutable="Demo")))
+        data = bytearray(image.read_bytes())
+        offset = 32
+        for _ in range(struct.unpack_from("<I", data, 16)[0]):
+            kind, size = struct.unpack_from("<II", data, offset)
+            if kind == 0x32:
+                struct.pack_into("<I", data, offset + 8, 2)  # physical iOS
+                break
+            offset += size
+        else:
+            self.fail("missing LC_BUILD_VERSION")
+        (app / "Demo").write_bytes(data)
+        self.assertIn(b"Simulator build", run(*cmd).stderr)
+        info.unlink()
+        info.symlink_to(image)
+        self.assertIn(b"regular non-setuid", run(*cmd).stderr)
+
+    def test_darling_preflight(self):
+        image = link(self.tmp, "arguments", GUEST / "arguments.c")
+        cmd = (CLI, "exec", "--darling", self.tmp)
+        result = run(*cmd, "--children", "2", image)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"requires standalone", result.stderr)
+        env = dict(os.environ, DPREFIX="relative")
+        check = run(CLI, "check", "--darling", "--json")
+        result = run(*cmd, image, env=env)
+        if json.loads(check.stdout)["supported"]:
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"DPREFIX", result.stderr)
+            env["DPREFIX"] = str(self.tmp / "dprefix")
+            self.assertIn(b"non-setuid executable", run(*cmd, image, env=env).stderr)
+        else:
+            self.assertEqual(result.returncode, 126)
+            self.assertIn(b"process_vm", result.stderr)
+        self.assertFalse((self.tmp / "dprefix").exists())
+
+    def test_interleaved_pixel_kernel(self):
+        image = link(self.tmp, "pixels", GUEST / "pixel_kernel.s")
+        data = bytes((j * 137 + 23) & 255 for j in range(4096))
+        expected = bytearray()
+        for k in range(0, len(data), 4):
+            b, g, r, a = data[k:k+4]
+            expected.extend((min(255, b+7), (g+r+1)//2, abs(r-b), max(64, a)))
+        live, cache = self.tmp / "pixels.live", self.tmp / "pixels.baot"
+        before = run(HOST, "--stats", "--profile", live, image, check=True)
+        self.assertEqual(before.stdout, expected)
+        self.assertEqual(json.loads(before.stderr)["interpreted"], 0)
+        run(CLI, "aot", "maintain", image, live, cache, check=True)
+        after = run(HOST, "--stats", "--aot", cache, image, check=True)
+        stats = json.loads(after.stderr)
+        self.assertEqual(after.stdout, expected)
+        self.assertEqual(stats["instructions"], json.loads(before.stderr)["instructions"])
+        self.assertEqual(stats["interpreted"], 0)
+        self.assertEqual(stats["jit_compiles"], 0)
+        self.assertGreaterEqual(stats["aot_hits"], 2048 * 64)
+
+    def test_long_profile_both_engines(self):
+        # Memory operations keep these loops from fusing. The second loop
+        # begins beyond the file size limit and runs three times as often.
+        image = link(self.tmp, "late", """
+            mov x10, #0x20000
+        Lfirst:
+            ldr x2, [sp]
+            subs x10, x10, #1
+            b.ne Lfirst
+            mov x10, #0x60000
+        Llast:
+            ldr x2, [sp]
+            subs x10, x10, #1
+            b.ne Llast
+            mov x0, #0
+            mov x16, #1
+            svc #0x80
+        """)
+        live, cache = self.tmp / "late.live", self.tmp / "late.baot"
+        for flat in (True, False):
+            with self.subTest(flat=flat):
+                def execute(*opts):
+                    if flat:
+                        return run(CLI, "run-macho", image, *opts, check=True)
+                    return run(HOST, "--stats", *opts, image, check=True)
+                execute("--profile", live)
+                data = live.read_bytes()
+                self.assertEqual(len(data), 1 << 20)
+                hits = Counter(k for k, in struct.iter_unpack("<Q", data[8:]))
+                self.assertEqual(len(hits), 5)
+                self.assertEqual(sorted(hits.values())[:3], [1, 1, 1])
+                first, last = sorted(hits.values())[-2:]
+                self.assertAlmostEqual(last / first, 3, places=3)
+                run(CLI, "aot", "maintain", image, live, cache, check=True)
+                after = execute("--aot", cache)
+                if flat:
+                    self.assertIn(b"jit_compiles=0", after.stdout)
+                else:
+                    self.assertEqual(json.loads(after.stderr)["jit_compiles"], 0)
 
     def test_profile_to_aot(self):
         image = link(self.tmp, "profile", GUEST / "arguments.c")
@@ -257,6 +393,234 @@ class Standalone(unittest.TestCase):
         result = run(HOST, image)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_unicode_mask(self):
+        image = system_guest(self.tmp, GUEST / "unicode.c", ["__bx_text_mask"])
+        result = run(HOST, image)
+        if result.returncode == 77:
+            import ctypes.util
+            if not ctypes.util.find_library("pangocairo-1.0"):
+                self.skipTest("optional Pango/Cairo renderer unavailable")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_idle_trim(self):
+        image = system_guest(self.tmp, GUEST / "idle.c", ["usleep", "clock_gettime_nsec_np"])
+        for invalid in ("0", "5x", "-1", "+1", "86400001"):
+            proc = run(HOST, "--trim-idle-ms", invalid, image)
+            self.assertEqual(proc.returncode, 126)
+            self.assertIn(b"--trim-idle-ms", proc.stderr)
+        for flags, count in (([], 0), (["--trim-idle-ms", "2"], 2),
+                             (["--trim-idle-ms", "2", "--compilers", "2"], 2)):
+            proc = run(HOST, "--stats", *flags, image)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            stats = json.loads(proc.stderr)
+            self.assertEqual(stats["idle_trims"], count)
+            self.assertLessEqual(stats["measured_trims"], count)
+            if count and stats["measured_trims"] and "--compilers" not in flags:
+                self.assertGreater(stats["reclaimed_bytes"], 0)
+
+    def test_native_callbacks(self):
+        image = link(self.tmp, "callback", GUEST / "native_abi.c")
+        harness = ROOT / "target/test_native_abi"
+        if not harness.exists():
+            harness = self.tmp / "test_native_abi"
+            subprocess.run(["clang", "-I", ROOT / "runtime", ROOT / "tests/c_harness/test_native_abi.c",
+                            "-L", ROOT / "target", "-lblood_arm64jit", "-Wl,-z,now,-rpath," +
+                            str(ROOT / "target"), "-o", harness], check=True)
+        result = run(harness, image, "x")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"native ABI ok\n")
+        self.assertIn(b"=== gbt guest threads", result.stderr)
+        self.assertIn(b'"_main"', result.stderr)
+
+    def test_failure_backtrace(self):
+        image = link(self.tmp, "trace", """
+            stp x29,x30,[sp,#-16]!
+            mov x29,sp
+            bl _inner
+            ldp x29,x30,[sp],#16
+            ret
+        .globl _inner
+        _inner:
+            stp x29,x30,[sp,#-16]!
+            mov x29,sp
+            brk #123
+        """)
+        default = run(HOST, image)
+        self.assertEqual(default.returncode, 133)
+        self.assertNotIn(b"=== gbt", default.stderr)
+        result = run(HOST, "--backtrace", image)
+        self.assertEqual(result.returncode, 133, result.stderr)
+        self.assertRegex(result.stderr, rb'#0 .*"_inner"')
+        self.assertRegex(result.stderr, rb'#1 .*"_main"')
+
+    def test_guest_relaunch(self):
+        names = ("setenv unsetenv getenv execve execv posix_spawn getpid getrusage wait4 __error close dup pipe "
+                 "open unlink rename fcntl strcmp snprintf atoi read write environ memset bzero").split()
+        image = system_guest(self.tmp, GUEST / "exec.c", names)
+        for spelling in (image, "./exec"):
+            result = run(HOST, "--children", "1", spelling, cwd=self.tmp)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_spawn_open(self):
+        names = ("posix_spawn posix_spawnattr_init posix_spawnattr_setflags posix_spawnattr_destroy "
+                 "waitpid close open dup pipe fcntl read write pread strcmp __error memset bzero memcpy "
+                 "fopen fdopen fileno fclose fputs fread rewind").split()
+        names.extend("posix_spawn_file_actions_" + name for name in
+                     "init destroy addclose addopen adddup2 addinherit_np".split())
+        image = system_guest(self.tmp, GUEST / "spawn_open.c", names)
+        for options, args in ((["--children", "1"], []), ([], ["setexec"])):
+            proc = run(HOST, *options, image, *args)
+            self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+            self.assertEqual(proc.stdout, b"open ok\n")
+            self.assertEqual(proc.stderr, b"")
+
+    def test_spawn_actions(self):
+        names = ("posix_spawn getpid waitpid close open unlink dup dup2 pipe fcntl read write pwrite "
+                 "strcmp snprintf printf puts perror atoi __error signal sigprocmask memset bzero memcpy").split()
+        names.extend("posix_spawnattr_" + name for name in
+                     "init destroy getflags setflags getsigdefault setsigdefault getsigmask setsigmask".split())
+        names.extend("posix_spawn_file_actions_" + name for name in
+                     "init destroy addclose adddup2 addinherit_np".split())
+        image = system_guest(self.tmp, GUEST / "spawn.c", names)
+        for options, args in ((["--children", "1"], []), ([], ["setexec"])):
+            result = run(HOST, *options, image, *args)
+            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+            self.assertEqual(result.stdout, b"alive\nspawn ok\n")
+            self.assertEqual(result.stderr, b"")
+
+    def test_port_notifications(self):
+        names = ("mach_task_self_ mach_msg mach_port_allocate mach_port_deallocate mach_port_destroy "
+                 "mach_port_request_notification mach_port_insert_right mach_port_get_refs "
+                 "mach_port_set_attributes mach_port_mod_refs mach_port_type memset bzero").split()
+        image = system_guest(self.tmp, GUEST / "notifications.c", names)
+        for extra in ([], ["--children", "2"]):
+            result = run(HOST, *extra, image)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_port_rights(self):
+        names = ("mach_task_self_ mach_msg mach_port_allocate mach_port_deallocate mach_port_destroy "
+                 "mach_port_request_notification mach_port_extract_right mach_port_get_refs mach_port_type task_for_pid "
+                 "task_name_for_pid pid_for_task getpid fork waitpid kill pause _exit memcpy memset bzero").split()
+        image = system_guest(self.tmp, GUEST / "rights.c", names)
+        for args in ([image, "local"], ["--children", "1", image]):
+            result = run(HOST, *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_process_events(self):
+        names = ("fork getpid waitpid close __error proc_pid_rusage kqueue kevent64 "
+                 "mach_task_self_ mach_port_construct mach_port_destruct mach_port_deallocate "
+                 "task_set_special_port task_get_special_port _exit memcpy memset bzero").split()
+        image = system_guest(self.tmp, GUEST / "process_events.c", names)
+        result = run(HOST, "--children", "1", image)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_process_family(self):
+        names = ("fork waitpid wait getpid getppid kill pipe close pause __error "
+                 "write read _exit signal").split()
+        image = system_guest(self.tmp, GUEST / "process.c", names)
+        for opts in (["--children", "0"], ["--children", "33"], ["--children", "-1"],
+                     ["--children", "1", "--compilers", "1"]):
+            self.assertEqual(run(HOST, *opts, image, "disabled").returncode, 126)
+        result = run(HOST, image, "disabled")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = run(HOST, "--children", "1", image)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_fixed_mappings(self):
+        from guest.cache import cache_fixture
+        image = system_guest(self.tmp, GUEST / "fixed.c",
+                             ["mmap", "mprotect", "munmap", "sys_icache_invalidate"])
+        cache, _ = cache_fixture(self.tmp / "cache")
+        for args in ([image], ["--compilers", "2", image], ["--dyld-cache", cache, image, "cache"]):
+            p = run(HOST, *args)
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_threaded_stdio(self):
+        symbols = ("pthread_create pthread_join pthread_kill pthread_self sigaction pthread_mutex_lock "
+                   "pthread_mutex_unlock pthread_cond_wait usleep read write").split()
+        image = system_guest(self.tmp, GUEST / "stdio.c", symbols)
+        with subprocess.Popen([CLI, "exec", image], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+            try:
+                self.assertTrue(select.select([p.stdout], [], [], 4)[0])
+                self.assertEqual(p.stdout.read(5), b"ready")
+                p.communicate(b"!", timeout=4)
+                self.assertEqual(p.returncode, 0)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+
+    def test_guest_frame_ring(self):
+        names = ("getpid getenv open close ftruncate rename unlink __error snprintf read write mmap "
+                 "clock_gettime_nsec_np").split()
+        image = system_guest(self.tmp, GUEST / "frame.c", names)
+        name = "/bloodx86sim-" + uuid.uuid4().hex + ".ring"
+        path = Path("/dev/shm" + name)
+        self.addCleanup(path.unlink, missing_ok=True)
+        args = [CLI, "exec", "--frame-ring", name, image]
+        for invalid in ("/", "relative", "/../wrong", "/nested/name"):
+            self.assertNotEqual(run(HOST, "--frame-ring", invalid, image).returncode, 0)
+        env = dict(os.environ, SIMFB_RING="/Volumes/SystemRoot/dev/shm" + name)
+        self.assertEqual(run(HOST, image, env=env).returncode, 13)
+        self.assertEqual(run(*args, "bad-header").returncode, 0)
+        self.assertFalse(path.exists())
+
+        def frame(n):
+            return b"".join(bytes((x, y, n * 53, 255)) for y in range(96) for x in range(192))
+
+        def info():
+            return json.loads(run(CLI, "frame", "info", path, check=True).stdout)
+
+        with subprocess.Popen([*args, "wait"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as producer:
+            try:
+                self.assertTrue(select.select([producer.stdout], [], [], 5)[0])
+                self.assertEqual(producer.stdout.read(1), b"!")
+                self.assertEqual(info()["seq"], 1)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(run(CLI, "frame", "snapshot", path, check=True).stdout, frame(1))
+                # A snapshot also advertises interest. Wait until this
+                # particular live reader has registered its own request.
+                previous = info()["want_ns"]
+                with subprocess.Popen([CLI, "frame", "stream", path, "--frames", "3", "--after", "1",
+                                       "--timeout", "4000"], stdout=subprocess.PIPE) as consumer:
+                    try:
+                        deadline = time.monotonic() + 3
+                        while info()["want_ns"] <= previous:
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(.01)
+                        producer.communicate(b"!", timeout=5)
+                        self.assertEqual(producer.returncode, 0)
+                        frames, _ = consumer.communicate(timeout=5)
+                        self.assertEqual(consumer.returncode, 0)
+                        self.assertEqual(frames, frame(2) + frame(3) + frame(4))
+                    finally:
+                        if consumer.poll() is None:
+                            consumer.kill()
+            finally:
+                if producer.poll() is None:
+                    producer.kill()
+        self.assertEqual((info()["version"], info()["submits"], info()["copied"]), (3, 4, 0))
+        self.assertEqual(run(*args).returncode, 17)  # refuse to replace a live or stale object
+        self.assertEqual(run(CLI, "frame", "snapshot", path, check=True).stdout, frame(4))
+        if shutil.which("ffmpeg"):
+            png = run(CLI, "frame", "snapshot", path, "--format", "png", check=True).stdout
+            self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(struct.unpack_from(">II", png, 16), (192, 96))
+
+    def test_task_local_sockets(self):
+        names = ("kqueue kevent64 socket socketpair bind unlink listen connect accept shutdown close dup getsockname "
+                 "getpeername setsockopt getsockopt poll fcntl __error read write send recv sendto "
+                 "recvfrom pthread_create pthread_join memcmp memcpy memset").split()
+        image = system_guest(self.tmp, GUEST / "sockets.c", names)
+        result = run(HOST, image)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_file_attributes(self):
+        names = ("statfs fstatfs getfsstat stat fstat close unlink open mkstemp read __error "
+                 "setattrlist getattrlist fsetattrlist fgetattrlist memset memcpy").split()
+        image = system_guest(self.tmp, GUEST / "attributes.c", names)
+        result = run(HOST, image)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_darwin_api(self):
         guest = system_guest(self.tmp, GUEST / "darwin_calls.c", ["getpid", "sysctlbyname"])
         bridge = self.tmp / "bridge"
@@ -265,7 +629,7 @@ class Standalone(unittest.TestCase):
                        check=True)
         result = run(bridge, guest)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr.count(b"cannot read"), 1)
+        self.assertEqual(result.stderr.count(b"cannot read"), 2)
 
     def test_shared_memory(self):
         names = ("open close unlink dup pwrite pread ftruncate munmap mprotect mmap mach_task_self_ "
@@ -314,6 +678,48 @@ class Standalone(unittest.TestCase):
                     result = run(HOST, image, "x")
                     self.assertEqual(result.returncode, 126, result.stderr)
                     self.assertEqual(result.stdout, b"")
+
+    def test_explicit_guest_dylibs(self):
+        source = self.tmp / "owner.c"
+        source.write_text('extern int puts(const char *);\n'
+                          '__attribute__((constructor)) static void ready(void) { puts("owner init"); }\n'
+                          'int main(void) { puts("main"); return 0; }')
+        stub = system_stub(self.tmp, ["puts", "__cxa_atexit"])
+        plugin = link(self.tmp, "leaf.dylib", GUEST / "leaf.c", "-dylib", "-install_name",
+                      "@rpath/leaf.dylib", "-fixup_chains", str(stub))
+        image = link(self.tmp, "owner", source, "-rpath", "@executable_path", "-fixup_chains", str(stub))
+        extra = "@rpath/leaf.dylib:@executable_path/leaf.dylib"
+        self.assertEqual(run(CLI, "exec", "--load-dylib", extra, image, check=True).stdout,
+                         b"leaf init\nowner init\nmain\nleaf fini\n")
+        for request in (extra + ":missing", extra + ":", str(image), "/usr/lib/missing.dylib"):
+            result = run(HOST, "--load-dylib", request, image)
+            self.assertEqual(result.returncode, 126, result.stderr)
+            self.assertEqual(result.stdout, b"")
+        # The environment option must not let a guest load a library
+        # outside the same roots that apply to regular dependencies.
+        with tempfile.TemporaryDirectory() as directory:
+            external = Path(directory) / "other.dylib"
+            shutil.copyfile(plugin, external)
+            args = ["--load-dylib", external, image]
+            self.assertEqual(run(HOST, *args).returncode, 126)
+            self.assertIn(b"leaf init", run(HOST, "--library-path", directory, *args, check=True).stdout)
+
+    def test_export_trie_layout(self):
+        from guest.cache import cache_fixture
+        main, program = cache_fixture(self.tmp)
+        data = bytearray(main.read_bytes())
+        # root -> "_" at 10 -> "cached_A" at 5. The terminal is
+        # physically before its parent, as emitted by Apple's linker.
+        trie = b"\0\1_\0\x0a\3\0\x80\x10\0\0\1cached_A\0\5"
+        struct.pack_into("<I", data, 0x410c, len(trie))
+        data[0x8000:0x8000+len(trie)] = trie
+        main.write_bytes(data)
+        args = (HOST, "--dyld-cache", main, program)
+        run(*args, check=True)
+        for child in (0, 10, len(trie)):
+            data[0x8000+len(trie)-1] = child
+            main.write_bytes(data)
+            self.assertEqual(run(*args).returncode, 126)
 
     def test_dyld_cache(self):
         from guest.cache import cache_fixture

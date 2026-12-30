@@ -91,7 +91,7 @@ fn fp_minmax(left: u64, right: u64, width: u8, minimum: bool, number: bool, mut 
 
 // Expand the eight-bit immediate as sign, a complemented/repeated exponent
 // bit, two exponent bits and four high fraction bits.
-fn fp_imm(imm: u64, width: u8) -> u64 {
+pub fn fp_imm(imm: u64, width: u8) -> u64 {
     let w = width.to_u64()
     let fraction = if w == 16u64 { 10u64 } else if w == 32u64 { 23u64 } else { 52u64 }
     let e = (imm >> 6u64) & 1u64

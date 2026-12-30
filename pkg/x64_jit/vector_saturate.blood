@@ -1,0 +1,276 @@
+namespace x64_jit
+
+// A chain's cumulative exception word normally contains MXCSR bits 0..15.
+// Bit 27 mirrors FPSR.QC without ever loading a reserved bit into MXCSR.
+// The saved context is at [rsp] even in memory blocks or fused loops.
+fn accumulate_qc(mut a: Asm, mask: u8, bytes: u8) {
+    a.simd_rr(0xd7u8, RAX, mask) // PMOVMSKB
+    if bytes < 16u8 { a.and_ri(RAX, (1i32 << bytes.to_i32()) - 1i32, false) }
+    else { a.test_rr(RAX, RAX, false) }
+    let skip = a.jcc_rel32(CC_E, 0i32)
+    a.mov_rm64(RAX, RSP, 0i32)
+    a.buf.push_byte(0x81u8)
+    emit_mem_disp(mut a, 1u8, RAX, 80i32) // or dword [rax+80], FPSR_QC
+    a.buf.push_u32_le(a64_core.FPSR_QC)
+    a.patch_rel32(skip, a.pos())
+}
+
+@overflow(wrap)
+fn splat_lane(mut a: Asm, x: u8, value: u64, size: u8) {
+    if size < 3u8 {
+        let bits = 8u64 << size.to_u64()
+        let mask = (1u64 << bits) - 1u64
+        let factor = 0xffffffffu64 / mask
+        splat_dword(mut a, x, (value & mask) * factor)
+    } else {
+        a.mov_ri64(RAX, value)
+        a.buf.push_byte(0x66u8)
+        a.buf.push_byte(0x48u8)
+        a.buf.push_byte(0x0fu8)
+        a.buf.push_byte(0x6eu8)
+        a.buf.push_byte(modrm(3u8, x, RAX)) // MOVQ xmm, rax
+        a.simd_rr(0x6cu8, x, x)
+    }
+}
+
+fn sign_bit(size: u8) -> u64 {
+    1u64 << ((8u64 << size.to_u64()) - 1u64)
+}
+
+fn clear_above(mut a: Asm, bytes: u8) {
+    if bytes < 8u8 {
+        shift_vector(mut a, XMM0, 0x73u8, 7u8, 16u8 - bytes)
+        shift_vector(mut a, XMM0, 0x73u8, 3u8, 16u8 - bytes)
+    }
+}
+
+// Replace the lanes selected by XMM2 in XMM0 with XMM1.
+fn clamp_lanes(mut a: Asm, bytes: u8) {
+    accumulate_qc(mut a, XMM2, bytes)
+    a.simd_rr(0xefu8, XMM1, XMM0)
+    a.simd_rr(0xdbu8, XMM1, XMM2)
+    a.simd_rr(0xefu8, XMM0, XMM1)
+}
+
+fn signed_saturating_sum(mut a: Asm, size: u8, sub: bool, bytes: u8) {
+    let code = if sub { 0xf8u8 + size } else { add_lanes(size) }
+    // Signed overflow: (x ^ result) & (sub ? x ^ y : y ^ result).
+    a.simd_rr(0x6fu8, XMM6, XMM0)
+    a.simd_rr(code, XMM6, XMM1)
+    sign_lanes(mut a, size)
+    splat_lane(mut a, XMM7, sign_bit(size) - 1u64, size)
+    a.simd_rr(0xefu8, XMM7, XMM2)
+    a.simd_rr(0xefu8, XMM1, if sub { XMM0 } else { XMM6 })
+    a.simd_rr(0xefu8, XMM0, XMM6)
+    a.simd_rr(0xdbu8, XMM0, XMM1)
+    sign_lanes(mut a, size)
+    a.simd_rr(0x6fu8, XMM0, XMM6)
+    a.simd_rr(0x6fu8, XMM1, XMM7)
+    clamp_lanes(mut a, bytes)
+}
+
+fn emit_saturating_add(mut a: Asm, i: a64_core.DecodedInsn, mixed: bool) {
+    let u = (i.raw & 0x20000000u32) != 0u32
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let q = i.is_64 && !scalar
+    let size = i.shift
+    let bytes = if scalar { 1u8 << size } else if q { 16u8 } else { 8u8 }
+    let sub = i.ra == 5u8
+    let code = if sub { 0xf8u8 + size } else { add_lanes(size) }
+    load_vector(mut a, XMM0, if mixed { i.rd } else { i.rn }, q)
+    load_vector(mut a, XMM1, if mixed { i.rn } else { i.rm }, q)
+    if !mixed && size < 2u8 {
+        // Compare the saturated and wrapped results to detect saturation
+        // at exactly the active lanes, including scalar B and H forms.
+        a.simd_rr(0x6fu8, XMM3, XMM0)
+        a.simd_rr(code, XMM3, XMM1)
+        let sat = (if sub { 0xd8u8 } else { 0xdcu8 }) + (if u { 0u8 } else { 16u8 })
+        a.simd_rr(sat + size, XMM0, XMM1)
+        a.simd_rr(0x74u8 + size, XMM3, XMM0)
+        invert_lanes(mut a, XMM3)
+        accumulate_qc(mut a, XMM3, bytes)
+    } else if !mixed && !u {
+        signed_saturating_sum(mut a, size, sub, bytes)
+    } else {
+        // SUQADD is unsigned addition in a sign-biased domain. For
+        // USQADD a negative addend inverts both carry and saturation value.
+        if mixed && !u {
+            splat_lane(mut a, XMM7, sign_bit(size), size)
+            a.simd_rr(0xefu8, XMM0, XMM7)
+        }
+        a.simd_rr(0x6fu8, XMM6, XMM0)
+        a.simd_rr(code, XMM6, XMM1)
+        if sub { greater_lanes(mut a, XMM1, XMM0, size, true) }
+        else { greater_lanes(mut a, XMM0, XMM6, size, true) }
+        if mixed && u {
+            a.simd_rr(0x6fu8, XMM7, XMM2)
+            a.simd_rr(0x6fu8, XMM0, XMM1)
+            sign_lanes(mut a, size)
+            a.simd_rr(0x6fu8, XMM1, XMM2)
+            invert_lanes(mut a, XMM1)
+            a.simd_rr(0xefu8, XMM2, XMM7)
+        } else {
+            a.simd_rr(if sub { 0xefu8 } else { 0x76u8 }, XMM1, XMM1)
+        }
+        a.simd_rr(0x6fu8, XMM0, XMM6)
+        clamp_lanes(mut a, bytes)
+        if mixed && !u { a.simd_rr(0xefu8, XMM0, XMM7) }
+    }
+    clear_above(mut a, bytes)
+    store_vector(mut a, XMM0, i.rd, q)
+}
+
+fn emit_saturating_abs(mut a: Asm, i: a64_core.DecodedInsn) {
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let q = i.is_64 && !scalar
+    let size = i.shift
+    let bytes = if scalar { 1u8 << size } else if q { 16u8 } else { 8u8 }
+    load_vector(mut a, XMM0, i.rn, q)
+    if (i.raw & 0x20000000u32) == 0u32 { sign_lanes(mut a, size) }
+    else { a.simd_rr(0x76u8, XMM2, XMM2) }
+    a.simd_rr(0xefu8, XMM0, XMM2)
+    a.simd_rr(0xf8u8 + size, XMM0, XMM2)
+    splat_lane(mut a, XMM1, sign_bit(size), size)
+    equal_lanes(mut a, size)
+    accumulate_qc(mut a, XMM2, bytes)
+    a.simd_rr(0xefu8, XMM0, XMM2)
+    clear_above(mut a, bytes)
+    store_vector(mut a, XMM0, i.rd, q)
+}
+
+// Right shifts of 16/32/64-bit lanes, optionally adding the most
+// significant discarded bit. This also works at the full lane width.
+fn shift_right_wide(mut a: Asm, size: u8, amount: u8, unsigned: bool, round: bool) {
+    if amount == 0u8 { return }
+    let width = 8u8 << size
+    let opcode = 0x70u8 + size
+    if round {
+        a.simd_rr(0x6fu8, XMM1, XMM0)
+        shift_vector(mut a, XMM1, opcode, 6u8, width - amount)
+        shift_vector(mut a, XMM1, opcode, 2u8, width - 1u8)
+    }
+    if !unsigned && size == 3u8 {
+        sign_lanes(mut a, size)
+        shift_vector(mut a, XMM2, opcode, 6u8, 64u8 - amount)
+        shift_vector(mut a, XMM0, opcode, 2u8, amount)
+        a.simd_rr(0xebu8, XMM0, XMM2)
+    } else {
+        shift_vector(mut a, XMM0, opcode, if unsigned { 2u8 } else { 4u8 }, amount)
+    }
+    if round { a.simd_rr(add_lanes(size), XMM0, XMM1) }
+}
+
+// XTN2 and the upper variants write exactly 64 bits and preserve Dd.
+fn store_narrow(mut a: Asm, i: a64_core.DecodedInsn, odd: bool) {
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    a.simd_rr(0xefu8, XMM1, XMM1)
+    unzip(mut a, i.shift, odd)
+    if scalar { clear_above(mut a, 1u8 << i.shift) }
+    if i.is_64 && !scalar { a.movsd_mx(RDI, lane_address(i.rd, 8u8), XMM0) }
+    else { store_vector(mut a, XMM0, i.rd, false) }
+}
+
+@overflow(wrap)
+fn emit_narrow(mut a: Asm, i: a64_core.DecodedInsn) {
+    let u = (i.raw & 0x20000000u32) != 0u32
+    let shift = i.op == .NeonNarrow
+    let same = if shift { (i.raw & 0x1000u32) != 0u32 } else { i.ra == 20u8 }
+    let wide = i.shift + 1u8
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let bytes = if scalar { 1u8 << wide } else { 16u8 }
+    load_vector(mut a, XMM0, i.rn, !scalar)
+    if shift {
+        shift_right_wide(mut a, wide, i.shift_amt, u && same, (i.raw & 0x800u32) != 0u32)
+    }
+    if same || u {
+        let max = if u { 2u64 * sign_bit(i.shift) - 1u64 } else { sign_bit(i.shift) - 1u64 }
+        splat_lane(mut a, XMM1, max, wide)
+        greater_lanes(mut a, XMM0, XMM1, wide, u && same)
+        clamp_lanes(mut a, bytes)
+        if !u || !same {
+            let min = if u { 0u64 } else { 0u64 - sign_bit(i.shift) }
+            splat_lane(mut a, XMM1, min, wide)
+            greater_lanes(mut a, XMM1, XMM0, wide, false)
+            clamp_lanes(mut a, bytes)
+        }
+    }
+    store_narrow(mut a, i, false)
+}
+
+fn emit_high_half(mut a: Asm, i: a64_core.DecodedInsn) {
+    let size = i.shift + 1u8
+    load_vector(mut a, XMM0, i.rn, true)
+    load_vector(mut a, XMM1, i.rm, true)
+    a.simd_rr(if i.ra == 4u8 { add_lanes(size) } else { 0xf8u8 + size }, XMM0, XMM1)
+    if (i.raw & 0x20000000u32) != 0u32 {
+        splat_lane(mut a, XMM1, sign_bit(i.shift), size)
+        a.simd_rr(add_lanes(size), XMM0, XMM1)
+    }
+    store_narrow(mut a, i, true)
+}
+
+// Word shifts cross byte boundaries. Clear the spill before optionally
+// restoring sign bits or the corresponding bits of the old destination.
+fn shift_bytes(mut a: Asm, amount: u8, left: bool) {
+    let mask = if left { (255u64 << amount.to_u64()) & 255u64 }
+        else { 255u64 >> amount.to_u64() }
+    splat_lane(mut a, XMM3, mask, 0u8)
+    shift_vector(mut a, XMM0, 0x71u8, if left { 6u8 } else { 2u8 }, amount)
+    a.simd_rr(0xdbu8, XMM0, XMM3)
+}
+
+fn emit_byte_shift(mut a: Asm, i: a64_core.DecodedInsn, u: bool, q: bool) {
+    let op = i.ra
+    let amount = i.shift_amt
+    if op <= 6u8 {
+        let round = (op & 4u8) != 0u8
+        if round {
+            a.simd_rr(0x6fu8, XMM1, XMM0)
+            shift_vector(mut a, XMM1, 0x71u8, 2u8, amount - 1u8)
+            splat_lane(mut a, XMM3, 1u64, 0u8)
+            a.simd_rr(0xdbu8, XMM1, XMM3)
+        }
+        if !u { sign_lanes(mut a, 0u8) }
+        shift_bytes(mut a, amount, false)
+        if !u {
+            a.simd_rr(0xdfu8, XMM3, XMM2)
+            a.simd_rr(0xebu8, XMM0, XMM3)
+        }
+        if round { a.simd_rr(0xfcu8, XMM0, XMM1) }
+        if (op & 2u8) != 0u8 { accumulate(mut a, i.rd, 0u8, false, q) }
+    } else {
+        shift_bytes(mut a, amount, op == 10u8)
+        if u {
+            load_vector(mut a, XMM1, i.rd, q)
+            a.simd_rr(0xdfu8, XMM3, XMM1)
+            a.simd_rr(0xebu8, XMM0, XMM3)
+        }
+    }
+}
+
+@overflow(wrap)
+fn emit_saturating_left(mut a: Asm, i: a64_core.DecodedInsn, size: u8, u: bool, q: bool) {
+    let scalar = (i.raw & 0x10000000u32) != 0u32
+    let bytes = if scalar { 1u8 << size } else if q { 16u8 } else { 8u8 }
+    let amount = i.shift_amt
+    let sign = sign_bit(size)
+    let nonnegative = i.ra == 12u8
+    a.simd_rr(0x6fu8, XMM6, XMM0)
+    if size == 0u8 { shift_bytes(mut a, amount, true) }
+    else { shift_vector(mut a, XMM0, 0x70u8 + size, 6u8, amount) }
+    if amount != 0u8 {
+        let max = if u { sign | (sign - 1u64) } else { sign - 1u64 }
+        splat_lane(mut a, XMM1, max >> amount.to_u64(), size)
+        greater_lanes(mut a, XMM6, XMM1, size, u && !nonnegative)
+        splat_lane(mut a, XMM1, max, size)
+        clamp_lanes(mut a, bytes)
+    }
+    if !u || nonnegative {
+        let threshold = if nonnegative { 0u64 } else { 0u64 - (sign >> amount.to_u64()) }
+        splat_lane(mut a, XMM1, threshold, size)
+        greater_lanes(mut a, XMM1, XMM6, size, false)
+        splat_lane(mut a, XMM1, if nonnegative { 0u64 } else { sign }, size)
+        clamp_lanes(mut a, bytes)
+    }
+    clear_above(mut a, bytes)
+}

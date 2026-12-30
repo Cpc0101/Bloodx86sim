@@ -1,0 +1,160 @@
+namespace x64_jit
+
+// FMOV (including the half-precision GP forms), FABS, FNEG and FCSEL
+// operate on the encoding. Never quiet an sNaN or flush a subnormal here.
+fn scalar_bits(i: a64_core.DecodedInsn) -> bool {
+    let raw = i.raw
+    if (raw & 0xff000000u32) == 0x1f000000u32 { return false }
+    if (raw & 0x5f201fe0u32) == 0x1e201000u32 ||
+        (raw & 0x5f200c00u32) == 0x1e200c00u32 { return true }
+    if (raw & 0x5f207c00u32) == 0x1e204000u32 { return ((raw >> 15u32) & 63u32) <= 2u32 }
+    (raw & 0x5f3efc00u32) == 0x1e260000u32
+}
+
+fn unary_bits(i: a64_core.DecodedInsn) -> bool {
+    i.ra == 15u8 && (i.raw & 0x10000u32) == 0u32
+}
+
+fn scalar_supported(i: a64_core.DecodedInsn) -> bool {
+    if scalar_bits(i) { return true }
+    if i.shift == 16u8 { return false }
+    let raw = i.raw
+    if (raw & 0xff000000u32) == 0x1f000000u32 { return true }
+    if (raw & 0x5f200c00u32) == 0x1e200400u32 { return true }
+    if (raw & 0x5f207c00u32) == 0x1e204000u32 {
+        let op = (raw >> 15u32) & 63u32
+        return op >= 3u32 && op <= 5u32
+    }
+    (raw & 0x5f20fc00u32) == 0x1e208800u32
+}
+
+fn unary_fp_supported(i: a64_core.DecodedInsn) -> bool {
+    if unary_bits(i) { return true }
+    if i.shift == 16u8 { return false }
+    (i.raw & 0x10000u32) == 0u32 || i.ra == 15u8 && (i.raw & 0x20000000u32) != 0u32
+}
+
+fn fp_needed(i: a64_core.DecodedInsn) -> i32 {
+    if i.op == .ScalarFp {
+        if scalar_bits(i) { return 0i32 }
+        if (i.raw & 0xff000000u32) == 0x1f000000u32 { return 3i32 }
+        return 1i32
+    }
+    if i.op == .NeonFpUnary { return if unary_bits(i) { 0i32 } else { 1i32 } }
+    if i.op == .NeonFp && i.ra == 1u8 { return 3i32 }
+    if (i.op == .NeonShiftImm && i.ra == 28u8) || i.op == .NeonFp || i.op == .Fadd || i.op == .Fsub ||
+        i.op == .Fmul || i.op == .Fdiv || i.op == .Scvtf || i.op == .Fcvtzs || i.op == .Fcmp { return 1i32 }
+    0i32
+}
+
+fn emit_scalar_bits(mut a: Asm, i: a64_core.DecodedInsn) {
+    let raw = i.raw
+    if (raw & 0x5f201fe0u32) == 0x1e201000u32 {
+        a.mov_ri64(RAX, a64_core.fp_imm(((raw >> 13u32) & 255u32).to_u64(), i.shift))
+    } else if (raw & 0x5f3efc00u32) == 0x1e260000u32 {
+        if (raw & 0x10000u32) == 0u32 {
+            a.mov_rm32(RAX, RDI, lane_address(i.rn, 0u8))
+            a.and_ri(RAX, 65535i32, false)
+            emit_store_x(mut a, i.rd, RAX, false, i.is_64)
+            return
+        }
+        emit_load_x(mut a, RAX, i.rn, false)
+        a.and_ri(RAX, 65535i32, false)
+    } else {
+        let select = (raw & 0x5f200c00u32) == 0x1e200c00u32
+        let cc = if select { emit_saved_cond(mut a, ((raw >> 12u32) & 15u32).to_u8()) } else { CC_E }
+        a.mov_rm64(RAX, RDI, lane_address(i.rn, 0u8))
+        if select {
+            a.mov_rm64(RCX, RDI, lane_address(i.rm, 0u8))
+            a.cmovcc_rr(cc ^ 1u8, RAX, RCX, true)
+        }
+        if i.shift == 16u8 { a.and_ri(RAX, 65535i32, false) }
+        if i.shift == 32u8 { a.mov_rr32(RAX, RAX) }
+        if !select {
+            let op = (raw >> 15u32) & 63u32
+            let sign = 1u64 << (i.shift - 1u8).to_u64()
+            if op == 1u32 {
+                a.mov_ri64(RCX, sign - 1u64)
+                a.and_rr(RAX, RCX, true)
+            } else if op == 2u32 {
+                a.mov_ri64(RCX, sign)
+                a.xor_rr(RAX, RCX, true)
+            }
+        }
+    }
+    a.mov_mr64(RDI, lane_address(i.rd, 0u8), RAX)
+    a.mov_mi64(RDI, lane_address(i.rd, 8u8), 0i32)
+}
+
+fn conditional_compare(mut a: Asm, i: a64_core.DecodedInsn) {
+    let cc = emit_saved_cond(mut a, ((i.raw >> 12u32) & 15u32).to_u8())
+    let compare = a.jcc_rel32(cc, 0i32)
+    a.mov_ri64(RAX, (i.raw & 15u32).to_u64() << 28u64)
+    a.mov_mr64(RDI, a64_core.OFF_NZCV, RAX)
+    let done = a.jmp_rel32(0i32)
+    a.patch_rel32(compare, a.pos())
+    let cmp = i
+    cmp.is_64 = i.shift == 64u8
+    cmp.imm = 0i64
+    emit_fp_compare(mut a, cmp)
+    a.patch_rel32(done, a.pos())
+}
+
+fn fp_binary(mut a: Asm, opcode: u8, dst: u8, src: u8, packed: bool, double: bool) {
+    if !packed { a.fp_rr(opcode, dst, src, double) }
+    else {
+        if double { a.buf.push_byte(0x66u8) }
+        a.buf.push_byte(0x0fu8)
+        a.buf.push_byte(opcode)
+        a.buf.push_byte(modrm(3u8, dst, src))
+    }
+}
+
+fn store_fp_result(mut a: Asm, dst: u8, src: u8, single: bool, high: bool) {
+    let lo = lane_address(dst, 0u8)
+    let hi = lane_address(dst, 8u8)
+    if single {
+        a.mov_mi64(RDI, lo, 0i32)
+        a.movss_mx(RDI, lo, src)
+    } else { a.movsd_mx(RDI, lo, src) }
+    if high { a.movhpd_mx(RDI, hi, src) }
+    else { a.mov_mi64(RDI, hi, 0i32) }
+}
+
+// EQ is quiet. LT and LE are signalling predicates, so a quiet NaN
+// raises IOC only for the ordered comparisons. Swap operands for GT/GE.
+fn emit_vector_predicate(mut a: Asm, i: a64_core.DecodedInsn) {
+    let unary = i.op == .NeonFpUnary
+    let u = (i.raw & 0x20000000u32) != 0u32
+    let alt = (i.raw & 0x800000u32) != 0u32
+    let packed = (i.raw & 0x10000000u32) == 0u32
+    let high = packed && i.is_64
+    let double = i.shift == 64u8
+    let single = !packed && !double
+    load_fp(mut a, XMM0, i.rn, single, high)
+    if unary && unary_bits(i) {
+        let sign = sign_bit(vector_size(i.shift))
+        splat_lane(mut a, XMM1, if u { sign } else { sign - 1u64 }, vector_size(i.shift))
+        a.simd_rr(if u { 0xefu8 } else { 0xdbu8 }, XMM0, XMM1)
+        store_vector(mut a, XMM0, i.rd, high)
+        return
+    }
+    if unary { a.simd_rr(0xefu8, XMM1, XMM1) }
+    else {
+        load_fp(mut a, XMM1, i.rm, single, high)
+        if i.ra == 5u8 {
+            let size = vector_size(i.shift)
+            splat_lane(mut a, XMM2, sign_bit(size) - 1u64, size)
+            a.simd_rr(0xdbu8, XMM0, XMM2)
+            a.simd_rr(0xdbu8, XMM1, XMM2)
+        }
+    }
+    let reverse = if unary { i.ra == 12u8 } else { u }
+    let predicate = if unary {
+        if i.ra == 13u8 && !u { 0u8 } else if u { 2u8 } else { 1u8 }
+    } else if !u { 0u8 } else if alt { 1u8 } else { 2u8 }
+    let dst = if reverse { XMM1 } else { XMM0 }
+    fp_binary(mut a, 0xc2u8, dst, if reverse { XMM0 } else { XMM1 }, packed, double)
+    a.buf.push_byte(predicate)
+    store_fp_result(mut a, i.rd, dst, single, high)
+}
