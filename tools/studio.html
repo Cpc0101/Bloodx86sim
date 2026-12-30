@@ -158,18 +158,24 @@ pre.code { margin: 0; background: #070b12; border: 1px solid var(--border); bord
         <button class="sm danger" id="btnStop" style="display:none" onclick="stopActive()">关闭实例</button>
       </div>
 
-      <!-- iOS Live Phone View -->
+      <!-- Live Graphical Phone View (Real Android 9.0 VM or iOS ARM64) -->
       <div id="iosStage" style="display:none; flex-direction:column; align-items:center;">
         <div class="bezel">
           <div class="notch"></div>
           <div class="screen-wrap" id="screenWrap">
-            <img id="screenImg" class="screen-img" alt="iOS Live Screen" draggable="false">
+            <img id="screenImg" class="screen-img" alt="Live Phone Screen" draggable="false">
+          </div>
+          <div id="androidNavBar" style="display:none; gap:10px; margin-top:8px; width:100%; justify-content:center;">
+            <button class="sm" onclick="sendIosEvent('key',{name:'back'})">◀ 返回</button>
+            <button class="sm primary" onclick="sendIosEvent('key',{name:'home'})">● 桌面</button>
+            <button class="sm" onclick="sendIosEvent('key',{name:'recents'})">▢ 多任务</button>
+            <button class="sm green" id="btnVmWake" onclick="toggleVmPower()">▶ 唤醒</button>
           </div>
         </div>
         <div class="input-bar">
           <input id="textInput" placeholder="向当前聚焦输入框发送文本 (回车提交)..." onkeydown="if(event.key==='Enter') sendText(true)">
           <button class="sm primary" onclick="sendText(false)">输入</button>
-          <button class="sm" onclick="sendIosEvent('key',{name:'backspace'})">退格</button>
+          <button class="sm" onclick="sendIosEvent('key',{name:'delete'})">退格</button>
           <button class="sm" onclick="sendIosEvent('key',{name:'return'})">回车</button>
         </div>
       </div>
@@ -240,8 +246,9 @@ pre.code { margin: 0; background: #070b12; border: 1px solid var(--border); bord
 <script>
 let overview = { host: {}, instances: [], catalog: { ios: [], android: [] } };
 let activeId = null;
+let activeKind = null;
 let sse = null;
-let activeIosMeta = { width: 390, height: 844, background: false, seq: 0 };
+let activeIosMeta = { width: 390, height: 844, background: false, paused: false, seq: 0 };
 let pointerDown = null;
 let busyEvent = false;
 
@@ -291,8 +298,11 @@ function renderTopbar() {
   const pct = h.total_mb ? Math.min(100, Math.round((h.used_mb / h.total_mb) * 100)) : 0;
   document.getElementById("hostRam").textContent = `宿主机 ${h.cpus||0}C · RAM ${h.used_mb||0}/${h.total_mb||0} MiB`;
   document.getElementById("ramBar").style.width = pct + "%";
-  const privKb = (overview.instances || []).reduce((a, b) => a + ((b.rss && b.rss.private_kb) || 0), 0);
-  document.getElementById("fleetRss").textContent = `${overview.instances.length} 实例总私有内存: ${fmtMB(privKb)}`;
+  const lightKb = (overview.instances || []).filter(i => i.kind !== "android-vm").reduce((a, b) => a + ((b.rss && b.rss.private_kb) || 0), 0);
+  const vmCnt = (overview.instances || []).filter(i => i.kind === "android-vm").length;
+  document.getElementById("fleetRss").textContent = vmCnt
+    ? `真机 Android×${vmCnt} · 轻量引擎私有: ${fmtMB(lightKb)}`
+    : `${overview.instances.length} 实例总私有内存: ${fmtMB(lightKb)}`;
   document.getElementById("instCount").textContent = overview.instances.length;
 }
 
@@ -304,25 +314,57 @@ function renderFleet() {
   }
   el.innerHTML = overview.instances.map(inst => {
     const active = inst.id === activeId ? "active" : "";
-    const badge = inst.kind === "ios"
+    const badge = inst.kind === "android-vm"
+      ? `<span class="pill ok">Android 真机</span>`
+      : inst.kind === "ios"
       ? `<span class="pill ios">iOS</span>`
-      : `<span class="pill and">APK</span>`;
-    const sub = inst.kind === "ios"
+      : `<span class="pill and">APK 引擎</span>`;
+    const sub = inst.kind === "android-vm"
+      ? `${inst.paused ? "休眠 0%CPU" : "运行中"} · QMP ${inst.render_ms}ms · ${inst.serial}`
+      : inst.kind === "ios"
       ? `RSS ${fmtMB(inst.rss.private_kb)} · #${inst.seq} · ${inst.render_ms}ms`
       : `RSS ${fmtMB(inst.rss.private_kb)} · ${inst.render_ms}ms · ${inst.package||inst.app}`;
+    const stopBtn = inst.kind === "android-vm"
+      ? `<button class="sm" title="休眠省电" onclick="event.stopPropagation();stopInstance('${esc(inst.id)}')">⏸</button>`
+      : `<button class="sm danger" onclick="event.stopPropagation();stopInstance('${esc(inst.id)}')">×</button>`;
     return `<div class="card clickable ${active}" onclick="selectInstance('${esc(inst.id)}')">
       <div class="row between">
         <div class="row" style="min-width:0">${badge}<span class="title">${esc(inst.name)}</span></div>
-        <button class="sm danger" onclick="event.stopPropagation();stopInstance('${esc(inst.id)}')">×</button>
+        ${stopBtn}
       </div>
       <div class="sub">${esc(sub)}</div>
     </div>`;
   }).join("");
 }
 
+function firstAndroidVmId() {
+  const cur = overview.instances.find(i => i.id === activeId && i.kind === "android-vm");
+  if (cur) return cur.id;
+  const anyVm = overview.instances.find(i => i.kind === "android-vm");
+  return anyVm ? anyVm.id : null;
+}
+
 function renderCatalog() {
   const el = document.getElementById("catalogList");
+  const vmId = firstAndroidVmId();
   let html = "";
+  for (const apk of (overview.catalog.android || [])) {
+    const soCnt = (apk.arm64_libs || []).length;
+    const jniCnt = (apk.jni_symbols || []).length;
+    const vmBtn = vmId
+      ? `<button class="sm primary" onclick="installApkOnVm('${esc(vmId)}','${esc(apk.filename)}')">📲 装真机</button>`
+      : "";
+    const microBtn = apk.micro_runnable !== false
+      ? `<button class="sm green" onclick="launchApp('android','${esc(apk.filename)}')">JIT跑</button>`
+      : "";
+    html += `<div class="card">
+      <div class="row between">
+        <div class="row" style="min-width:0"><span class="pill and">APK</span><span class="title">${esc(apk.filename)}</span></div>
+        <div class="row" style="gap:4px">${vmBtn}${microBtn}</div>
+      </div>
+      <div class="sub">${esc(apk.package || "dex")} · ${soCnt} .so · ${jniCnt} JNI · ${(apk.size_bytes/1024).toFixed(1)} KB</div>
+    </div>`;
+  }
   for (const app of (overview.catalog.ios || [])) {
     const runBadge = app.offline_runnable
       ? `<span class="pill ok">直跑</span>`
@@ -339,17 +381,6 @@ function renderCatalog() {
         <span class="sub" style="margin:0">${esc(app.bundle_id)} · v${esc(app.version)}</span>
         ${runBadge}
       </div>
-    </div>`;
-  }
-  for (const apk of (overview.catalog.android || [])) {
-    const soCnt = (apk.arm64_libs || []).length;
-    const jniCnt = (apk.jni_symbols || []).length;
-    html += `<div class="card">
-      <div class="row between">
-        <div class="row" style="min-width:0"><span class="pill and">APK</span><span class="title">${esc(apk.filename)}</span></div>
-        <button class="sm green" onclick="launchApp('android','${esc(apk.filename)}')">启动</button>
-      </div>
-      <div class="sub">${esc(apk.package || "dex")} · ${soCnt} .so · ${jniCnt} JNI · ${(apk.size_bytes/1024).toFixed(1)} KB</div>
     </div>`;
   }
   el.innerHTML = html || `<div style="color:var(--muted);padding:10px;">无应用</div>`;
@@ -386,17 +417,19 @@ function closeSse() {
 function selectInstance(id) {
   closeSse();
   activeId = id;
-  renderFleet();
   const inst = overview.instances.find(i => i.id === id);
+  activeKind = inst ? inst.kind : null;
+  renderFleet();
   const iosEl = document.getElementById("iosStage");
   const andEl = document.getElementById("androidStage");
   const empEl = document.getElementById("emptyStage");
+  const navEl = document.getElementById("androidNavBar");
   const btnBg = document.getElementById("btnBg");
   const btnShot = document.getElementById("btnShot");
   const btnStop = document.getElementById("btnStop");
 
   if (!inst) {
-    iosEl.style.display = andEl.style.display = "none";
+    iosEl.style.display = andEl.style.display = navEl.style.display = "none";
     empEl.style.display = "block";
     btnBg.style.display = btnShot.style.display = btnStop.style.display = "none";
     document.getElementById("activeTitle").textContent = "请选择或启动一个实例";
@@ -407,15 +440,21 @@ function selectInstance(id) {
   btnStop.style.display = "inline-block";
   document.getElementById("activeTitle").textContent = inst.name;
 
-  if (inst.kind === "ios") {
+  if (inst.kind === "ios" || inst.kind === "android-vm") {
     iosEl.style.display = "flex";
     andEl.style.display = "none";
-    btnBg.style.display = btnShot.style.display = "inline-block";
-    activeIosMeta = { width: inst.width, height: inst.height, background: inst.background, seq: inst.seq };
-    updateIosMetaBar(inst.seq, inst.render_ms, inst.rss, inst.background);
-    // Immediate frame + SSE push stream (zero idle polling!)
+    btnShot.style.display = "inline-block";
+    btnBg.style.display = inst.kind === "ios" ? "inline-block" : "none";
+    navEl.style.display = inst.kind === "android-vm" ? "flex" : "none";
+    btnStop.textContent = inst.kind === "android-vm" ? "休眠省电" : "关闭实例";
+    activeIosMeta = { width: inst.width, height: inst.height, background: !!inst.background, paused: !!inst.paused, seq: inst.seq };
+    updateGraphicalMetaBar(inst.seq, inst.render_ms, inst.rss, inst.background, inst.paused);
     document.getElementById("screenImg").src = `/api/instances/${inst.id}/frame?t=${Date.now()}`;
-    api(`/api/instances/${inst.id}/tree`).then(t => renderIosInspector(t, inst.rss)).catch(() => {});
+    if (inst.kind === "ios") {
+      api(`/api/instances/${inst.id}/tree`).then(t => renderIosInspector(t, inst.rss)).catch(() => {});
+    } else {
+      renderAndroidVmInspector(inst);
+    }
     sse = new EventSource(`/api/instances/${inst.id}/stream`);
     sse.addEventListener("frame", ev => {
       try {
@@ -424,18 +463,26 @@ function selectInstance(id) {
       } catch {}
     });
   } else {
-    iosEl.style.display = "none";
+    iosEl.style.display = navEl.style.display = "none";
     andEl.style.display = "flex";
     btnBg.style.display = btnShot.style.display = "none";
+    btnStop.textContent = "关闭实例";
     renderAndroidStage(inst);
   }
 }
 
-function updateIosMetaBar(seq, renderMs, rss, bg) {
-  const rtxt = rss ? `私有 RSS ${fmtMB(rss.private_kb)}` : "";
-  document.getElementById("activeMeta").textContent =
-    `iOS · 帧 #${seq} · ${renderMs}ms · ${rtxt}${bg ? " · 后台挂起" : " · SSE 实时"}`;
-  document.getElementById("btnBg").textContent = bg ? "切回前台" : "切到后台";
+function updateGraphicalMetaBar(seq, renderMs, rss, bg, paused) {
+  if (activeKind === "android-vm") {
+    document.getElementById("activeMeta").textContent =
+      `Android 9.0 真机 · 帧 #${seq} · QMP ${renderMs}ms · ${paused ? "休眠省电 (点击屏幕自动唤醒)" : "运行中 (SSE 实时)"}`;
+    const wakeBtn = document.getElementById("btnVmWake");
+    if (wakeBtn) wakeBtn.textContent = paused ? "▶ 唤醒" : "⏸ 休眠";
+  } else {
+    const rtxt = rss ? `私有 RSS ${fmtMB(rss.private_kb)}` : "";
+    document.getElementById("activeMeta").textContent =
+      `iOS · 帧 #${seq} · ${renderMs}ms · ${rtxt}${bg ? " · 后台挂起" : " · SSE 实时"}`;
+    document.getElementById("btnBg").textContent = bg ? "切回前台" : "切到后台";
+  }
 }
 
 function applyIosFramePayload(d) {
@@ -445,14 +492,70 @@ function applyIosFramePayload(d) {
   activeIosMeta.width = d.width || activeIosMeta.width;
   activeIosMeta.height = d.height || activeIosMeta.height;
   activeIosMeta.background = !!d.background;
+  activeIosMeta.paused = d.paused !== undefined ? !!d.paused : activeIosMeta.paused;
   activeIosMeta.seq = d.seq || activeIosMeta.seq;
-  updateIosMetaBar(d.seq, d.render_ms ?? 0, d.rss, d.background);
-  if (d.tree) renderIosInspector(d.tree, d.rss);
-  // Sync local overview rss/seq
+  updateGraphicalMetaBar(d.seq, d.render_ms ?? 0, d.rss, d.background, activeIosMeta.paused);
+  if (d.note) toast(d.note);
   const inst = overview.instances.find(i => i.id === activeId);
-  if (inst && d.rss) {
-    inst.rss = d.rss; inst.seq = d.seq; inst.render_ms = d.render_ms ?? inst.render_ms;
+  if (inst) {
+    if (d.rss) inst.rss = d.rss;
+    inst.seq = d.seq;
+    inst.render_ms = d.render_ms ?? inst.render_ms;
+    if (d.paused !== undefined) inst.paused = !!d.paused;
+    if (d.packages) inst.packages = d.packages;
     renderTopbar(); renderFleet();
+    if (inst.kind === "android-vm") renderAndroidVmInspector(inst);
+  }
+  if (d.tree && activeKind === "ios") renderIosInspector(d.tree, d.rss);
+}
+
+function renderAndroidVmInspector(inst) {
+  document.getElementById("inspectorTitle").textContent = "Android 9.0 真机控制 & 应用";
+  document.getElementById("inspectorBadge").textContent = inst.paused ? "休眠 0%CPU" : "运行中";
+  const pkgs = inst.packages || [];
+  let html = `
+    <div class="card"><div class="kv">
+      <span class="k">系统版本</span><span class="v" style="color:#6ee7b7">Android 9.0 (x86_64)</span>
+      <span class="k">ADB 端点</span><span class="v">${esc(inst.serial)}</span>
+      <span class="k">电源状态</span><span class="v">${inst.paused ? "QMP 休眠 (0% CPU，点击屏幕秒唤醒)" : "运行中 (60s 无操作自动休眠)"}</span>
+      <span class="k">帧抓取方式</span><span class="v">QMP screendump (~12 ms)</span>
+    </div></div>
+    <div class="card">
+      <div class="title" style="margin-bottom:7px">真机已装应用（点击直接启动）</div>
+      <div style="display:flex; flex-direction:column; gap:6px;">
+        ${pkgs.map(p => `<div class="row between">
+          <span class="sub" style="margin:0;color:var(--text)">${esc(p)}</span>
+          <button class="sm primary" onclick="sendIosEvent('launch_pkg',{package:'${esc(p)}'})">▶ 打开</button>
+        </div>`).join("")}
+      </div>
+    </div>
+    <div class="card">
+      <div class="title" style="margin-bottom:6px">安装自定义 APK 到本机</div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+        直接把任意 <code>.apk</code> 拖进页面，或点击左侧应用库的「📲 装真机」，系统会通过 <code>adb install -r</code> 真实安装并自动拉起界面。
+      </div>
+      <button class="sm green" onclick="document.getElementById('fileInput').click()">＋ 选择 .apk 安装到真机</button>
+    </div>`;
+  document.getElementById("inspectorBody").innerHTML = html;
+}
+
+function toggleVmPower() {
+  sendIosEvent(activeIosMeta.paused ? "resume" : "pause");
+}
+
+async function installApkOnVm(vmId, apkName) {
+  toast(`正在通过 ADB 安装 ${apkName} 到真机 Android 9.0（约 2~6 秒）...`);
+  try {
+    selectInstance(vmId);
+    const res = await api(`/api/instances/${vmId}/event`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "install_apk", app: apkName }),
+    });
+    applyIosFramePayload(res);
+    toast(res.note || `已安装 ${apkName} 到 Android 9.0`);
+  } catch (e) {
+    toast("ADB 安装失败: " + e.message, true);
   }
 }
 
@@ -710,8 +813,13 @@ async function uploadFile(file) {
     });
     await refreshOverview();
     if (res.kind === "android") {
-      toast(`已安装 Android APK: ${res.installed_as}，正在启动...`);
-      await launchApp("android", res.installed_as);
+      const vmId = firstAndroidVmId();
+      if (vmId && (activeKind === "android-vm" || res.app.micro_runnable === false)) {
+        await installApkOnVm(vmId, res.installed_as);
+      } else {
+        toast(`已安装 Android APK: ${res.installed_as}，正在启动...`);
+        await launchApp("android", res.installed_as);
+      }
     } else if (res.offline_runnable) {
       toast(`已安装 iOS Bundle: ${res.installed_as}，正在启动...`);
       await launchApp("ios", res.installed_as);

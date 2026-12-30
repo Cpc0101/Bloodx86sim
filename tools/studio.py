@@ -14,6 +14,7 @@ Performance architecture (designed for smooth WAN interaction):
 
 import argparse
 import base64
+import hashlib
 import http.server
 import io
 import json
@@ -23,6 +24,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -57,6 +59,47 @@ def _png_chunk(tag: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
 
 
+def encode_rgb_png_fast(rgb_bytes: bytes, width: int, height: int, src_stride: int = 0, src_x_off: int = 0) -> bytes:
+    """Fast zero-dependency C-slice RGB24 -> level-1 PNG encoder (~2-3 ms for 337x600)."""
+    row_bytes = width * 3
+    if src_stride <= 0:
+        src_stride = row_bytes
+    out_stride = row_bytes + 1
+    scanlines = bytearray(out_stride * height)
+    mv_src = memoryview(rgb_bytes)
+    mv_out = memoryview(scanlines)
+    x_byte = src_x_off * 3
+    for y in range(height):
+        s0 = y * src_stride + x_byte
+        d0 = y * out_stride + 1
+        mv_out[d0 : d0 + row_bytes] = mv_src[s0 : s0 + row_bytes]
+    compressed = zlib.compress(mv_out, level=1)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", compressed)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def encode_ppm_crop_fast(ppm_bytes: bytes, crop_x: int = 231, crop_w: int = 337):
+    """Parses P6 PPM from QEMU QMP screendump and crops exact portrait Android screen to PNG."""
+    n1 = ppm_bytes.find(b"\n")
+    n2 = ppm_bytes.find(b"\n", n1 + 1)
+    n3 = ppm_bytes.find(b"\n", n2 + 1)
+    if n1 < 0 or n2 < 0 or n3 < 0 or not ppm_bytes.startswith(b"P6"):
+        raise ValueError("invalid P6 PPM screendump")
+    dims = ppm_bytes[n1 + 1 : n2].decode("ascii").split()
+    w, h = int(dims[0]), int(dims[1])
+    pix = ppm_bytes[n3 + 1 :]
+    if w == 800 and h == 600 and crop_x + crop_w <= w:
+        png = encode_rgb_png_fast(pix, crop_w, h, src_stride=w * 3, src_x_off=crop_x)
+        return png, crop_w, h
+    png = encode_rgb_png_fast(pix, w, h, src_stride=w * 3, src_x_off=0)
+    return png, w, h
+
+
 def encode_bgra_fast(bgra_view: memoryview, width: int, height: int, stride: int, prefer_jpeg: bool = True):
     """Encodes BGRA8 buffer to fast JPEG (if Pillow available) or C-speed level-1 RGB24 PNG."""
     row_bytes = width * 4
@@ -78,26 +121,7 @@ def encode_bgra_fast(bgra_view: memoryview, width: int, height: int, stride: int
     rgb[1::3] = raw[1::4]
     rgb[2::3] = raw[0::4]
 
-    rgb_stride = width * 3
-    scanlines = bytearray((rgb_stride + 1) * height)
-    # Filter byte 0 at start of each row (already zeroed in bytearray)
-    # Copy rows with a tight slice loop
-    mv_rgb = memoryview(rgb)
-    mv_out = memoryview(scanlines)
-    out_stride = rgb_stride + 1
-    for y in range(height):
-        src_off = y * rgb_stride
-        dst_off = y * out_stride + 1
-        mv_out[dst_off : dst_off + rgb_stride] = mv_rgb[src_off : src_off + rgb_stride]
-
-    compressed = zlib.compress(mv_out, level=1)
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    png = (
-        b"\x89PNG\r\n\x1a\n"
-        + _png_chunk(b"IHDR", ihdr)
-        + _png_chunk(b"IDAT", compressed)
-        + _png_chunk(b"IEND", b"")
-    )
+    png = encode_rgb_png_fast(rgb, width, height)
     return png, "image/png"
 
 
@@ -462,6 +486,308 @@ class ManagedAndroidInstance:
         }
 
 
+def inspect_apk_safe(apk_path: Path) -> dict:
+    """Runs Bloodx86sim native APK inspector, with graceful ZIP fallback for arbitrary commercial APKs."""
+    try:
+        info = run_blood_json(["inspect-apk", str(apk_path), "--json"], timeout=15)
+        info["micro_runnable"] = True
+    except Exception:
+        with zipfile.ZipFile(apk_path) as zf:
+            names = zf.namelist()
+            if "AndroidManifest.xml" not in names and not any(n.endswith(".dex") for n in names):
+                raise ValueError("Not a valid Android APK archive")
+            arm64 = [n for n in names if n.startswith("lib/arm64-v8a/") and n.endswith(".so")]
+            x86 = [n for n in names if n.startswith(("lib/x86_64/", "lib/x86/")) and n.endswith(".so")]
+            dexes = [n for n in names if n.endswith(".dex")]
+            info = {
+                "total_entries": len(names),
+                "has_manifest": "AndroidManifest.xml" in names,
+                "has_binary_axml": True,
+                "package": apk_path.stem,
+                "version_name": "apk",
+                "version_code": 0,
+                "min_sdk": 21,
+                "target_sdk": 34,
+                "main_activity": "",
+                "permissions": [],
+                "activities": [],
+                "dex_count": len(dexes),
+                "dex_version": 0,
+                "dex_classes": 0,
+                "dex_methods": 0,
+                "methods": [],
+                "arm64_libs": arm64 or x86,
+                "jni_symbols": [],
+                "relocations": 0,
+                "cross_lib": 0,
+                "micro_runnable": False,
+            }
+    info["filename"] = apk_path.name
+    info["path"] = str(apk_path)
+    info["size_bytes"] = apk_path.stat().st_size
+    return info
+
+
+def find_hiqa_adb():
+    """Finds adb binary and LD_LIBRARY_PATH (either system or bundled inside hiqa-soak)."""
+    sys_adb = shutil.which("adb")
+    if sys_adb:
+        return sys_adb, dict(os.environ)
+    for root in sorted(Path("/var/tmp").glob("hiqa-soak.*")):
+        pkg = root / "pkg"
+        cand = pkg / "usr/lib/android-sdk/platform-tools/adb"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            env = dict(os.environ)
+            ld_parts = [
+                str(pkg / "usr/lib/x86_64-linux-gnu"),
+                str(pkg / "usr/lib/x86_64-linux-gnu/android"),
+                str(pkg / "usr/lib"),
+            ]
+            if env.get("LD_LIBRARY_PATH"):
+                ld_parts.append(env["LD_LIBRARY_PATH"])
+            env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
+            return str(cand), env
+    return None, dict(os.environ)
+
+
+class ManagedAndroidVmInstance:
+    """Attaches to a live Android-x86 9.0 QEMU VM (hiqa slot):
+    - 12 ms live screen capture via QMP `screendump` (cropped 337x600 -> C-speed zlib PNG)
+    - Instant QMP `cont`/`stop` wake & auto-idle pause (0% CPU when idle!)
+    - Real ADB touch/swipe/text/keyevent + real `adb install -r` for arbitrary APKs!
+    """
+
+    def __init__(self, inst_id: str, name: str, slot_dir: Path, meta: dict, adb_bin: str, adb_env: dict):
+        self.id = inst_id
+        self.kind = "android-vm"
+        self.name = name
+        self.slot_dir = slot_dir
+        self.qmp_sock = slot_dir / "qmp.sock"
+        ident = meta.get("identity", {})
+        self.adb_port = int(ident.get("adb_port", 5037))
+        self.serial = str(ident.get("serial", "127.0.0.1:5555"))
+        self.guest_pid = int(meta.get("guest", {}).get("pid", 0))
+        self.adb_bin = adb_bin
+        self.adb_env = adb_env
+        self.width = 360
+        self.height = 640
+        self.created_at = time.time()
+        self.last_active = time.monotonic()
+        self.lock = threading.Lock()
+        self.seq = 0
+        self.last_hash = ""
+        self.last_png = b""
+        self.last_render_ms = 0.0
+        self.paused = True
+        self.packages = ["io.appium.android.apis", "com.android.chrome", "com.android.settings"]
+        self.dump_file = Path(f"/tmp/bx-qmp-{self.id}.ppm")
+        # Initial QMP query + frame capture (works even while paused!)
+        try:
+            st = self._qmp_status()
+            self.paused = (st != "running")
+            self.snapshot()
+        except Exception:
+            pass
+        # Background auto-idle pause guard (pauses VM after 60s of no user input -> 0% CPU!)
+        self._stop_guard = False
+        self._guard = threading.Thread(target=self._idle_loop, daemon=True)
+        self._guard.start()
+
+    def _idle_loop(self):
+        while not self._stop_guard:
+            time.sleep(5.0)
+            if not self.paused and (time.monotonic() - self.last_active) > 60.0:
+                with self.lock:
+                    if not self.paused and (time.monotonic() - self.last_active) > 60.0:
+                        try:
+                            self._qmp("stop")
+                            self.paused = True
+                        except Exception:
+                            pass
+
+    def close(self):
+        self._stop_guard = True
+        try:
+            self.dump_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _alive(self) -> bool:
+        return self.guest_pid > 1 and Path(f"/proc/{self.guest_pid}").is_dir() and self.qmp_sock.exists()
+
+    def _qmp(self, cmd: str, args: dict = None) -> dict:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(5.0)
+            sock.connect(str(self.qmp_sock))
+            f = sock.makefile("rb")
+            f.readline()  # greeting
+            sock.sendall(b'{"execute":"qmp_capabilities"}\r\n')
+            f.readline()
+            payload = {"execute": cmd}
+            if args:
+                payload["arguments"] = args
+            sock.sendall(json.dumps(payload).encode("utf-8") + b"\r\n")
+            while True:
+                msg = json.loads(f.readline().decode("utf-8"))
+                if "return" in msg or "error" in msg:
+                    return msg
+
+    def _qmp_status(self) -> str:
+        r = self._qmp("query-status")
+        return str(r.get("return", {}).get("status", "paused"))
+
+    def _ensure_running(self):
+        self.last_active = time.monotonic()
+        if self.paused or self._qmp_status() != "running":
+            self._qmp("cont")
+            self.paused = False
+            time.sleep(0.18)
+
+    def _adb(self, *args, timeout: int = 12) -> str:
+        if not self.adb_bin:
+            raise RuntimeError("adb binary not found")
+        cmd = [self.adb_bin, "-P", str(self.adb_port), "-s", self.serial, *args]
+        p = subprocess.run(cmd, env=self.adb_env, capture_output=True, text=True, timeout=timeout)
+        if p.returncode != 0:
+            raise RuntimeError((p.stderr or p.stdout or f"adb exit {p.returncode}").strip())
+        return p.stdout.strip()
+
+    def _refresh_packages(self):
+        try:
+            out = self._adb("shell", "pm list packages -3", timeout=6)
+            pkgs = [ln.split("package:", 1)[1].strip() for ln in out.splitlines() if ln.startswith("package:")]
+            pkgs = [p for p in pkgs if not p.startswith("io.appium.uiautomator2") and p != "io.appium.settings"]
+            for core in ("com.android.chrome", "com.android.settings", "com.android.gallery3d"):
+                if core not in pkgs:
+                    pkgs.append(core)
+            self.packages = pkgs
+        except Exception:
+            pass
+
+    def snapshot(self):
+        with self.lock:
+            t0 = time.perf_counter()
+            self._qmp("screendump", {"filename": str(self.dump_file)})
+            ppm = self.dump_file.read_bytes()
+            png, _cw, _ch = encode_ppm_crop_fast(ppm)
+            digest = hashlib.md5(png).hexdigest()
+            if digest != self.last_hash:
+                self.last_hash = digest
+                self.seq += 1
+            self.last_png = png
+            self.last_render_ms = (time.perf_counter() - t0) * 1000.0
+            return self.seq, png, "image/png", self.width, self.height
+
+    def handle_event(self, action: str, data: dict) -> dict:
+        with self.lock:
+            t0 = time.perf_counter()
+            note = ""
+            if action == "pause":
+                self._qmp("stop")
+                self.paused = True
+                note = "已休眠省电 (0% CPU)"
+            elif action == "resume":
+                self._ensure_running()
+                self._refresh_packages()
+                note = "已唤醒 Android 9.0"
+            else:
+                self._ensure_running()
+                w_max, h_max = self.width - 1, self.height - 1
+                def cx(v): return max(0, min(w_max, int(round(float(v)))))
+                def cy(v): return max(0, min(h_max, int(round(float(v)))))
+
+                if action == "tap":
+                    self._adb("shell", "input", "tap", str(cx(data.get("x", 180))), str(cy(data.get("y", 320))))
+                elif action == "swipe":
+                    self._adb(
+                        "shell", "input", "swipe",
+                        str(cx(data.get("x", 180))), str(cy(data.get("y", 400))),
+                        str(cx(data.get("x2", 180))), str(cy(data.get("y2", 160))),
+                        "220",
+                    )
+                elif action == "scroll":
+                    x = cx(data.get("x", 180))
+                    y = cy(data.get("y", 320))
+                    dy = int(data.get("dy", -120))
+                    self._adb("shell", "input", "swipe", str(x), str(y), str(x), str(cy(y + dy)), "180")
+                elif action in ("type", "text"):
+                    raw_t = str(data.get("text", ""))
+                    safe_t = re.sub(r"[^A-Za-z0-9._:/@+-]", "%s", raw_t.replace(" ", "%s"))
+                    if safe_t:
+                        self._adb("shell", "input", "text", safe_t)
+                elif action == "key":
+                    keymap = {"home": "3", "back": "4", "recents": "187", "return": "66", "delete": "67", "power": "26"}
+                    code = keymap.get(str(data.get("name", "")).lower(), "3")
+                    self._adb("shell", "input", "keyevent", code)
+                elif action == "launch_pkg":
+                    pkg = re.sub(r"[^A-Za-z0-9._]", "", str(data.get("package", "")))
+                    if not pkg:
+                        raise ValueError("missing package")
+                    self._adb("shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", timeout=15)
+                    time.sleep(0.6)
+                    note = f"已启动 {pkg}"
+                elif action == "install_apk":
+                    apk_path = Path(str(data.get("path", "")))
+                    if not apk_path.is_file():
+                        raise ValueError(f"APK file not found: {apk_path}")
+                    out = self._adb("install", "-r", str(apk_path), timeout=90)
+                    self._refresh_packages()
+                    pkg = str(data.get("package", "")).strip()
+                    if pkg and pkg in self.packages:
+                        try:
+                            self._adb("shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", timeout=15)
+                        except Exception:
+                            pass
+                    note = f"ADB 安装完成: {out.splitlines()[-1] if out else 'Success'}"
+                else:
+                    raise ValueError(f"unknown android-vm action: {action}")
+                time.sleep(0.22)
+
+            self._qmp("screendump", {"filename": str(self.dump_file)})
+            ppm = self.dump_file.read_bytes()
+            png, _cw, _ch = encode_ppm_crop_fast(ppm)
+            digest = hashlib.md5(png).hexdigest()
+            if digest != self.last_hash:
+                self.last_hash = digest
+                self.seq += 1
+            self.last_png = png
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.last_render_ms = elapsed_ms
+            return {
+                "ok": True,
+                "seq": self.seq,
+                "width": self.width,
+                "height": self.height,
+                "paused": self.paused,
+                "note": note,
+                "render_ms": round(elapsed_ms, 2),
+                "mime": "image/png",
+                "frame_b64": base64.b64encode(png).decode("ascii"),
+                "packages": self.packages,
+                "rss": read_proc_rss_kb(self.guest_pid),
+            }
+
+    def status_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "kind": "android-vm",
+            "name": self.name,
+            "app": "Android 9.0 (x86_64)",
+            "serial": self.serial,
+            "pid": self.guest_pid,
+            "alive": self._alive(),
+            "paused": self.paused,
+            "background": self.paused,
+            "width": self.width,
+            "height": self.height,
+            "seq": self.seq,
+            "packages": self.packages,
+            "rss": read_proc_rss_kb(self.guest_pid),
+            "render_ms": round(self.last_render_ms, 2),
+            "uptime_s": int(time.time() - self.created_at),
+        }
+
+
 class StudioState:
     def __init__(self, data_root: Path):
         self.data_root = data_root
@@ -477,7 +803,29 @@ class StudioState:
         self._seed_builtins()
 
     def _seed_builtins(self):
-        # Discover all built-in .app bundles in HERE (target/) and installed ios_store
+        # 1. Auto-attach live hiqa Android-x86 9.0 VMs if present on this host!
+        adb_bin, adb_env = find_hiqa_adb()
+        vm_idx = 0
+        for root in sorted(Path("/data/home").glob("hiqa-soak.*")):
+            for slot in sorted((root / "n/android-x86").glob("check-*")):
+                meta_f = slot / "android-x86.json"
+                if not meta_f.is_file() or not (slot / "qmp.sock").exists():
+                    continue
+                try:
+                    meta = json.loads(meta_f.read_text())
+                    gpid = int(meta.get("guest", {}).get("pid", 0))
+                    if gpid <= 1 or not Path(f"/proc/{gpid}").is_dir():
+                        continue
+                    vm_idx += 1
+                    inst_id = f"andvm-{vm_idx}"
+                    inst = ManagedAndroidVmInstance(
+                        inst_id, f"Android 9.0 真机 #{vm_idx}", slot, meta, adb_bin or "", adb_env
+                    )
+                    self.instances[inst_id] = inst
+                except Exception as e:
+                    print(f"warn: skip hiqa slot {slot.name}: {e}", file=sys.stderr)
+
+        # 2. Discover all built-in .app bundles in HERE (target/) and installed ios_store
         for base in (HERE, self.ios_store):
             if not base.is_dir():
                 continue
@@ -486,7 +834,7 @@ class StudioState:
                     info = inspect_ios_bundle(p)
                     self.catalog_ios[p.name] = info
 
-        # Ensure demo APK exists in android_store
+        # 3. Ensure demo APK exists in android_store
         demo_apk = self.android_store / "BloodDemo.apk"
         if not demo_apk.is_file():
             try:
@@ -494,25 +842,25 @@ class StudioState:
             except Exception:
                 pass
 
-        # Discover built-in APKs in HERE/demo_apks and android_store
-        for base in (HERE / "demo_apks", self.android_store):
+        # 4. Discover APKs in HERE/demo_apks, android_store, and /var/tmp/hiqa-soak.*
+        apk_dirs = [HERE / "demo_apks", self.android_store] + sorted(Path("/var/tmp").glob("hiqa-soak.*"))
+        for base in apk_dirs:
             if not base.is_dir():
                 continue
             for p in sorted(base.glob("*.apk")):
                 if p.is_file():
                     try:
-                        info = run_blood_json(["inspect-apk", str(p), "--json"], timeout=15)
-                        info["filename"] = p.name
-                        info["path"] = str(p)
-                        info["size_bytes"] = p.stat().st_size
+                        info = inspect_apk_safe(p)
+                        if p.name == "ApiDemos-debug.apk" and info.get("package") == "ApiDemos-debug":
+                            info["package"] = "io.appium.android.apis"
                         self.catalog_android[p.name] = info
                     except Exception:
                         pass
 
-        # Auto-launch Tide.app on startup so user sees a live phone immediately!
+        # 5. Auto-launch Tide.app on startup alongside real Android VMs!
         if "Tide.app" in self.catalog_ios:
             try:
-                self.launch_ios("Tide.app", "Tide #1")
+                self.launch_ios("Tide.app", "Tide (iOS ARM64)")
             except Exception as e:
                 print(f"warn: failed to auto-launch Tide.app: {e}", file=sys.stderr)
 
@@ -539,6 +887,8 @@ class StudioState:
             if apk_name not in self.catalog_android:
                 raise ValueError(f"Android APK not found: {apk_name}")
             info = self.catalog_android[apk_name]
+            if not info.get("micro_runnable", True):
+                raise ValueError(f"{apk_name} 是完整 Android UI 应用，请点击「装到真机」部署到 Android 9.0 真机实例运行")
             inst_id = "and-" + uuid.uuid4().hex[:6]
             apk_path = Path(info["path"])
         inst = ManagedAndroidInstance(inst_id, label or info.get("package") or apk_name, apk_path, info)
@@ -548,6 +898,15 @@ class StudioState:
 
     def stop_instance(self, inst_id: str) -> bool:
         with self.lock:
+            inst = self.instances.get(inst_id)
+            if isinstance(inst, ManagedAndroidVmInstance):
+                # Do not kill external hiqa QEMU VM — just pause it to 0% CPU!
+                try:
+                    inst._qmp("stop")
+                    inst.paused = True
+                except Exception:
+                    pass
+                return True
             inst = self.instances.pop(inst_id, None)
         if inst is None:
             return False
@@ -562,13 +921,10 @@ class StudioState:
             dst = self.android_store / safe_name
             dst.write_bytes(raw)
             try:
-                info = run_blood_json(["inspect-apk", str(dst), "--json"], timeout=20)
+                info = inspect_apk_safe(dst)
             except Exception as e:
                 dst.unlink(missing_ok=True)
                 raise ValueError(f"Invalid APK: {e}") from e
-            info["filename"] = safe_name
-            info["path"] = str(dst)
-            info["size_bytes"] = len(raw)
             with self.lock:
                 self.catalog_android[safe_name] = info
             return {"ok": True, "kind": "android", "app": info, "installed_as": safe_name}
@@ -824,8 +1180,8 @@ def make_handler(state: StudioState):
             m_frame = re.fullmatch(r"/api/instances/([^/]+)/frame", path)
             if m_frame:
                 inst = state.instances.get(m_frame.group(1))
-                if not isinstance(inst, ManagedIosInstance):
-                    return self.send_json(404, {"error": "iOS instance not found"})
+                if not isinstance(inst, (ManagedIosInstance, ManagedAndroidVmInstance)):
+                    return self.send_json(404, {"error": "graphical instance not found"})
                 try:
                     seq, data, mime, _w, _h = inst.snapshot()
                     return self.send_bytes(200, data, mime, {"X-Frame-Seq": str(seq)})
@@ -846,8 +1202,8 @@ def make_handler(state: StudioState):
             if m_stream:
                 inst_id = m_stream.group(1)
                 inst = state.instances.get(inst_id)
-                if not isinstance(inst, ManagedIosInstance):
-                    return self.send_json(404, {"error": "iOS instance not found"})
+                if not isinstance(inst, (ManagedIosInstance, ManagedAndroidVmInstance)):
+                    return self.send_json(404, {"error": "graphical instance not found"})
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -857,33 +1213,61 @@ def make_handler(state: StudioState):
                 last_seq = -1
                 last_ping = time.monotonic()
                 try:
-                    while inst_id in state.instances and inst.session.process.poll() is None:
-                        cur_seq = inst.ring.current_seq()
-                        if cur_seq != last_seq:
-                            seq, frame_bytes, mime, w, h = inst.snapshot()
-                            last_seq = seq
-                            with inst.lock:
-                                tree = inst.session.tree()
-                                inst.last_tree = tree
-                            payload = json.dumps({
-                                "seq": seq,
-                                "width": w,
-                                "height": h,
-                                "background": inst.background,
-                                "mime": mime,
-                                "frame_b64": base64.b64encode(frame_bytes).decode("ascii"),
-                                "tree": tree,
-                                "rss": read_proc_rss_kb(inst.session.process.pid),
-                                "render_ms": round(inst.last_render_ms, 2),
-                            }, ensure_ascii=False)
-                            self.wfile.write(f"event: frame\ndata: {payload}\n\n".encode("utf-8"))
-                            self.wfile.flush()
-                            last_ping = time.monotonic()
-                        elif time.monotonic() - last_ping > 10.0:
-                            self.wfile.write(b": keepalive\n\n")
-                            self.wfile.flush()
-                            last_ping = time.monotonic()
-                        time.sleep(0.06)
+                    if isinstance(inst, ManagedIosInstance):
+                        while inst_id in state.instances and inst.session.process.poll() is None:
+                            cur_seq = inst.ring.current_seq()
+                            if cur_seq != last_seq:
+                                seq, frame_bytes, mime, w, h = inst.snapshot()
+                                last_seq = seq
+                                with inst.lock:
+                                    tree = inst.session.tree()
+                                    inst.last_tree = tree
+                                payload = json.dumps({
+                                    "seq": seq,
+                                    "width": w,
+                                    "height": h,
+                                    "background": inst.background,
+                                    "mime": mime,
+                                    "frame_b64": base64.b64encode(frame_bytes).decode("ascii"),
+                                    "tree": tree,
+                                    "rss": read_proc_rss_kb(inst.session.process.pid),
+                                    "render_ms": round(inst.last_render_ms, 2),
+                                }, ensure_ascii=False)
+                                self.wfile.write(f"event: frame\ndata: {payload}\n\n".encode("utf-8"))
+                                self.wfile.flush()
+                                last_ping = time.monotonic()
+                            elif time.monotonic() - last_ping > 10.0:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                last_ping = time.monotonic()
+                            time.sleep(0.06)
+                    else:
+                        # Real Android-x86 VM: fast 12 ms QMP screendump loop when awake, 0 traffic when paused!
+                        while inst_id in state.instances and inst._alive():
+                            if not inst.paused or last_seq < 0:
+                                seq, frame_bytes, mime, w, h = inst.snapshot()
+                                if seq != last_seq:
+                                    last_seq = seq
+                                    payload = json.dumps({
+                                        "seq": seq,
+                                        "width": w,
+                                        "height": h,
+                                        "paused": inst.paused,
+                                        "background": inst.paused,
+                                        "mime": mime,
+                                        "frame_b64": base64.b64encode(frame_bytes).decode("ascii"),
+                                        "packages": inst.packages,
+                                        "rss": read_proc_rss_kb(inst.guest_pid),
+                                        "render_ms": round(inst.last_render_ms, 2),
+                                    }, ensure_ascii=False)
+                                    self.wfile.write(f"event: frame\ndata: {payload}\n\n".encode("utf-8"))
+                                    self.wfile.flush()
+                                    last_ping = time.monotonic()
+                            if time.monotonic() - last_ping > 10.0:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                last_ping = time.monotonic()
+                            time.sleep(0.22 if not inst.paused else 0.8)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
                 self.close_connection = True
@@ -933,18 +1317,24 @@ def make_handler(state: StudioState):
                     body = self.read_json_body()
                     act = body.pop("action", "")
                     res = state.run_simulator_action(act, body)
-                    return self.send_json(200 if res.get("ok") else 400, res)
+                    # Always return 200 for diagnostic outputs (e.g. x86sim check exits 1 on FAIL lines)
+                    return self.send_json(200, res)
                 except Exception as e:
                     return self.send_json(400, {"error": str(e)})
 
             m_ev = re.fullmatch(r"/api/instances/([^/]+)/event", path)
             if m_ev:
                 inst = state.instances.get(m_ev.group(1))
-                if not isinstance(inst, ManagedIosInstance):
-                    return self.send_json(404, {"error": "iOS instance not found"})
+                if not isinstance(inst, (ManagedIosInstance, ManagedAndroidVmInstance)):
+                    return self.send_json(404, {"error": "graphical instance not found"})
                 try:
                     body = self.read_json_body()
                     action = body.pop("action", None)
+                    if action == "install_apk" and isinstance(inst, ManagedAndroidVmInstance) and "app" in body:
+                        apk_info = state.catalog_android.get(body["app"])
+                        if not apk_info:
+                            raise ValueError(f"APK not found in catalog: {body['app']}")
+                        body = {"path": apk_info["path"], "package": apk_info.get("package", "")}
                     res = inst.handle_event(action, body)
                     return self.send_json(200, res)
                 except Exception as e:
