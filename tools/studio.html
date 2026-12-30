@@ -115,8 +115,8 @@ pre.code { margin: 0; background: #070b12; border: 1px solid var(--border); bord
     <div class="brand">
       <span class="brand-dot"></span>
       <span>Bloodx86sim Studio</span>
-      <span class="pill ios">iOS ARM64</span>
-      <span class="pill and">Android APK/JNI</span>
+      <span class="pill ios" id="badgeIos">iOS ARM64</span>
+      <span class="pill and">Android 真机 & APK</span>
     </div>
     <div class="host-bar" id="hostBar">
       <span id="hostRam">RAM: --</span>
@@ -125,9 +125,9 @@ pre.code { margin: 0; background: #070b12; border: 1px solid var(--border); bord
     </div>
     <div class="spacer"></div>
     <input type="file" id="fileInput" accept=".apk,.zip,.ipa,.tgz,.gz" style="display:none">
-    <button class="primary" onclick="document.getElementById('fileInput').click()">＋ 安装 .apk / .app.zip / .ipa</button>
-    <button class="green" onclick="quickMultiLaunch()">⚡ 一键4开多实例</button>
-    <button class="purple" onclick="openSimModal()">🍎 完整 iOS 桌面 (Darling)</button>
+    <button class="primary" id="btnInstallTop" onclick="document.getElementById('fileInput').click()">＋ 安装 .apk / .app.zip / .ipa</button>
+    <button class="green" id="btnQuickLaunch" onclick="quickMultiLaunch()">⚡ 一键4开多实例</button>
+    <button class="purple" id="btnSimModal" onclick="openSimModal()">🍎 完整 iOS 桌面 (Darling)</button>
     <button onclick="openBenchModal()">🚀 性能跑分</button>
   </header>
 
@@ -300,8 +300,14 @@ function renderTopbar() {
   document.getElementById("ramBar").style.width = pct + "%";
   const lightKb = (overview.instances || []).filter(i => i.kind !== "android-vm").reduce((a, b) => a + ((b.rss && b.rss.private_kb) || 0), 0);
   const vmCnt = (overview.instances || []).filter(i => i.kind === "android-vm").length;
+  const awakeCnt = (overview.instances || []).filter(i => i.kind === "android-vm" && !i.paused).length;
+  const andOnly = overview.mode === "android-only";
+  document.getElementById("badgeIos").style.display = andOnly ? "none" : "";
+  document.getElementById("btnSimModal").style.display = andOnly ? "none" : "";
+  document.getElementById("btnInstallTop").textContent = andOnly ? "＋ 安装 .apk 到真机" : "＋ 安装 .apk / .app.zip / .ipa";
+  document.getElementById("btnQuickLaunch").textContent = andOnly ? "▶ 唤醒全部 Android 真机" : "⚡ 一键4开多实例";
   document.getElementById("fleetRss").textContent = vmCnt
-    ? `真机 Android×${vmCnt} · 轻量引擎私有: ${fmtMB(lightKb)}`
+    ? `真机 Android ${awakeCnt}/${vmCnt} 运行中${lightKb ? " · 轻量引擎 " + fmtMB(lightKb) : ""}`
     : `${overview.instances.length} 实例总私有内存: ${fmtMB(lightKb)}`;
   document.getElementById("instCount").textContent = overview.instances.length;
 }
@@ -790,6 +796,18 @@ async function stopInstance(id) {
 function stopActive() { if (activeId) stopInstance(activeId); }
 
 async function quickMultiLaunch() {
+  if (overview.mode === "android-only") {
+    const vms = (overview.instances || []).filter(i => i.kind === "android-vm");
+    toast(`正在唤醒全部 ${vms.length} 台 Android 9.0 真机...`);
+    await Promise.allSettled(vms.map(v => api(`/api/instances/${v.id}/event`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "resume" }),
+    })));
+    await refreshOverview();
+    toast("全部 Android 9.0 真机已就绪运行！");
+    return;
+  }
   const ios = (overview.catalog.ios || []).filter(a => a.offline_runnable).slice(0, 2);
   const and = (overview.catalog.android || []).slice(0, 2);
   toast(`正在并发启动 ${ios.length} 个 iOS + ${and.length} 个 Android 实例...`);

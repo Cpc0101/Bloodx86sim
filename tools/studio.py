@@ -557,7 +557,10 @@ class ManagedAndroidVmInstance:
     - Real ADB touch/swipe/text/keyevent + real `adb install -r` for arbitrary APKs!
     """
 
-    def __init__(self, inst_id: str, name: str, slot_dir: Path, meta: dict, adb_bin: str, adb_env: dict):
+    def __init__(
+        self, inst_id: str, name: str, slot_dir: Path, meta: dict, adb_bin: str, adb_env: dict,
+        idle_pause_s: float = 300.0, auto_wake: bool = False,
+    ):
         self.id = inst_id
         self.kind = "android-vm"
         self.name = name
@@ -569,6 +572,7 @@ class ManagedAndroidVmInstance:
         self.guest_pid = int(meta.get("guest", {}).get("pid", 0))
         self.adb_bin = adb_bin
         self.adb_env = adb_env
+        self.idle_pause_s = float(idle_pause_s)
         self.width = 360
         self.height = 640
         self.created_at = time.time()
@@ -584,14 +588,18 @@ class ManagedAndroidVmInstance:
         self._touch_proc = None
         self._touch_pushed = False
         self.input_mode = "uinput"
-        # Initial QMP query + frame capture (works even while paused!)
+        # Initial QMP query + optional auto-wake + frame capture
         try:
             st = self._qmp_status()
             self.paused = (st != "running")
+            if auto_wake:
+                self._ensure_running()
+                self._ensure_touchd()
+                self._refresh_packages()
             self.snapshot()
         except Exception:
             pass
-        # Background auto-idle pause guard (pauses VM after 60s of no user input -> 0% CPU!)
+        # Background auto-idle pause guard (0 = never auto-pause)
         self._stop_guard = False
         self._guard = threading.Thread(target=self._idle_loop, daemon=True)
         self._guard.start()
@@ -662,9 +670,9 @@ class ManagedAndroidVmInstance:
     def _idle_loop(self):
         while not self._stop_guard:
             time.sleep(5.0)
-            if not self.paused and (time.monotonic() - self.last_active) > 60.0:
+            if self.idle_pause_s > 0 and not self.paused and (time.monotonic() - self.last_active) > self.idle_pause_s:
                 with self.lock:
-                    if not self.paused and (time.monotonic() - self.last_active) > 60.0:
+                    if not self.paused and (time.monotonic() - self.last_active) > self.idle_pause_s:
                         try:
                             self._qmp("stop")
                             self.paused = True
@@ -862,8 +870,10 @@ class ManagedAndroidVmInstance:
 
 
 class StudioState:
-    def __init__(self, data_root: Path):
+    def __init__(self, data_root: Path, android_only: bool = False, idle_pause_s: float = 300.0):
         self.data_root = data_root
+        self.android_only = android_only
+        self.idle_pause_s = idle_pause_s
         self.ios_store = data_root / "ios"
         self.android_store = data_root / "android"
         self.persist_store = data_root / "persist"
@@ -892,20 +902,23 @@ class StudioState:
                     vm_idx += 1
                     inst_id = f"andvm-{vm_idx}"
                     inst = ManagedAndroidVmInstance(
-                        inst_id, f"Android 9.0 真机 #{vm_idx}", slot, meta, adb_bin or "", adb_env
+                        inst_id, f"Android 9.0 真机 #{vm_idx}", slot, meta, adb_bin or "", adb_env,
+                        idle_pause_s=self.idle_pause_s,
+                        auto_wake=(self.android_only and vm_idx == 1),
                     )
                     self.instances[inst_id] = inst
                 except Exception as e:
                     print(f"warn: skip hiqa slot {slot.name}: {e}", file=sys.stderr)
 
         # 2. Discover all built-in .app bundles in HERE (target/) and installed ios_store
-        for base in (HERE, self.ios_store):
-            if not base.is_dir():
-                continue
-            for p in sorted(base.glob("*.app")):
-                if p.is_dir():
-                    info = inspect_ios_bundle(p)
-                    self.catalog_ios[p.name] = info
+        if not self.android_only:
+            for base in (HERE, self.ios_store):
+                if not base.is_dir():
+                    continue
+                for p in sorted(base.glob("*.app")):
+                    if p.is_dir():
+                        info = inspect_ios_bundle(p)
+                        self.catalog_ios[p.name] = info
 
         # 3. Ensure demo APK exists in android_store
         demo_apk = self.android_store / "BloodDemo.apk"
@@ -930,8 +943,8 @@ class StudioState:
                     except Exception:
                         pass
 
-        # 5. Auto-launch Tide.app on startup alongside real Android VMs!
-        if "Tide.app" in self.catalog_ios:
+        # 5. Auto-launch Tide.app on startup when not in --android-only mode
+        if not self.android_only and "Tide.app" in self.catalog_ios:
             try:
                 self.launch_ios("Tide.app", "Tide (iOS ARM64)")
             except Exception as e:
@@ -1297,6 +1310,7 @@ def make_handler(state: StudioState):
                     ios_apps = list(state.catalog_ios.values())
                     and_apps = list(state.catalog_android.values())
                 return self.send_json(200, {
+                    "mode": "android-only" if state.android_only else "multi",
                     "host": host_memory_info(),
                     "instances": insts,
                     "catalog": {"ios": ios_apps, "android": and_apps},
@@ -1505,13 +1519,15 @@ def main():
     parser = argparse.ArgumentParser(prog="bloodx86sim studio", description="Multi-instance iOS & Android Cloud Studio")
     parser.add_argument("--listen", default="127.0.0.1:8080", help="HOST:PORT to bind (default 127.0.0.1:8080)")
     parser.add_argument("--data-dir", type=Path, default=HERE.parent / "studio-data", help="Storage for installed apps")
+    parser.add_argument("--android-only", action="store_true", help="Focus on live Android devices and auto-wake VM #1")
+    parser.add_argument("--idle-pause-s", type=float, default=300.0, help="Seconds before idle Android VM auto-pauses (0=off)")
     args = parser.parse_args()
 
     host, port_s = args.listen.rsplit(":", 1)
     port = int(port_s)
-    state = StudioState(args.data_dir)
+    state = StudioState(args.data_dir, android_only=args.android_only, idle_pause_s=args.idle_pause_s)
     srv = ThreadingHTTPServer((host, port), make_handler(state))
-    print(f"Bloodx86sim Studio listening on http://{host}:{port}/", flush=True)
+    print(f"Bloodx86sim Studio listening on http://{host}:{port}/ (mode={'android-only' if args.android_only else 'multi'})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
