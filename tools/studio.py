@@ -528,13 +528,21 @@ def inspect_apk_safe(apk_path: Path) -> dict:
     return info
 
 
-def find_hiqa_adb():
-    """Finds adb binary and LD_LIBRARY_PATH (either system or bundled inside hiqa-soak)."""
+def find_hiqa_adb(data_root: Path | None = None):
+    """Finds adb binary and LD_LIBRARY_PATH (system PATH, Bloodx86sim VM runtime, or HiQA pkg)."""
     sys_adb = shutil.which("adb")
     if sys_adb:
         return sys_adb, dict(os.environ)
+    pkg_dirs = []
+    if os.environ.get("BLOODX86SIM_VM_RUNTIME"):
+        rt = Path(os.environ["BLOODX86SIM_VM_RUNTIME"])
+        pkg_dirs.extend([rt / "pkg", rt])
+    if data_root is not None:
+        pkg_dirs.append(data_root / "android-vm/runtime/pkg")
+    pkg_dirs.append(Path.home() / ".local/share/bloodx86sim/android-vm/runtime/pkg")
     for root in sorted(Path("/var/tmp").glob("hiqa-soak.*")):
-        pkg = root / "pkg"
+        pkg_dirs.append(root / "pkg")
+    for pkg in pkg_dirs:
         cand = pkg / "usr/lib/android-sdk/platform-tools/adb"
         if cand.is_file() and os.access(cand, os.X_OK):
             env = dict(os.environ)
@@ -624,6 +632,8 @@ class ManagedAndroidVmInstance:
         if self._touch_proc is not None and self._touch_proc.poll() is None:
             return True
         touchd_bin = HERE / "bx-touchd"
+        if not touchd_bin.is_file():
+            touchd_bin = HERE.parent / "target" / "bx-touchd"
         if not self.adb_bin or not touchd_bin.is_file():
             self.input_mode = "adb"
             return False
@@ -886,29 +896,74 @@ class StudioState:
         self._seed_builtins()
 
     def _seed_builtins(self):
-        # 1. Auto-attach live hiqa Android-x86 9.0 VMs if present on this host!
-        adb_bin, adb_env = find_hiqa_adb()
+        # 1. Auto-attach live Android-x86 9.0 QEMU VMs (Bloodx86sim native slots + HiQA slots)
+        adb_bin, adb_env = find_hiqa_adb(self.data_root)
         vm_idx = 0
-        for root in sorted(Path("/data/home").glob("hiqa-soak.*")):
-            for slot in sorted((root / "n/android-x86").glob("check-*")):
-                meta_f = slot / "android-x86.json"
-                if not meta_f.is_file() or not (slot / "qmp.sock").exists():
+        slot_candidates = []
+        seen_slots = set()
+
+        def add_slot_glob(parent: Path, pattern: str = "*"):
+            if not parent.is_dir():
+                return
+            for cand in sorted(parent.glob(pattern)):
+                if not cand.is_dir():
                     continue
                 try:
-                    meta = json.loads(meta_f.read_text())
+                    rp = cand.resolve()
+                except OSError:
+                    rp = cand
+                if rp not in seen_slots:
+                    seen_slots.add(rp)
+                    slot_candidates.append(cand)
+
+        add_slot_glob(self.data_root / "android-vm/slots")
+        if os.environ.get("BLOODX86SIM_VM_ROOT"):
+            vm_root = Path(os.environ["BLOODX86SIM_VM_ROOT"])
+            add_slot_glob(vm_root / "slots")
+            add_slot_glob(vm_root)
+        if os.environ.get("HIQA_ANDROID_SLOTS"):
+            add_slot_glob(Path(os.environ["HIQA_ANDROID_SLOTS"]))
+        if os.environ.get("HIQA_DATA_DIR"):
+            add_slot_glob(Path(os.environ["HIQA_DATA_DIR"]) / "android-x86")
+        add_slot_glob(Path.home() / ".local/share/bloodx86sim/android-vm/slots")
+        for root in sorted(Path("/data/home").glob("hiqa-soak.*")):
+            add_slot_glob(root / "n/android-x86", "check-*")
+
+        for slot in slot_candidates:
+            meta_f = slot / "android-x86.json"
+            ports_f = slot / "ports.json"
+            if (not meta_f.is_file() and not ports_f.is_file()) or not (slot / "qmp.sock").exists():
+                continue
+            try:
+                meta = json.loads(meta_f.read_text()) if meta_f.is_file() else {}
+                if not meta.get("identity") and ports_f.is_file():
+                    ports = json.loads(ports_f.read_text())
+                    if isinstance(ports, list) and len(ports) >= 2:
+                        meta["identity"] = {"adb_port": int(ports[0]), "serial": f"127.0.0.1:{int(ports[1])}"}
+                gpid = 0
+                pid_f = slot / "qemu.pid"
+                if pid_f.is_file():
+                    try:
+                        cand_pid = int(pid_f.read_text().strip())
+                        if cand_pid > 1 and Path(f"/proc/{cand_pid}").is_dir():
+                            gpid = cand_pid
+                    except (ValueError, OSError):
+                        pass
+                if gpid <= 1:
                     gpid = int(meta.get("guest", {}).get("pid", 0))
-                    if gpid <= 1 or not Path(f"/proc/{gpid}").is_dir():
-                        continue
-                    vm_idx += 1
-                    inst_id = f"andvm-{vm_idx}"
-                    inst = ManagedAndroidVmInstance(
-                        inst_id, f"Android 9.0 真机 #{vm_idx}", slot, meta, adb_bin or "", adb_env,
-                        idle_pause_s=self.idle_pause_s,
-                        auto_wake=(self.android_only and vm_idx == 1),
-                    )
-                    self.instances[inst_id] = inst
-                except Exception as e:
-                    print(f"warn: skip hiqa slot {slot.name}: {e}", file=sys.stderr)
+                if gpid <= 1 or not Path(f"/proc/{gpid}").is_dir():
+                    continue
+                meta.setdefault("guest", {})["pid"] = gpid
+                vm_idx += 1
+                inst_id = f"andvm-{vm_idx}"
+                inst = ManagedAndroidVmInstance(
+                    inst_id, f"Android 9.0 真机 #{vm_idx}", slot, meta, adb_bin or "", adb_env,
+                    idle_pause_s=self.idle_pause_s,
+                    auto_wake=(self.android_only and vm_idx == 1),
+                )
+                self.instances[inst_id] = inst
+            except Exception as e:
+                print(f"warn: skip android-vm slot {slot.name}: {e}", file=sys.stderr)
 
         # 2. Discover all built-in .app bundles in HERE (target/) and installed ios_store
         if not self.android_only:
@@ -928,8 +983,13 @@ class StudioState:
             except Exception:
                 pass
 
-        # 4. Discover APKs in HERE/demo_apks, android_store, and /var/tmp/hiqa-soak.*
-        apk_dirs = [HERE / "demo_apks", self.android_store] + sorted(Path("/var/tmp").glob("hiqa-soak.*"))
+        # 4. Discover APKs in HERE/demo_apks, android_store, Bloodx86sim VM runtime, and HiQA dirs
+        apk_dirs = [
+            HERE / "demo_apks",
+            self.android_store,
+            self.data_root / "android-vm/runtime",
+            Path.home() / ".local/share/bloodx86sim/android-vm/runtime",
+        ] + sorted(Path("/var/tmp").glob("hiqa-soak.*"))
         for base in apk_dirs:
             if not base.is_dir():
                 continue

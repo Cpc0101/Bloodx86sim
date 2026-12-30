@@ -20,7 +20,7 @@ LICENSE docs/APPS.md docs/RUNTIME.md docs/CONTROL.md docs/DEVELOPMENT.md docs/AR
 target/bloodx86sim target/arm64host target/simfb target/bx-touchd target/blood_arm64jit.h target/libblood_arm64jit.so
 runtime/arm64host.h runtime/sfbr.h runtime/LZFSE-LICENSE
 target/app_build.py target/app_coverage.py target/app_session.py target/app_control.py target/app_viewer.html target/test_bundle.py
-target/studio.py target/studio.html target/ios_runtime_pack.py
+target/studio.py target/studio.html target/ios_runtime_pack.py target/android_x86_probe.py target/android_vm_ctl.py
 target/guest_app.py target/dyld_aot.py target/runtime_image.py target/simulator_runtime.py
 target/guest/libobjc.A.dylib target/guest/libxpc.dylib target/guest/libsystem_blocks.dylib target/guest/libunwind.dylib
 target/guest/Foundation target/guest/CoreFoundation target/guest/CoreGraphics target/guest/IOSurface

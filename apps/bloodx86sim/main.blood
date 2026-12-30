@@ -685,6 +685,20 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         cmd.args.push(helper)
         append_args(mut cmd, cli_args(1u64), 0u64)
         provide { std.sys.ProcSys } { dispatch(cmd) }
+    } else if sub == "android-vm" {
+        let helper = try {
+            std.path.join(std.path.parent(std.sys.Fs.read_link("/proc/self/exe")?)?, "android_vm_ctl.py")
+        } catch {
+            _ => {
+                write_line("cannot locate android_vm_ctl.py alongside bloodx86sim")
+                std.sys.Process.exit(127u8)
+                return
+            }
+        }
+        let cmd = std.sys.command("python3")
+        cmd.args.push(helper)
+        append_args(mut cmd, cli_args(1u64), 0u64)
+        provide { std.sys.ProcSys } { dispatch(cmd) }
     } else if sub == "coverage" {
         cmd_coverage()
     } else if sub == "frame" {
@@ -814,7 +828,8 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         write_line("  exec [--darling PREFIX] [--runtime-root DIR] [--load-dylib LIB] [--app] FILE [ARGS...]")
         write_line("  app build -o BUNDLE.app|TESTS.xctest SOURCE... [--resources DIR]")
         write_line("  app capture|tree|serve|mcp BUNDLE.app [ARGS...] | app test TESTS.xctest [--host BUNDLE.app]")
-        write_line("  studio [--listen HOST:PORT] [--data-dir DIR]")
+        write_line("  studio [--listen HOST:PORT] [--data-dir DIR] [--android-only] [--idle-pause-s SEC]")
+        write_line("  android-vm setup|create|boot|start|stop|pause|resume|status|home|list|capacity|install-apk")
         write_line("  run-macho [--demo|FILE] [--profile FILE.live | --aot FILE.baot]")
         write_line("  run-elf [--demo|FILE] | run-dex [--demo|FILE] | build-demo-apk [OUT.apk]")
         write_line("  inspect-apk [--demo|FILE] [--json] | run-apk [--demo|FILE] [METHOD] [--json]")

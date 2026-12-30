@@ -12,7 +12,7 @@ check:
 test:
 	$(BLOOD) test --engine native
 
-APP_TOOLS := target/app_build.py target/app_coverage.py target/test_bundle.py target/app_control.py target/app_session.py target/app_viewer.html target/studio.py target/studio.html target/ios_runtime_pack.py
+APP_TOOLS := target/app_build.py target/app_coverage.py target/test_bundle.py target/app_control.py target/app_session.py target/app_viewer.html target/studio.py target/studio.html target/ios_runtime_pack.py target/android_x86_probe.py target/android_vm_ctl.py
 $(APP_TOOLS) target/dyld_aot.py target/simulator_runtime.py target/runtime_image.py target/guest_app.py: target/%: tools/%
 	mkdir -p target
 	cp $< $@.new
@@ -84,6 +84,7 @@ integration: build simfb target/test_threads target/test_native_abi
 	python3 tests/objc.py
 	@if command -v ld64.lld >/dev/null; then $(MAKE) guest-test; else echo "skip guest-test (no ld64.lld)"; fi
 	python3 tests/android_apk.py
+	python3 tests/android_vm.py
 
 .PHONY: backend-test
 backend-test: build
